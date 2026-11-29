@@ -28,7 +28,7 @@ DMSIQS_HEADERS = $(HEADERS) dmsiqs.h dmsiqs_wire.h dmsiqs_registry.h \
 WORKER_TAR_FILES = LICENSE Makefile DMSIQS.md docs/JOURNAL.md \
 	$(DMSIQS_SOURCES) $(DMSIQS_HEADERS) $(BUILD_DEPS) \
 	tools/package-dmsiqs.py tools/dmsiqs-coordinator.py tools/n4a-manager.py tools/n4a_gce.py \
-	tools/journal-info.py tests/dmsiqs-check.py tests/dmsiqs-collector-check.c \
+	tools/journal-info.py tools/journal-plot-growth.py tests/dmsiqs-check.py tests/dmsiqs-collector-check.c \
 	tests/journal/journal-write-fault.c tests/n4a-manager-check.py
 
 .PHONY: all siqs serial tuned tuned8 check test check-pr32 check-journal check-3lp check-3lp-integration check-distributed \

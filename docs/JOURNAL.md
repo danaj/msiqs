@@ -577,3 +577,29 @@ Live inspection accepts a complete, checksummed prefix and waits at an
 incomplete final frame. A  checksum failure is retried once in follow mode
 in case it overlaps replacement of an interrupted tail; a persistent failure
 is an error.  Earlier complete frames are never rewritten by the writer.
+
+### Plotting relation growth
+
+`tools/journal-plot-growth.py` uses the fast reader to plot saved batch snapshots
+from a version 2 journal. Plotting requires Matplotlib.
+
+```sh
+python3 tools/journal-plot-growth.py job.journal
+python3 tools/journal-plot-growth.py job.journal --lengths -o job-growth.png
+```
+
+The upper panel shows originals and LP-free relations on the same time axis.
+Once both counts are positive, the two count scales align at the last saved
+batch. Elapsed time uses the recorded run clocks and omits downtime between
+restarts. Dotted vertical lines mark restarts.
+
+The lower panel shows new LP-free relations per new original on a log scale.
+`--window N` selects a window of at least N originals. By default it uses a
+tenth of recorded originals, capped at 100,000. `--lengths` adds the shares of
+new LP-free relations by recorded combination length. For the shared combiner,
+these bins measure the saved provenance cost described above.
+
+The context with the most originals is selected by default. Use `--context N`
+to choose another context by its ID in `journal-info.py`. The plot uses the
+complete prefix of a journal with a partially written tail. The default file
+name is `job-growth.png` in the current directory for `job.journal`.
