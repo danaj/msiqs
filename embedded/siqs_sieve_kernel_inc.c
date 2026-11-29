@@ -52,6 +52,7 @@ static INLINE void siqs_sieve_one_root(uint8_t *sieve, uint32_t length,
 static INLINE void siqs_sieve_two_roots(uint8_t *sieve, uint32_t length,
                                         uint32_t root1, uint32_t root2,
                                         uint32_t p, uint8_t logp) {
+#ifdef SIQS_DEBUG
   /* clang vectorizer likes size_t here */
   size_t final_offset;
   size_t pos = root1;
@@ -77,6 +78,19 @@ static INLINE void siqs_sieve_two_roots(uint8_t *sieve, uint32_t length,
     siqs_sieve_add(sieve + pos, logp);
     pos += gap2;
   }
+#else
+  /* Dense callers have p <= length / 6. Process two pairs per iteration
+   * with a root-independent bound. The last store is below length + 2*p,
+   * so it fits the existing sieve padding. */
+  size_t pos = 0;
+  size_t p2 = (size_t)2 * p;
+  for (; pos < length; pos += p2) {
+    siqs_sieve_add(sieve + pos + root1, logp);
+    siqs_sieve_add(sieve + pos + root2, logp);
+    siqs_sieve_add(sieve + pos + root1 + p, logp);
+    siqs_sieve_add(sieve + pos + root2 + p, logp);
+  }
+#endif
 }
 
 /* Fixed-hit large-prime tiers and their padded stores are inspired by JML's
