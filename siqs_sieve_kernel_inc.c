@@ -15,6 +15,8 @@
 #define siqs_sieve_two_hit_range siqs_sieve_two_hit_range_sat
 #define siqs_sieve_three_hit_local siqs_sieve_three_hit_local_sat
 #define siqs_sieve_three_hit_range siqs_sieve_three_hit_range_sat
+#define siqs_sieve_fixed_local_root siqs_sieve_fixed_local_root_sat
+#define siqs_sieve_fixed_local_ranges siqs_sieve_fixed_local_ranges_sat
 #define siqs_run_sieve_kernel siqs_run_sieve_kernel_sat
 #endif
 
@@ -221,6 +223,44 @@ static NOINLINE size_t siqs_sieve_three_hit_range(
   return i;
 }
 
+/* These tiers satisfy (count-1)*p <= length. Only the last hit from
+ * each canonical root can fall outside the interval. Its index fits u32
+ * because length <= 2^31 and p <= length/3. */
+static INLINE void siqs_sieve_fixed_local_root(uint8_t *sieve, uint32_t length,
+                                               uint32_t root, uint32_t p,
+                                               uint8_t logp, uint32_t count,
+                                               uint32_t sink) {
+  uint32_t k, pos = root;
+  for (k = 1; k < count; k++, pos += p)
+    siqs_sieve_add(sieve + pos, logp);
+  siqs_sieve_one_hit_local(sieve, logp, pos, length, sink);
+}
+
+static NOINLINE size_t siqs_sieve_fixed_local_ranges(
+    uint8_t *RESTRICT sieve, uint32_t length,
+    const uint32_t *RESTRICT prime, const uint32_t *RESTRICT root1,
+    const uint32_t *RESTRICT root2, const uint8_t *RESTRICT logp,
+    size_t first, size_t end) {
+  size_t i = first;
+  uint32_t sink = length;
+#define SIQS_FIXED_LOCAL_RANGE(bound, count) do {                         \
+    for (; i < end && prime[i] <= (bound); i++) {                         \
+      uint32_t a = root1[i], b = root2[i], p = prime[i];                  \
+      uint8_t w = logp[i];                                                \
+      siqs_sieve_fixed_local_root(sieve, length, a, p, w, count, sink);   \
+      if (a != b)                                                         \
+        siqs_sieve_fixed_local_root(sieve, length, b, p, w, count, sink + 1U); \
+      sink += 2U;                                                         \
+      if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE) sink = length;  \
+    }                                                                     \
+  } while (0)
+  SIQS_FIXED_LOCAL_RANGE(length / 5U, 6U);
+  SIQS_FIXED_LOCAL_RANGE(length / 4U, 5U);
+  SIQS_FIXED_LOCAL_RANGE(length / 3U, 4U);
+#undef SIQS_FIXED_LOCAL_RANGE
+  return i;
+}
+
 /* Add prime contributions to already initialized logical sieve bytes.
  * Initialization stays with the caller: the sparse suffix must augment,
  * not erase, the completed dense blocks.  Expose invariant arrays directly
@@ -246,9 +286,13 @@ static void siqs_run_sieve_kernel(
                        logp[i], (count));                                   \
     }                                                                       \
   } while (0)
-  SIQS_SIEVE_LARGE_RANGE(length / 5U, 6U);
-  SIQS_SIEVE_LARGE_RANGE(length / 4U, 5U);
-  SIQS_SIEVE_LARGE_RANGE(length / 3U, 4U);
+  if (length > SIQS_SIEVE_BLOCK_SIZE && length > SIQS_TWO_HIT_LOCAL_LENGTH_THRESHOLD) {
+    i = siqs_sieve_fixed_local_ranges(sieve, length, prime, root1, root2, logp, i, end);
+  } else {
+    SIQS_SIEVE_LARGE_RANGE(length / 5U, 6U);
+    SIQS_SIEVE_LARGE_RANGE(length / 4U, 5U);
+    SIQS_SIEVE_LARGE_RANGE(length / 3U, 4U);
+  }
   if (length <= SIQS_TWO_HIT_LOCAL_LENGTH_THRESHOLD) {
     SIQS_SIEVE_LARGE_RANGE(length / 2U, 3U);
   } else {
@@ -343,5 +387,7 @@ static void siqs_run_sieve_kernel(
 #undef siqs_sieve_two_hit_range
 #undef siqs_sieve_three_hit_local
 #undef siqs_sieve_three_hit_range
+#undef siqs_sieve_fixed_local_root
+#undef siqs_sieve_fixed_local_ranges
 #undef siqs_run_sieve_kernel
 #endif
