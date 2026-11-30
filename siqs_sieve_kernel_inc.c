@@ -406,26 +406,58 @@ static void siqs_run_sieve_kernel(
 #ifdef SIQS_ONE_HIT_PREFETCH_DISTANCE
     if (length >= 1152U * 1024U) {  /* Use prefetch if large enough */
       const size_t group_end = end - SIQS_ONE_HIT_PREFETCH_DISTANCE - 3U;
-      for (; i < group_end; i += 4U) {
-        for (j = 0; j < 4U; j++) {
-          size_t next;
-          uint32_t future1, future2;
-          pair_sink = sink + 2U * (uint32_t)j;
-          next = i + j + SIQS_ONE_HIT_PREFETCH_DISTANCE;
-          future1 = root1[next];
-          future2 = root2[next];
-          __builtin_prefetch(sieve + (future1 < length ? future1 : pair_sink), 1, 3);
-          __builtin_prefetch(sieve + (future2 < length ? future2 : pair_sink + 1U), 1, 3);
-          a = root1[i + j];
-          b = root2[i + j];
-          siqs_sieve_one_hit_local(sieve, logp[i + j], a, length, pair_sink);
-          if (a != b)
-            siqs_sieve_one_hit_local(sieve, logp[i + j], b, length, pair_sink + 1U);
-        }
-        sink += 8U;
-        if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE)
-          sink = length;
-      }
+/* Keep four prefetch lanes and their padding addresses together. The
+ * distinct argument specializes the loop once for the whole range. */
+#define SIQS_PREFETCH_ONE_HIT_GROUP(weight, distinct) do {                \
+    for (j = 0; j < 4U; j++) {                                            \
+      size_t next = i + j + SIQS_ONE_HIT_PREFETCH_DISTANCE;                \
+      uint32_t future1 = root1[next], future2 = root2[next];               \
+      pair_sink = sink + 2U * (uint32_t)j;                                \
+      __builtin_prefetch(                                                \
+          sieve + (future1 < length ? future1 : pair_sink), 1, 3);       \
+      __builtin_prefetch(                                                \
+          sieve + (future2 < length ? future2 : pair_sink + 1U), 1, 3);  \
+      a = root1[i + j];                                                   \
+      b = root2[i + j];                                                   \
+      uint8_t w = (weight);                                               \
+      siqs_sieve_one_hit_local(sieve, w, a, length, pair_sink);            \
+      if ((distinct) || a != b)                                           \
+        siqs_sieve_one_hit_local(sieve, w, b, length, pair_sink + 1U);     \
+    }                                                                    \
+    sink += 8U;                                                          \
+    if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE)                    \
+      sink = length;                                                     \
+  } while (0)
+
+/* Leave room for the lookahead. Groups crossing a weight boundary and
+ * ranges without cached weights use the individual prime weights. */
+#define SIQS_PREFETCH_ONE_HIT_RANGE(distinct) do {                        \
+    if (weight_end != NULL) {                                            \
+      while (i < group_end) {                                            \
+        const uint8_t weight = logp[i];                                   \
+        size_t stop = weight_end[weight];                                 \
+        if (stop > group_end + 3U)                                         \
+          stop = group_end + 3U;                                           \
+        if (stop <= i)                                                     \
+          break;                                                          \
+        for (; stop - i >= 4U; i += 4U)                                   \
+          SIQS_PREFETCH_ONE_HIT_GROUP(weight, distinct);                  \
+        if (i < stop && i < group_end) {                                   \
+          SIQS_PREFETCH_ONE_HIT_GROUP(logp[i + j], distinct);              \
+          i += 4U;                                                        \
+        }                                                                 \
+      }                                                                   \
+    }                                                                     \
+    for (; i < group_end; i += 4U)                                         \
+      SIQS_PREFETCH_ONE_HIT_GROUP(logp[i + j], distinct);                  \
+  } while (0)
+
+      if (last_single_root_prime != 0 && prime[i] > last_single_root_prime)
+        SIQS_PREFETCH_ONE_HIT_RANGE(1);
+      else
+        SIQS_PREFETCH_ONE_HIT_RANGE(0);
+#undef SIQS_PREFETCH_ONE_HIT_RANGE
+#undef SIQS_PREFETCH_ONE_HIT_GROUP
     } else
 #endif
     {

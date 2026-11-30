@@ -354,13 +354,18 @@ static void check_two_hit_local(void) {
 }
 
 static void check_one_hit_and_maps(void) {
-  uint32_t counts[] = {SIQS_ONE_HIT_LOCAL_MIN_PRIMES - 1U,
-    SIQS_ONE_HIT_LOCAL_MIN_PRIMES, SIQS_ONE_HIT_LOCAL_MIN_PRIMES + 1U,
-    8193, 65535, 65536, 65537};
-  uint32_t n, limit = extended ? 7U : 4U;
+  const struct { uint32_t count, length; } cases[] = {
+    { SIQS_ONE_HIT_LOCAL_MIN_PRIMES - 1U, 8192U },
+    { SIQS_ONE_HIT_LOCAL_MIN_PRIMES, 8192U },
+    { SIQS_ONE_HIT_LOCAL_MIN_PRIMES + 1U, 8192U },
+    { 8193U, 131073U },
+    { 8193U, 1152U * 1024U }, /* Active prefetch threshold. */
+    { 65535U, 131073U }, { 65536U, 131073U }, { 65537U, 131073U }
+  };
+  size_t n, limit = extended ? sizeof(cases) / sizeof(cases[0]) : 5U;
   case_name = "one-hit/maps";
   for (n = 0; n < limit; n++) {
-    uint32_t count = counts[n], length = n < 3 ? 8192U : 131073U;
+    uint32_t count = cases[n].count, length = cases[n].length;
     uint32_t *periods = (uint32_t *)check_allocate(count, sizeof(uint32_t));
     uint32_t i, round;
     siqs_ctx_t ctx;
@@ -380,6 +385,10 @@ static void check_one_hit_and_maps(void) {
       weight_end[2] = 1979;
       weight_end[3] = 5199;
       weight_end[4] = count;
+      for (i = 0; i < count; i++)
+        ctx.sieve_logp[i] = i < weight_end[2] ? 2 : i < weight_end[3] ? 3 : 4;
+      ctx.sieve_weight_end = weight_end;
+      compare_sieve(&ctx);  /* Equal roots still contribute once. */
       for (i = 0; i < count; i++) {
         if (ctx.root1[i] == ctx.root2[i]) {
           if (ctx.root2[i] + 1U < ctx.prime[i])
@@ -387,9 +396,9 @@ static void check_one_hit_and_maps(void) {
           else
             ctx.root1[i]--;
         }
-        ctx.sieve_logp[i] = i < weight_end[2] ? 2 : i < weight_end[3] ? 3 : 4;
       }
       ctx.last_single_root_prime = 2;
+      ctx.sieve_weight_end = NULL;
       compare_sieve(&ctx);
       ctx.sieve_weight_end = weight_end;
       compare_sieve(&ctx);
