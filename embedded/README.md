@@ -44,8 +44,9 @@ These identify the last main-project work incorporated into each edition.
 Commit identifiers refer to the preserved history in this repository.
 
 - `tinysiqs128.c`: SIQS optimizations imported on 2026-10-09 (`5423b1e`), plus the 2026-10-22 portability fix (`57f675f`).
-- `siqs.c`: adapted from main msiqs on 2026-11-02 (`324bd2f`), with TinyECM64 cofactor splitting ported on 2026-11-04.
-- `lanczos.c`: adapted from main msiqs on 2026-11-02 (`324bd2f`).
+- `siqs.c`: adapted from main msiqs on 2026-11-02 (`324bd2f`), with TinyECM64 cofactor splitting, the `next_B` bit-scan helper, and the upper 2LP interval update ported separately.
+- `siqs_sieve_kernel_inc.c`: includes the standalone sieve kernels through `9aae19e`. Embedded `siqs.c` retains its own block-size defaults.
+- `lanczos.c`: adapted from main msiqs on 2026-11-02 (`324bd2f`), with serial column compaction (`e206150`), loop unrolling (`d27b231`), and packing defaults (`90eb256`) ported separately.
 
 
 ## Serial SIQS using GMP
