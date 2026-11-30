@@ -1299,6 +1299,7 @@ typedef struct siqs_ctx_t {
   uint32_t *root1;
   uint32_t *root2;
   uint8_t *sieve_logp;
+  uint32_t *sieve_weight_end; /* Immutable indexed ends of equal-weight runs. */
   uint32_t *fb_reciprocal;
   uint32_t resieve_one_subtract_index;
   uint32_t resieve_identity_index;
@@ -1390,6 +1391,7 @@ typedef struct siqs_ctx_t {
   uint32_t *block_root1, *block_root2, *block_step;
   uint32_t block_prime_count;
   uint32_t block_length;
+  uint32_t last_single_root_prime; /* Zero until family roots are known. */
   int polynomial_notice_printed;
   int verbose; /* Per-call: nested cofactor SIQS must not change host state. */
   siqs_bids_t *bids;
@@ -3587,7 +3589,7 @@ static void siqs_verify_polynomial(const siqs_ctx_t *ctx,
 #endif
 
 static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
-  uint32_t i, j;
+  uint32_t i, j, last_single_root_prime = 2;
   mpz_t adiv;
   mpz_init(adiv);
   mpz_set_ui(poly->B, 0);
@@ -3596,6 +3598,8 @@ static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
     uint32_t index = poly->a_index[i];
     uint32_t p = ctx->fb[index].p;
     uint32_t amod, inv, gamma;
+    if (p > last_single_root_prime)
+      last_single_root_prime = p;
     mpz_divexact_ui(adiv, poly->A, p);
     amod = (uint32_t)mpz_fdiv_ui(adiv, p);
     inv = siqs_inverse_u32(amod, p);
@@ -3625,6 +3629,8 @@ static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
       uint32_t s = ctx->fb[j].sqrt_kn;
       uint32_t x1 = (uint32_t)((uint64_t)((negb + s) % p) * inva % p);
       uint32_t x2 = (uint32_t)((uint64_t)((negb + p - s) % p) * inva % p);
+      if (x1 == x2 && p > last_single_root_prime)
+        last_single_root_prime = p;
       x1 = (x1 + ctx->params.half_interval % p) % p;
       x2 = (x2 + ctx->params.half_interval % p) % p;
       ctx->root1[j] = x1 < x2 ? x1 : x2;
@@ -3637,6 +3643,10 @@ static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
     }
   }
   siqs_set_special_roots(ctx, poly);
+  /* Prime 2 and primes in A have special roots. For the other primes,
+   * the initial root pair determines distinctness throughout the family:
+   * later polynomials and blocks translate both roots by the same amount. */
+  ctx->last_single_root_prime = last_single_root_prime;
   siqs_set_special_corrections(ctx, poly);
 #ifdef SIQS_DEBUG
   siqs_verify_polynomial(ctx, poly);
@@ -4263,11 +4273,13 @@ static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx) {
     if (ctx->params.sieve_saturating)
       siqs_run_sieve_kernel_sat(ctx->sieve + offset, length, ctx->prime + first,
                           ctx->block_root1, ctx->block_root2,
-                          ctx->sieve_logp + first, 0, count);
+                          ctx->sieve_logp + first, 0, count,
+                          ctx->last_single_root_prime, NULL);
     else
       siqs_run_sieve_kernel(ctx->sieve + offset, length, ctx->prime + first,
                           ctx->block_root1, ctx->block_root2,
-                          ctx->sieve_logp + first, 0, count);
+                          ctx->sieve_logp + first, 0, count,
+                          ctx->last_single_root_prime, NULL);
     offset += length;
     if (offset < ctx->sieve_length)
       siqs_advance_block_roots(ctx->block_root1, ctx->block_root2,
@@ -4282,11 +4294,13 @@ static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx) {
   if (ctx->params.sieve_saturating)
     siqs_run_sieve_kernel_sat(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
                         ctx->root2, ctx->sieve_logp, first + count,
-                        ctx->params.fb_size);
+                        ctx->params.fb_size, ctx->last_single_root_prime,
+                        ctx->sieve_weight_end);
   else
     siqs_run_sieve_kernel(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
                         ctx->root2, ctx->sieve_logp, first + count,
-                        ctx->params.fb_size);
+                        ctx->params.fb_size, ctx->last_single_root_prime,
+                        ctx->sieve_weight_end);
 }
 
 static void siqs_run_sieve(siqs_ctx_t *ctx) {
@@ -4299,11 +4313,13 @@ static void siqs_run_sieve(siqs_ctx_t *ctx) {
     if (ctx->params.sieve_saturating)
       siqs_run_sieve_kernel_sat(sieve, length, ctx->prime, ctx->root1, ctx->root2,
                           ctx->sieve_logp, ctx->params.sieve_start,
-                          ctx->params.fb_size);
+                          ctx->params.fb_size, ctx->last_single_root_prime,
+                          ctx->sieve_weight_end);
     else
       siqs_run_sieve_kernel(sieve, length, ctx->prime, ctx->root1, ctx->root2,
                           ctx->sieve_logp, ctx->params.sieve_start,
-                          ctx->params.fb_size);
+                          ctx->params.fb_size, ctx->last_single_root_prime,
+                          ctx->sieve_weight_end);
   }
 }
 
@@ -6708,6 +6724,29 @@ static void siqs_set_large_prime_bounds(siqs_ctx_t *ctx) {
 }
 
 /* Allocate polynomial/evaluation scratch, also used by private workers. */
+static void siqs_cache_sieve_weight_ends(siqs_ctx_t *ctx) {
+  uint32_t i, end = ctx->params.fb_size;
+  /* A q1 polynomial can set new weights on every family. */
+  if (ctx->params.q_count <= 1 || end < SIQS_ONE_HIT_LOCAL_MIN_PRIMES)
+    return;
+#ifdef DMSIQS
+  /* Local weights are monotone by construction. Check received weights
+   * before using the same run lookup on a remote worker. */
+  if (ctx->distributed_worker) {
+    for (i = 1; i < end; i++)
+      if (ctx->sieve_logp[i] < ctx->sieve_logp[i - 1U])
+        return;
+  }
+#endif
+  ctx->sieve_weight_end = (uint32_t *)siqs_calloc(
+      SIQS_SIEVE_SCORE_TOP, sizeof(*ctx->sieve_weight_end));
+  for (i = 0; i < end; ) {
+    uint32_t next = siqs_next_sieve_weight(ctx, i);
+    ctx->sieve_weight_end[ctx->sieve_logp[i]] = next;
+    i = next;
+  }
+}
+
 static void siqs_workspace_allocate(siqs_ctx_t *ctx) {
   if (!ctx->shared_fb_tables) {
     uint32_t i;
@@ -6730,6 +6769,7 @@ static void siqs_workspace_allocate(siqs_ctx_t *ctx) {
     if (!ctx->distributed_worker)
 #endif
       siqs_select_sieve_score_mode(ctx);
+    siqs_cache_sieve_weight_ends(ctx);
   }
   ctx->fb_in_a = (uint8_t *)siqs_calloc(ctx->params.fb_size, 1U);
   ctx->root1 = (uint32_t *)siqs_malloc(
@@ -6834,6 +6874,7 @@ static void siqs_ctx_clear(siqs_ctx_t *ctx) {
     free(ctx->fb);
     free(ctx->prime);
     free(ctx->sieve_logp);
+    free(ctx->sieve_weight_end);
     free(ctx->fb_reciprocal);
   }
   free(ctx->fb_in_a);

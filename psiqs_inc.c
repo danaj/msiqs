@@ -139,6 +139,7 @@ static void psiqs_worker_init(psiqs_worker_t *worker,
   ctx->prime = master->prime;
   ctx->fb_reciprocal = master->fb_reciprocal;
   ctx->sieve_logp = master->sieve_logp;
+  ctx->sieve_weight_end = master->sieve_weight_end;
   ctx->resieve_model = master->resieve_model;
   ctx->cofactor_rng.state = siqs_mix64(
       master->cofactor_rng.state ^

@@ -373,9 +373,33 @@ static void check_one_hit_and_maps(void) {
       ctx.active_sieve_initial = round == 1 ? 120 : 96;
       compare_sieve(&ctx);
     }
+    if (count == 8193) {
+      uint32_t weight_end[SIQS_SIEVE_SCORE_TOP] = {0};
+      /* Cross weight boundaries inside four-prime groups, wrap the
+       * padding stripe, and finish on a scalar tail. */
+      weight_end[2] = 1979;
+      weight_end[3] = 5199;
+      weight_end[4] = count;
+      for (i = 0; i < count; i++) {
+        if (ctx.root1[i] == ctx.root2[i]) {
+          if (ctx.root2[i] + 1U < ctx.prime[i])
+            ctx.root2[i]++;
+          else
+            ctx.root1[i]--;
+        }
+        ctx.sieve_logp[i] = i < weight_end[2] ? 2 : i < weight_end[3] ? 3 : 4;
+      }
+      ctx.last_single_root_prime = 2;
+      compare_sieve(&ctx);
+      ctx.sieve_weight_end = weight_end;
+      compare_sieve(&ctx);
+      ctx.params.sieve_raw_scores = ctx.params.sieve_saturating = 1;
+      compare_sieve(&ctx);
+      ctx.sieve_weight_end = NULL;
+    }
     synthetic_clear(&ctx);
   }
-  puts("PASS sieve: localized one-hit threshold and narrow/wide candidate maps");
+  puts("PASS sieve: localized one-hit threshold, distinct roots, weight runs, and candidate maps");
   fflush(stdout);
 }
 

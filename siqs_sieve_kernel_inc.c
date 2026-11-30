@@ -11,6 +11,7 @@
 #define siqs_sieve_two_roots siqs_sieve_two_roots_sat
 #define siqs_sieve_large siqs_sieve_large_sat
 #define siqs_sieve_one_hit_local siqs_sieve_one_hit_local_sat
+#define siqs_sieve_one_hit_distinct siqs_sieve_one_hit_distinct_sat
 #define siqs_sieve_two_hit_local siqs_sieve_two_hit_local_sat
 #define siqs_sieve_two_hit_range siqs_sieve_two_hit_range_sat
 #define siqs_sieve_three_hit_local siqs_sieve_three_hit_local_sat
@@ -275,6 +276,71 @@ static NOINLINE size_t siqs_sieve_fixed_local_ranges(
   return i;
 }
 
+/* The caller has certified each pair as distinct. Share a weight across a
+ * four-prime group when it fits inside an equal-weight run. Keep the same
+ * update order and padding addresses as the generic loop. */
+static NOINLINE void siqs_sieve_one_hit_distinct(
+    uint8_t *RESTRICT sieve, uint32_t length,
+    const uint32_t *RESTRICT root1, const uint32_t *RESTRICT root2,
+    const uint8_t *RESTRICT logp, size_t i, size_t end,
+    const uint32_t *RESTRICT weight_end) {
+  uint32_t sink = length;
+  const size_t group_end = end - 3U;
+#ifdef SIQS_DEBUG
+#define SIQS_CHECK_DISTINCT(a, b) do {                                   \
+    if ((a) == (b)) croak("SIQS: invalid distinct-root sieve certificate"); \
+  } while (0)
+#else
+#define SIQS_CHECK_DISTINCT(a, b) ((void)0)
+#endif
+#define SIQS_ONE_HIT_GROUP(weight) do {                                 \
+    size_t j;                                                           \
+    for (j = 0; j < 4U; j++) {                                         \
+      uint8_t w = (weight);                                             \
+      uint32_t pair_sink = sink + 2U * (uint32_t)j;                     \
+      SIQS_CHECK_DISTINCT(root1[i + j], root2[i + j]);                  \
+      siqs_sieve_one_hit_local(sieve, w, root1[i + j], length, pair_sink); \
+      siqs_sieve_one_hit_local(sieve, w, root2[i + j], length, pair_sink + 1U); \
+    }                                                                   \
+    sink += 8U;                                                         \
+    if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE)                  \
+      sink = length;                                                    \
+  } while (0)
+  if (weight_end != NULL) {
+    while (i < group_end) {
+      uint8_t weight = logp[i];
+      size_t stop = weight_end[weight];
+      if (stop > end)
+        stop = end;
+      if (stop <= i)
+        break;
+      for (; stop - i >= 4U; i += 4U)
+        SIQS_ONE_HIT_GROUP(weight);
+      /* A group crossing a run boundary keeps per-prime weights.
+       * Keeping the groups aligned preserves the sink stripe wrap. */
+      if (i < stop && i < group_end) {
+        SIQS_ONE_HIT_GROUP(logp[i + j]);
+        i += 4U;
+      }
+    }
+  }
+  for (; i < group_end; i += 4U)
+    SIQS_ONE_HIT_GROUP(logp[i + j]);
+#undef SIQS_ONE_HIT_GROUP
+#undef SIQS_CHECK_DISTINCT
+  for (; i < end; i++) {
+#ifdef SIQS_DEBUG
+    if (root1[i] == root2[i])
+      croak("SIQS: invalid distinct-root sieve certificate");
+#endif
+    siqs_sieve_one_hit_local(sieve, logp[i], root1[i], length, sink);
+    siqs_sieve_one_hit_local(sieve, logp[i], root2[i], length, sink + 1U);
+    sink += 2U;
+    if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE)
+      sink = length;
+  }
+}
+
 /* Add prime contributions to already initialized logical sieve bytes.
  * Initialization stays with the caller: the sparse suffix must augment,
  * not erase, the completed dense blocks.  Expose invariant arrays directly
@@ -283,7 +349,8 @@ static void siqs_run_sieve_kernel(
     uint8_t *RESTRICT sieve, uint32_t length,
     const uint32_t *RESTRICT prime, const uint32_t *RESTRICT root1,
     const uint32_t *RESTRICT root2, const uint8_t *RESTRICT logp,
-    size_t first, size_t end) {
+    size_t first, size_t end, uint32_t last_single_root_prime,
+    const uint32_t *RESTRICT weight_end) {
   size_t i;
   for (i = first; i < end && prime[i] <= length / 6U;
        i++) {
@@ -363,6 +430,11 @@ static void siqs_run_sieve_kernel(
 #endif
     {
       const size_t group_end = end - 3U;
+      if (last_single_root_prime != 0 && prime[i] > last_single_root_prime) {
+        siqs_sieve_one_hit_distinct(sieve, length, root1, root2, logp,
+                                   i, end, weight_end);
+        return;
+      }
       for (; i < group_end; i += 4U) {
         for (j = 0; j < 4U; j++) {
           pair_sink = sink + 2U * (uint32_t)j;
@@ -397,6 +469,7 @@ static void siqs_run_sieve_kernel(
 #undef siqs_sieve_two_roots
 #undef siqs_sieve_large
 #undef siqs_sieve_one_hit_local
+#undef siqs_sieve_one_hit_distinct
 #undef siqs_sieve_two_hit_local
 #undef siqs_sieve_two_hit_range
 #undef siqs_sieve_three_hit_local
