@@ -139,7 +139,7 @@ November 2026 timing results:
 
 With 96 threads on an Intel Xeon 8581C, RSA-100 took 31.0 s and RSA-130 took 4h 13m (379 core-hours).
 
-See the [distributed timings](DMSIQS.md#preliminary-timings) for six Axion workers.
+See the [distributed timings](DMSIQS.md#distributed-benchmark-results) for six Axion workers plus a MacBook M5.
 
 More comparisons can be seen in the [benchmarks document](docs/BENCHMARKS.md)
 

@@ -243,12 +243,13 @@ elapsed time and iterations with `-vv`.
 The final report includes each worker's share of confirmed polynomials,
 accepted originals, core-hours, and peak RSS when available. The host
 identifies the worker and its endpoint when it joins. Core-hours add user
-and system CPU time and divide by 3,600. If a worker disconnects, the host
-counts CPU through its last received batch and marks that job as
-checkpoint-only. Totals flag incomplete CPU coverage. Outstanding work
-charged to a disconnected worker appears separately from confirmed
-polynomials. Worker peak RSS is a process-lifetime high-water mark and can
-include earlier jobs.
+and system CPU time and divide by 3,600. If a worker disconnects and the host
+has received a CPU checkpoint, the host counts CPU through the last one and
+marks the job as checkpoint-only. Disconnects before the first checkpoint
+leave that job's CPU coverage missing.
+Outstanding work charged to a disconnected worker appears separately from
+confirmed polynomials. Worker peak RSS is a process-lifetime high-water mark
+and can include earlier jobs.
 
 With `--journal`, the host saves CPU totals with collection checkpoints and
 at invocation end. The final report also gives journal-wide core-hours
@@ -315,10 +316,19 @@ or `down`.
 [List zonal operations](https://docs.cloud.google.com/compute/docs/reference/rest/v1/zoneOperations/list)
 
 ```sh
+# Terminal 1 — coordinator
 python3 tools/dmsiqs-coordinator.py --bind 127.0.0.1:8013 --ttl 120
+
+# Terminal 2 — fleet manager
 python3 tools/n4a-manager.py up --project "$GCE_PROJECT" --count 6
+
+# Terminal 3 — factoring host
 ./dmsiqs --coord 127.0.0.1:8013 --pool axion -t 8 -vv "$N"
 ```
+
+To include the local sieve worker used in the timing example, run
+`./dmsiqs --mode worker --name local -t 12` in another terminal. Add
+`--worker 127.0.0.1` to the factoring command and use `-t 18` for the host.
 
 `--count` accepts 1 through 12 and defaults to 6. The snapshot defaults to
 `axion-snap`, and `--vm-user` defaults to the local username. The manager
@@ -376,21 +386,32 @@ address for service operations. Replace the tunnel when the VM changes
 and close it when the fleet is shut down. The coordinator can use those
 endpoints as ordinary addresses.
 
-## Preliminary timings
+## Distributed benchmark results
 
-Six `n4a-highcpu-64` instances (6 × 64 cores) performed collection. A MacBook M1 Pro
-handled host coordination and linear algebra with eight threads.
+This set of runs was started on 30 Nov 2026 using commit c1bb6f2c.
+Six Arm64 Axion instances (`n4a-highcpu-64`) each ran 64 sieve threads.
+A MacBook M5 Max ran 12 sieve threads and also acted as the host,
+handling coordination, journaling, and linear algebra.
 
-| Input | Wall time | Core-hours |
-| --- | ---: | ---: |
-| RSA-100 | 16.4 s | 1.0 |
-| RSA-110 | 1m 41.6s | 7.9 |
-| RSA-120 | 10m 57.4s | 51.6 |
-| RSA-130 | 86m 58.3s | 490.3 |
+| Input | Wall time | Core-hours | Matrix columns | Lanczos time <br> (threads) |
+| --- | ---: | ---: | ---: | ---: |
+| RSA-100 |        14.1s |     1.00 |  64,075 |      0.83 s (16) |
+| RSA-110 |     1m 28.6s |     7.65 | 139,234 |      8.92 s (16) |
+| RSA-120 |     8m 47.7s |    47.98 | 338,787 |  1m 12.0s   (16) |
+| RSA-130 |    73m 20.4s |   450.55 | 470,138 |  4m 17.7s   (18) |
+| RSA-140 | 9h 19m 10.5s |  3559.35 | 724,736 | 16m 29.0s   (18) |
 
-RSA-130 spent 9m 23s in Lanczos with eight threads. Core-hours include the
-host and all workers. The AMD EPYC Turin cores in our single-machine runs
-do more SIQS work per core-hour than the Axion cores used here.
+For each run, dmsiqs used its built-in policies (same as msiqs) to
+select SIQS parameters automatically based on input bit size.
+RSA-100 used 2-LP. RSA-110 through RSA-140 used 3-LP.
+
+The workers were running before timing began.
+Wall time is measured from the factoring command and includes worker setup,
+collection, journaling, and linear algebra.
+Core-hours sum the user and system CPU time across the host and all workers.
+
+The AMD EPYC Turin cores in our single-machine runs do more SIQS work
+per core-hour than the Axion cores used here.
 
 ## Checks
 
