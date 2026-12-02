@@ -548,8 +548,53 @@ static void completion_corpus(const char *path) {
 
 #include "check-tlp-policy-inc.c"
 
+static void eta_handoff(void) {
+  const uint32_t target = 1000;
+  const char *policy = "two_lp_q11_geometry_ramp";
+  siqs_eta_state_t state;
+  uint64_t originals;
+  double before, after;
+
+  /* The historical budget crosses the minimum between these checkpoints. */
+  siqs_eta_reset(&state, 0., 0, 0, target, 2);
+  for (originals = 20; originals <= 10960; originals += 20)
+    siqs_eta_sample(&state, (double)originals, originals, originals / 20, target, 2);
+  before = siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target);
+  siqs_eta_sample(&state, (double)originals, originals, originals / 20, target, 2);
+  after = siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target);
+  assert(before > 0. && after > 0. && fabs(after - before) < 100.);
+
+  /* History was already exhausted at the first eligible checkpoint. */
+  siqs_eta_reset(&state, 0., 0, 0, target, 2);
+  for (originals = 28; originals <= 11200; originals += 28)
+    siqs_eta_sample(&state, (double)originals, originals, originals / 28, target, 2);
+  before = siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target);
+  siqs_eta_sample(&state, (double)originals, originals, originals / 28, target, 2);
+  after = siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target);
+  assert(fabs(before - 16800.) < 1e-6 && fabs(after - 16772.) < 1e-6);
+
+  /* Resume late, with the saved counts but only post-restart pace samples. */
+  siqs_eta_reset(&state, 0., 9500, 950, target, 2);
+  siqs_eta_sample(&state, 20., 9520, 952, target, 2);
+  assert(siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target) < 0.);
+  for (originals = 9540; originals <= 9980; originals += 20)
+    siqs_eta_sample(&state, (double)(originals - 9500), originals, originals / 10, target, 2);
+  after = siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target);
+  assert(fabs(after - 20.) < 1e-6);
+
+  /* The latest fifth of work can be entirely flat while originals still arrive. */
+  siqs_eta_reset(&state, 0., 0, 0, target, 2);
+  for (originals = 20; originals <= 4000; originals += 20)
+    siqs_eta_sample(&state, (double)originals, originals, originals / 5, target, 2);
+  assert(siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target) > 0.);
+  for (; originals <= 5000; originals += 20)
+    siqs_eta_sample(&state, (double)originals, originals, 800, target, 2);
+  assert(siqs_eta_remaining(&state, 2, 246, policy, 246, 269, 1, 0, target) < 0.);
+}
+
 int main(int argc, char **argv) {
   if (argc == 2) { completion_corpus(argv[1]); return 0; }
+  eta_handoff();
 #ifndef SIQS_NO_JOURNAL
   journal_checkpoint_policy();
   journal_pending_lp();

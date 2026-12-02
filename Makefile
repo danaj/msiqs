@@ -16,7 +16,7 @@ CHECK_BUILD_ARGS = $(filter --serial,$(CHECK_ARGS))
 SOURCES = msiqs.c siqs.c lanczos.c pr32_iter.c tinyecm64.c
 HEADERS = siqs.h lanczos.h siqs_choose_inc.c siqs_sieve_kernel_inc.c siqs_journal_inc.c siqs_journal_space_inc.c \
 	psiqs_inc.c siqs_lp_inc.c planczos_inc.c ptypes.h mont64.h pr32_iter.h \
-	tinyecm64.h siqs_batch_gcd_inc.c siqs_3lp_inc.c
+	tinyecm64.h siqs_batch_gcd_inc.c siqs_3lp_inc.c siqs_eta_inc.c
 BUILD = $(PERL) tools/build-siqs.pl --cc "$(CC)" \
 	--cppflags "$(CPPFLAGS)" --cflags "$(CFLAGS) $(EXTRA_FLAGS)" \
 	--ldflags "$(LDFLAGS)" --ldlibs "$(LDLIBS)"

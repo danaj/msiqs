@@ -86,7 +86,8 @@ def main():
     output = (RESULTS / 'tlp-resumed.log').read_text()
     assert f'{N}: {P} {Q}' in output
     assert '3-LP' in output and '3lp_' in output
-    assert any(', pending ' in line for line in output.splitlines() if line.startswith('# siqs relations '))
+    assert any(', pending ' in line for line in output.splitlines()
+               if line.startswith('# siqs ') and 'LP-free/s' in line)
     assert '# siqs 3LP batches:' in output
     assert '# siqs matrix:' in output and ', 0 LP rows' in output
     assert f'# siqs resuming journal {path}' in output

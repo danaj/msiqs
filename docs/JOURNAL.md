@@ -543,25 +543,39 @@ vectors. Graph snapshots are checked for structural consistency. Measured
 raw and full relation rates use monotonic progress within one context and
 run. UTC anomalies produce warnings.
 
-Collection ETA uses a local quadratic fit to completed full relations over
-the recent window (five minutes by default), anchored to the actual current
-count.  The fit uses equal-duration bins to limit the influence of bursts of
-frames.  It needs at least six occupied bins spanning at least one minute
-(or the selected window, if shorter); otherwise it uses the measured linear
-rate.  Nonpositive velocity, negative curvature, and degenerate fits also
-fall back to that rate.  Positive acceleration is projected for at most one
-observed window, followed by constant-rate growth.  This changes the ETA,
-not the displayed measured rates or the SIQS collection code.
+The default collection ETA estimates how many originals are still needed,
+then divides that work by the recent original relation rate. The time window
+defaults to five minutes. Estimation starts a fresh rate window after a
+resume or a change in the collection target.
 
-`--eta-model linear` selects the previous linear estimate. `--eta-horizon`
-can further shorten the future acceleration interval.  JSON output includes
-the selected model, linear estimate and fit information for comparison.
+For 2-LP and 3-LP, the early estimate uses historical ratios of originals to
+target relations, calibrated by policy and input bit size. The live estimate
+fits a line to the marginal LP-free yield over the latest 20% of originals.
+Each observed interval is weighted by the originals it contributed, and the
+fit needs at least two such intervals. The forecast integrates the yield
+from the current count, with a ceiling of one LP-free relation per original.
+The estimates blend gradually through 40–75% of the LP-free target for 2-LP
+and 45–65% for 3-LP. The blend starts later if there are too few live samples.
+If the historical budget runs out during an active blend, its share of the
+forecast uses the minimum possible work while the live estimate takes over.
+Later in collection, the ETA waits for more data if the recent samples show
+zero yield or there are too few samples to continue the handoff.
 
-Human-readable ETAs say "roughly" until there is a minute of recent history
-(or the selected window, if shorter), or while fewer than half the completed
-relations come from combined partials.  Smooth-only operation skips the partials
-condition.  Rough estimates use whole seconds or minutes; JSON retains the
-unrounded forecast.  These are display cues and do not change the ETA model.
+For 1-LP, the live estimate uses the observed single-original yield and a
+curve fitted to the growth in duplicate large-prime relations.
+
+`--eta-model linear` and `--eta-model quadratic` select the earlier forecasts
+for comparison. `--eta-horizon` limits extrapolated acceleration in the
+quadratic model. Supplying it alone selects that model. JSON output includes
+the selected model, the work estimates and blend weight when available, and
+the measured-rate linear estimate.
+
+The hybrid ETA uses "roughly" while the original relation rate is settling
+or the work estimate relies on sparse or extrapolated data. With the default
+window, both halves of the sampled rate window need at least five seconds
+of progress and rates that agree within 10% of the faster rate. Rough
+estimates show minutes and seconds below ten minutes and round to whole
+minutes from ten minutes to an hour. JSON retains the unrounded forecast.
 
 A read-only inspector takes no writer lock. POSIX factorer sessions use an
 advisory fcntl write lock for writable journals and a read lock for read-only

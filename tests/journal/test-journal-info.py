@@ -12,9 +12,9 @@ def check(name):
  global passed
  passed+=1;print('PASS '+name,flush=True)
 
-def inspect(path,verify=False,detail=True):
+def inspect(path,verify=False,detail=True,eta_model='hybrid'):
  reader=info.Journal(path,verify,detail=detail)
- try:reader.scan();return reader.summary(300)
+ try:reader.scan();return reader.summary(300,eta_model)
  finally:reader.close()
 
 def cli(path,*args,ok=True):
@@ -212,7 +212,14 @@ with tempfile.TemporaryDirectory(prefix='journal-info-',dir=RESULTS) as director
  eta=tmp/'eta.journal';eta.write_bytes(eta_data);ctx=inspect(eta)['contexts'][0];rate=ctx['rate']
  assert rate and rate['run']==0 and rate['full_per_second']>0
  remaining=max(0,ctx['snapshot']['collection_target']-ctx['snapshot']['full_relations'])
- assert abs(rate['collection_eta_seconds']-remaining/rate['full_per_second'])<1e-9
+ assert rate['eta']['model']=='hybrid' and rate['eta']['remaining_originals']>=remaining
+ assert abs(rate['collection_eta_seconds']-rate['eta']['remaining_originals']/rate['raw_per_second'])<1e-9
+ assert json.loads(cli(eta,'--json').stdout)['contexts'][0]['rate']==rate
+ legacy=inspect(eta,eta_model='linear')['contexts'][0]['rate']
+ assert abs(legacy['collection_eta_seconds']-remaining/legacy['full_per_second'])<1e-9
+ assert legacy==json.loads(cli(eta,'--json','--eta-model','linear').stdout)['contexts'][0]['rate']
+ horizon=cli(eta,'--json','--eta-horizon','10').stdout
+ assert horizon==cli(eta,'--json','--eta-model','quadratic','--eta-horizon','10').stdout
  fast=inspect(eta,detail=False)
  assert fast['relation_count']==inspect(eta)['relation_count']
  assert fast['contexts'][0]['rate']==rate and fast['contexts'][0]['snapshot']==ctx['snapshot']
@@ -293,9 +300,13 @@ with tempfile.TemporaryDirectory(prefix='journal-info-',dir=RESULTS) as director
                        journal_runs=2,partial=False)
  assert json.loads(cli(accounting,'--json').stdout)['accounting']==measured
  assert report['byte_breakdown']['accounting_metadata']==3*info.ACCOUNTING.size
- assert report['contexts']==baseline['contexts'] and report['relations']==baseline['relations']
+ current=report['contexts'][0]
+ current_rate=current['rate']
+ assert dict(current,rate=rate)==baseline['contexts'][0] and report['relations']==baseline['relations']
+ assert dict(current_rate,eta=rate['eta'],collection_eta_seconds=rate['collection_eta_seconds'])==rate
+ assert current_rate['collection_eta_seconds'] is None
  assert report['relation_congruences_verified']==baseline['relation_congruences_verified']
- assert inspect(accounting,detail=False)['contexts'][0]['rate']==rate
+ assert inspect(accounting,detail=False)['contexts'][0]['rate']==current_rate
  text=cli(accounting).stdout
  assert 'CPU accounting (complete) 1.250000 worker core-hours' in text and 'peak host RSS 72.0 MiB' in text
  assert baseline['accounting'] is None

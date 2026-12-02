@@ -38,9 +38,11 @@ factoring thread, and very small inputs may stay serial even when more
 are requested.  `-v` shows the policy range, sieve parameters, collection
 and solve timings, and the outcome of each solve. Collection summaries give
 accepted originals per second for the round.
-`-vv` adds roughly minute-by-minute progress
-during collection and long Lanczos runs.  Collection progress distinguishes
-LP-free relations ready for the matrix from all accepted originals.
+`-vv` adds roughly minute-by-minute progress during collection and long
+Lanczos runs. Collection reports start with the elapsed time and, when
+available, an estimated total collection time for the current round.
+They show LP-free relations ready for the matrix and all accepted originals
+(`orig`).
 Use `-vvv` for the policy name, the work-based collection trace, and
 detailed tuning, LP, and solver diagnostics. Use `-vvvv` to trace
 matrix readiness checks during collection.

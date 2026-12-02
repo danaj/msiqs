@@ -1,6 +1,7 @@
 /* Exercise the host's wire admission and retry loop without opening TCP
  * listeners. The optional factoring test joins real managers over socketpairs. */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
 #ifdef NDEBUG
 # undef NDEBUG
 #endif
@@ -10,10 +11,11 @@
 #include "../lanczos.h"
 
 static uint64_t *retry_lanczos(unsigned long, unsigned long, unsigned long,
-                               la_col_t *, uint64_t, uint64_t *, int, int, uint32_t);
-#define la_block_lanczos_threaded retry_lanczos
+                               const la_col_t *, uint64_t, uint64_t *, int, int,
+                               uint32_t, la_lanczos_stats_t *);
+#define la_block_lanczos_report retry_lanczos
 #include "../siqs.c"
-#undef la_block_lanczos_threaded
+#undef la_block_lanczos_report
 
 typedef struct {
   ds_host_state *host;
@@ -24,9 +26,9 @@ typedef struct {
 static _Thread_local retry_fixture *retry_test;
 
 static uint64_t *retry_lanczos(unsigned long rows, unsigned long dense_rows,
-                               unsigned long cols, la_col_t *entries,
+                               unsigned long cols, const la_col_t *entries,
                                uint64_t seed, uint64_t *mask, int retain_all_rows,
-                               int verbose, uint32_t threads) {
+                               int verbose, uint32_t threads, la_lanczos_stats_t *stats) {
   if (retry_test != NULL) {
     ds_host_state *host = retry_test->host;
     size_t i;
@@ -39,12 +41,13 @@ static uint64_t *retry_lanczos(unsigned long rows, unsigned long dense_rows,
       assert(retain_all_rows == (int)retry_test->failures);
       ++retry_test->failures;
       *mask = 0;
+      *stats = (la_lanczos_stats_t){.threads = threads, .attempts = 1};
       return NULL;
     }
     if (retry_test->after == 0) retry_test->after = host->next_id;
   }
-  return la_block_lanczos_threaded(rows, dense_rows, cols, entries, seed,
-                                    mask, retain_all_rows, verbose, threads);
+  return la_block_lanczos_report(rows, dense_rows, cols, entries, seed,
+                                  mask, retain_all_rows, verbose, threads, stats);
 }
 
 static void encode_triple(siqs_ctx_t *ctx, ds_buf *batch,
@@ -197,6 +200,38 @@ static void check_cross_worker_combination(void) {
   puts("PASS distributed collector: atomic frame rejection, duplicate attribution and exact cross-worker 3LP dependency");
 }
 
+static void check_retry_journal(const char *path) {
+  siqs_journal_t *journal = gmp_siqs_journal_open(path, NULL);
+  uint64_t initial_target = 0, count_before_retry = 0;
+  int saw_solve = 0, saw_retry = 0;
+  while (sj_peek(journal)) {
+    if (journal->frame_type == SJ_BATCH) {
+      sj_reader r = sj_frame_reader(journal);
+      /* Skip families, polynomials, counters, RNGs and retained counts. */
+      size_t offset = (2U + SJ_COUNTER_COUNT + 3U + 2U) * 8U;
+      uint64_t target, useful;
+      assert(r.left >= offset);
+      r.data += offset;
+      r.left -= offset;
+      target = sj_get64(&r);
+      useful = sj_get64(&r);
+      if (!saw_solve) {
+        initial_target = target;
+        count_before_retry = useful;
+      } else if (!saw_retry) {
+        assert(initial_target != 0 && target != initial_target);
+        assert(target > count_before_retry);
+        saw_retry = 1;
+      }
+    } else if (journal->frame_type == SJ_SOLVE) {
+      saw_solve = 1;
+    }
+    sj_consume(journal);
+  }
+  assert(saw_retry);
+  gmp_siqs_journal_close(journal);
+}
+
 static void check_solve_retry(void) {
   static const char input[] =
     "1148829108227602429702806949260709092933481257528975829355909861594747665058507777";
@@ -208,6 +243,9 @@ static void check_solve_retry(void) {
   mpz_t n, product;
   mpz_t *values;
   uint32_t count, i;
+  char directory[] = "/tmp/dmsiqs-solve-retry-XXXXXX";
+  char path[sizeof(directory) + sizeof("/retry.journal") - 1];
+  siqs_journal_t *journal;
 
   for (i = 0; i < 2; ++i) {
     int fd[2];
@@ -230,8 +268,11 @@ static void check_solve_retry(void) {
     assert(pthread_create(sessions + i, NULL, ds_worker_session_run, session) == 0);
   }
   assert(mpz_init_set_str(n, input, 10) == 0);
+  assert(mkdtemp(directory) != NULL);
+  snprintf(path, sizeof(path), "%s/retry.journal", directory);
+  journal = gmp_siqs_journal_open(path, n);
   retry_test = &fixture;
-  values = dmsiqs_factor(&host, n, &count, 2, 0, 2, SIQS_OPTION_3LP, NULL);
+  values = dmsiqs_factor(&host, n, &count, 2, 0, 2, SIQS_OPTION_3LP, journal);
   retry_test = NULL;
   assert(!host.failed && count == 2);
   assert(fixture.failures == 2 && fixture.before != 0 && fixture.after > fixture.before);
@@ -244,13 +285,17 @@ static void check_solve_retry(void) {
   }
   assert(mpz_cmp(n, product) == 0);
   gmp_siqs_free(values, count);
-  dmsiqs_close(&host, NULL, 0);
+  dmsiqs_close(&host, journal, 0);
+  gmp_siqs_journal_close(journal);
+  check_retry_journal(path);
+  assert(unlink(path) == 0);
+  assert(rmdir(directory) == 0);
   for (i = 0; i < 2; ++i) {
     assert(pthread_join(sessions[i], NULL) == 0);
     assert(pthread_mutex_destroy(&workers[i].mutex) == 0);
   }
   mpz_clears(n, product, NULL);
-  puts("PASS distributed collector: two workers drain, resume with fresh families after a failed solve, and factor the input");
+  puts("PASS distributed collector: workers drain, collect to a journaled retry target, and factor the input");
 }
 
 static void check_progress_reporting(void) {

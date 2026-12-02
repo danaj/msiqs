@@ -699,7 +699,7 @@ static int psiqs_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
         break;
       }
     }
-    if (siqs_progress_due(ctx, *poly_count, report_step, SIQS_PROGRESS_SECONDS)) {
+    if (siqs_progress_due(ctx, target, *poly_count, report_step, SIQS_PROGRESS_SECONDS)) {
       siqs_print_polynomial_notice(ctx, *poly_count);
       siqs_print_relation_report(ctx, target, *poly_count);
     }

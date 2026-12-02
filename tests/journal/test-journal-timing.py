@@ -23,9 +23,9 @@ reference=module('journal_reference',Path(__file__).with_name('test-journal.py')
 fixture=Path(sys.argv[1]) if len(sys.argv)>1 else RESULTS/'journal-attempts'
 
 
-def inspect(path):
+def inspect(path, eta_model='hybrid'):
     reader=info.Journal(path,True)
-    try:reader.scan();return reader.summary(300)
+    try:reader.scan();return reader.summary(300,eta_model)
     finally:reader.close()
 
 
@@ -63,12 +63,12 @@ with tempfile.TemporaryDirectory(prefix='journal-timing-',dir=RESULTS) as direct
     relations=[data[start:end] for start,end in zip(starts,starts[1:]+[batch[1]])]
     assert len(relations)==3
 
-    def progress(index):
+    def progress(index, target=100):
         values=dict.fromkeys(info.PROGRESS,0)
         full=(1,1,2)[index]
         values.update(families=1,candidates=index+1,la_rng=1,cofactor_rng=2,poly_rng=3,
                       stored_relations=full,full_relations=full,retained_partials=(0,1,1)[index],
-                      collection_target=100,length_1=full)
+                      collection_target=target,length_1=full)
         return struct.pack('<'+str(len(info.PROGRESS))+'Q',*(values[k]for k in info.PROGRESS))
 
 
@@ -92,7 +92,8 @@ with tempfile.TemporaryDirectory(prefix='journal-timing-',dir=RESULTS) as direct
     path=tmp/'progress.journal';path.write_bytes(stream(entries))
     rate=inspect(path)['contexts'][0]['rate']
     close(rate['window_seconds'],4);close(rate['raw_per_second'],.25)
-    close(rate['full_per_second'],.25);close(rate['collection_eta_seconds'],396)
+    close(rate['full_per_second'],.25)
+    close(inspect(path, 'linear')['contexts'][0]['rate']['collection_eta_seconds'],396)
     print('PASS first collection batch uses the context timestamp and zero counts',flush=True)
 
     entries.append(record(1,0,9000000))
@@ -108,6 +109,19 @@ with tempfile.TemporaryDirectory(prefix='journal-timing-',dir=RESULTS) as direct
     close(rate['window_seconds'],10);close(rate['raw_per_second'],.1)
     close(rate['full_per_second'],.1)
     print('PASS first resumed batch subtracts replayed counts, including incremental scans',flush=True)
+
+    metadata=entries+[(8,1,info.COLLECTION.pack(0,0,0,0),2,1000000)]
+    path.write_bytes(stream(metadata))
+    rate=inspect(path)['contexts'][0]['rate']
+    assert rate['eta']['model']=='hybrid' and rate['collection_eta_seconds'] is None
+    print('PASS a metadata-only resume waits for new work before estimating',flush=True)
+
+    retry=entries+[(3,0,progress(2,120),1,11000000)]
+    path.write_bytes(stream(retry))
+    rate=inspect(path)['contexts'][0]['rate']
+    close(rate['raw_per_second'],1/11)
+    assert rate['eta']['model']=='hybrid' and rate['eta']['linear_seconds'] is None
+    print('PASS a new collection target resets ETA pace independently of displayed rates',flush=True)
 
     legacy=entries[:-1]+[record(2,1,0)]
     path.write_bytes(stream(legacy))
@@ -134,4 +148,4 @@ with tempfile.TemporaryDirectory(prefix='journal-timing-',dir=RESULTS) as direct
     assert any('elapsed timestamp moved backwards' in message for message in result['warnings'])
     print('PASS clock anomalies discard the affected rate interval',flush=True)
 
-print('7/7 journal timing groups passed.',flush=True)
+print('9/9 journal timing groups passed.',flush=True)

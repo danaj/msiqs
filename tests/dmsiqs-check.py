@@ -805,6 +805,11 @@ def resume_with_replacement(command, log_path, registry, pool, name, address, ti
             else:
                 raise AssertionError("resumed host did not report its checkpoint while waiting\n" +
                                      log_path.read_text()[-3000:])
+            progress = [line for line in output.splitlines() if line.startswith("# siqs ") and
+                        "LP-free/s" in line]
+            assert progress and all(re.match(r"^# siqs \d+[hms](?: \d+[ms])* elapsed\. "
+                                             r"\d+/\d+ LP-free, \S+ orig, \S+ accounted polys\.", line)
+                                    for line in progress), output[-3000:]
             assert registry_request(registry, REGISTER, pool, name=name,
                                     endpoint=address) == (REGISTERED, b"")
             assert host.wait(timeout=timeout) == 0, log_path.read_text()[-3000:]

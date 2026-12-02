@@ -885,7 +885,7 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
       if (complete) break;
     }
     if (state->reserved == 0 && (exhausted || *poly_count >= max_polynomials)) break;
-    if (siqs_progress_due(ctx, *poly_count, 0, report_interval)) {
+    if (siqs_progress_due(ctx, target, *poly_count, 0, report_interval)) {
       double now = ds_now();
       siqs_print_polynomial_notice(ctx, *poly_count);
       siqs_print_relation_report(ctx, target, *poly_count);

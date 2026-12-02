@@ -230,9 +230,10 @@ the setup, and the ready line gives the time from that point. The worker's
 own job log gives its initialization time after it receives the setup.
 
 One report tracks collection progress and worker state every minute by
-default. It separates LP-free relations ready for the matrix from
-accepted originals, which include smooth and partial relations after host
-validation and deduplication. Worker rates show confirmed polys/s and
+default. It starts with the elapsed and estimated total collection time
+when the host has enough progress to estimate. The count labeled `orig`
+includes smooth and partial relations after host validation and
+deduplication. Worker rates show confirmed polys/s and
 accepted rels/s. At `-vv`, a lone worker's row is omitted when it is
 actively sieving and reported progress within the last second. At `-vvv`,
 the row stays visible. Use `--worker-report 300` for five-minute reports

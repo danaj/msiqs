@@ -1279,6 +1279,8 @@ typedef struct {
   double at;
 } siqs_progress_snapshot_t;
 
+#include "siqs_eta_inc.c"
+
 #ifdef PSIQS
 struct siqs_tlp_gcd_job;
 #endif
@@ -1367,6 +1369,7 @@ typedef struct siqs_ctx_t {
   uint64_t accepted_two_lp;
   uint64_t accepted_three_lp;
   siqs_progress_snapshot_t progress_last;
+  siqs_eta_state_t *eta;
   double collection_started;
   uint64_t collection_start_originals;
   uint64_t tlp_candidates, tlp_batches, tlp_gcd_one, tlp_gcd_proper, tlp_gcd_whole;
@@ -6405,17 +6408,42 @@ static void siqs_progress_snapshot(siqs_ctx_t *ctx, uint64_t poly_count) {
   s->at = siqs_log_now();
 }
 
-static int siqs_progress_due(const siqs_ctx_t *ctx, uint64_t poly_count,
-                             uint64_t diagnostic_step, unsigned interval) {
-  return ctx->verbose > 1 &&
-    ((ctx->verbose > 2 && diagnostic_step != 0 &&
-      poly_count - ctx->progress_last.polynomials >= diagnostic_step) ||
-     siqs_log_now() - ctx->progress_last.at >= interval);
-}
-
 static uint64_t siqs_accepted_originals(const siqs_ctx_t *ctx) {
   return ctx->accepted_smooth + ctx->accepted_one_lp +
          ctx->accepted_two_lp + ctx->accepted_three_lp;
+}
+
+static int siqs_progress_due(siqs_ctx_t *ctx, uint32_t target, uint64_t poly_count,
+                             uint64_t diagnostic_step, unsigned interval) {
+  double now;
+  int report;
+  if (ctx->verbose <= 1) return 0;
+  now = siqs_log_now();
+  report = now - ctx->progress_last.at >= interval ||
+    (ctx->verbose > 2 && diagnostic_step != 0 &&
+     poly_count - ctx->progress_last.polynomials >= diagnostic_step);
+  if (ctx->eta != NULL && (report || now - ctx->eta->sampled_at >= 10.0))
+    siqs_eta_sample(ctx->eta, now, siqs_accepted_originals(ctx),
+                    siqs_relation_count(ctx), target, ctx->params.max_large_primes);
+  return report;
+}
+
+static void siqs_print_progress_time(double seconds) {
+  static const unsigned scale[] = {3600U, 60U, 1U};
+  static const char unit[] = "hms";
+  double rounded = floor(seconds + 0.5);
+  uint64_t remaining = rounded > 0.0 && rounded < (double)UINT64_MAX
+                     ? (uint64_t)rounded : 0;
+  const char *separator = "";
+  unsigned i;
+  for (i = 0; i < 3; ++i) {
+    uint64_t amount = remaining / scale[i];
+    remaining %= scale[i];
+    if (amount != 0 || (i == 2 && separator[0] == '\0')) {
+      printf("%s%llu%c", separator, (unsigned long long)amount, unit[i]);
+      separator = " ";
+    }
+  }
 }
 
 static const char *siqs_polynomial_label(const siqs_ctx_t *ctx) {
@@ -6434,14 +6462,30 @@ static void siqs_print_relation_report(siqs_ctx_t *ctx, uint32_t target,
   uint64_t previous_originals = last->smooth + last->one_lp + last->two_lp + last->three_lp;
   uint32_t full = siqs_relation_count(ctx);
   double now = siqs_log_now(), interval = now - last->at;
-  char accepted[24], polys[24], elapsed[32];
+  double elapsed = now - ctx->collection_started, remaining = -1.0;
+  char accepted[24], polys[24];
   siqs_format_progress_count(accepted, originals);
   siqs_format_progress_count(polys, poly_count);
-  siqs_log_duration(elapsed, sizeof(elapsed), now - ctx->collection_started);
-  printf("# siqs relations %u/%u LP-free, %s originals, %s %s, %s elapsed",
-         full, target, accepted, polys, siqs_polynomial_label(ctx), elapsed);
+  if (ctx->eta != NULL && originals > previous_originals && full < target)
+    remaining = siqs_eta_remaining(ctx->eta, ctx->params.max_large_primes,
+        ctx->params.bits, ctx->params.policy_name, ctx->params.policy_first_bits,
+        ctx->params.policy_last_bits, target == ctx->params.target_relations,
+        ctx->accepted_smooth, target);
+  printf("# siqs ");
+  siqs_print_progress_time(elapsed);
+  if (remaining >= 0.0 && elapsed + remaining < (double)UINT64_MAX) {
+    double total = elapsed + remaining;
+    double minutes = 60.0 * floor(total / 60.0 + 0.5);
+    if (total >= 600.0 && minutes >= floor(elapsed + 0.5)) total = minutes;
+    printf(" of est ");
+    siqs_print_progress_time(total);
+  } else {
+    printf(" elapsed");
+  }
+  printf(". %u/%u LP-free, %s orig, %s %s",
+         full, target, accepted, polys, siqs_polynomial_label(ctx));
   if (interval > 0.0)
-    printf(", %.1f LP-free/s, %.1f originals/s, %.1f %s/s",
+    printf(". %.1f LP-free/s, %.1f orig/s, %.1f %s/s",
            (full - last->full) / interval, (originals - previous_originals) / interval,
            (poly_count - last->polynomials) / interval, siqs_polynomial_label(ctx));
   if (ctx->verbose > 2 && ctx->tlp != NULL)
@@ -6467,7 +6511,16 @@ static void siqs_collection_begin(siqs_ctx_t *ctx, uint64_t poly_count) {
   siqs_progress_snapshot(ctx, poly_count);
   ctx->collection_started = ctx->progress_last.at;
   ctx->collection_start_originals = siqs_accepted_originals(ctx);
-  if (ctx->verbose > 1) puts("#");
+  if (ctx->verbose > 1) {
+    if (!ctx->use_bids) {
+      if (ctx->eta == NULL) ctx->eta = (siqs_eta_state_t *)malloc(sizeof(*ctx->eta));
+      if (ctx->eta != NULL)
+        siqs_eta_reset(ctx->eta, ctx->collection_started,
+                       ctx->collection_start_originals, siqs_relation_count(ctx),
+                       ctx->matrix_next_target, ctx->params.max_large_primes);
+    }
+    puts("#");
+  }
 }
 
 static void siqs_collection_end(siqs_ctx_t *ctx, uint32_t target,
@@ -6577,7 +6630,7 @@ static int siqs_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *poly,
           return 1;
         }
       }
-      if (siqs_progress_due(ctx, *poly_count, report_poly_step, SIQS_PROGRESS_SECONDS)) {
+      if (siqs_progress_due(ctx, target, *poly_count, report_poly_step, SIQS_PROGRESS_SECONDS)) {
         siqs_print_polynomial_notice(ctx, *poly_count);
         siqs_print_relation_report(ctx, target, *poly_count);
       }
@@ -6617,7 +6670,7 @@ static void siqs_collect_bids(siqs_ctx_t *ctx, siqs_poly_t *poly,
     for (;;) {
       siqs_sieve_polynomial(ctx, poly);
       (*polynomials)++;
-      if (siqs_progress_due(ctx, *polynomials, report_step, SIQS_PROGRESS_SECONDS)) {
+      if (siqs_progress_due(ctx, ctx->params.fb_size, *polynomials, report_step, SIQS_PROGRESS_SECONDS)) {
         siqs_print_polynomial_notice(ctx, *polynomials);
         siqs_print_relation_report(ctx, ctx->params.fb_size, *polynomials);
       }
@@ -6864,6 +6917,7 @@ static void siqs_ctx_clear(siqs_ctx_t *ctx) {
   }
   free(ctx->raw);
   free(ctx->full);
+  free(ctx->eta);
   siqs_bids_free(ctx->bids);
   if (!ctx->shared_fb_tables) {
     siqs_tlp_policy_clear(ctx);
@@ -6930,7 +6984,6 @@ static void siqs_ctx_clear(siqs_ctx_t *ctx) {
 static int siqs_run(siqs_ctx_t *ctx) {
   siqs_poly_t poly;
   uint64_t family_count = 0, poly_count = 0;
-  uint32_t target = ctx->params.target_relations;
   uint32_t target_limit = ctx->params.fb_size + 1 + SIQS_MAX_EXTRA_RELS;
   /* Small exact matrices need only a modest supply of new dependencies after
    * a rare trivial first result.  FB/16 with an eight-relation floor is
@@ -6953,7 +7006,7 @@ static int siqs_run(siqs_ctx_t *ctx) {
       ctx->params.bits <= SIQS_INLINE_MATRIX_Q2_MAX_BITS;
   threaded = ctx->nthreads > 1 && !ctx->inline_matrix_solves &&
              ctx->params.bits > PSIQS_SERIAL_MAX_BITS;
-  ctx->matrix_next_target = target;
+  ctx->matrix_next_target = ctx->params.target_relations;
   ctx->matrix_last_count = 0;
   ctx->matrix_retry_batch = retry_batch;
   ctx->matrix_target_limit = target_limit;
@@ -7054,12 +7107,16 @@ static int siqs_run(siqs_ctx_t *ctx) {
      * this attempt. Retain useful factors; do not re-solve this matrix. */
   } else if (ctx->inline_matrix_solves) {
     siqs_collection_begin(ctx, poly_count);
-    (void)siqs_collect_relations(ctx, &poly, target, &next_matrix_check,
-                                 &family_count, &poly_count);
+    (void)siqs_collect_relations(ctx, &poly, ctx->matrix_next_target,
+                                 &next_matrix_check, &family_count, &poly_count);
     siqs_collection_end(ctx, ctx->matrix_next_target,
                         ctx->factor_found ? "split found" : "collection ended", 1);
   } else {
-    while (!ctx->factor_found && target <= target_limit) {
+    /* A replayed retry uses the same readiness threshold as a live retry. */
+    if (ctx->matrix_next_target != ctx->params.target_relations)
+      next_matrix_check = ctx->matrix_next_target;
+    while (!ctx->factor_found && ctx->matrix_next_target <= target_limit) {
+      uint32_t target = ctx->matrix_next_target;
       int collected;
 #ifdef SIQS_TIMING
       uint64_t collector_cpu_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS
@@ -7105,10 +7162,11 @@ static int siqs_run(siqs_ctx_t *ctx) {
       /* Readiness may stop below target, while one polynomial may overshoot
        * it.  Anchor the retry to the relations actually present so it adds
        * new work. */
-      target = siqs_relation_count(ctx) + retry_batch;
-      next_matrix_check = target;
-      if (verbose > 0 && target <= target_limit)
-        printf("# siqs collecting more relations for a retry (target %u)\n", target);
+      ctx->matrix_next_target = siqs_relation_count(ctx) + retry_batch;
+      next_matrix_check = ctx->matrix_next_target;
+      if (verbose > 0 && ctx->matrix_next_target <= target_limit)
+        printf("# siqs collecting more relations for a retry (target %u)\n",
+               ctx->matrix_next_target);
     }
   }
   if (ctx->use_bids && ctx->verbose > 2) {

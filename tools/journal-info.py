@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only SIQS journal summary, detailed inspection and live collection estimates."""
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import json
@@ -88,6 +89,244 @@ def collection_eta(samples, remaining, window=300, model='quadratic', horizon=No
         result.update(seconds=seconds,model='quadratic',current_rate=velocity,
                       quadratic_coefficient=coefficient,acceleration_horizon_seconds=limit,
                       fit_span_seconds=span)
+    return result
+
+
+# Originals per target relation, fitted to first crossings in the December 2
+# journal corpus with one observation per modulus and policy. Each row gives
+# the declared band, observed bit range, ratio at the first observed bit,
+# slope per bit, and number of distinct moduli. The two singleton default
+# 3-LP bands borrow a slope from the adjacent default bands.
+ETA_HISTORY = {
+    'one_lp_q9_upper_ramp': (1, 198, 218, 199, 218, 4.065466, .003325, 20),
+    'one_lp_k48_q10_geometry_ramp': (1, 219, 236, 219, 236, 4.818518, -.000514, 18),
+    'one_lp_k72_q10_fb_taper': (1, 237, 245, 237, 245, 5.312713, .020002, 7),
+    'two_lp_q11_geometry_ramp': (2, 246, 269, 246, 269, 11.414950, .002278, 24),
+    'two_lp_mid_fb_release': (2, 270, 299, 270, 299, 11.387969, .079184, 30),
+    'two_lp_q12_safety_bridge': (2, 300, 310, 300, 310, 13.220305, .080932, 12),
+    'two_lp_high_q12_interval_rise': (2, 311, 330, 311, 330, 14.112688, .030825, 21),
+    'two_lp_high_q12_interval_bridge': (2, 331, 360, 331, 360, 14.816474, .081381, 30),
+    'two_lp_high_q12_interval_finish': (2, 361, 400, 363, 380, 17.468219, .05090753, 2),
+    '3lp_mid_fb_release': (3, 270, 299, 270, 299, 12.447577, .082646, 30),
+    '3lp_q12_safety_bridge': (3, 300, 310, 300, 310, 15.565211, .101868, 11),
+    '3lp_high_q12_interval_rise': (3, 311, 330, 311, 330, 17.851609, .041218, 20),
+    '3lp_high_q12_interval_bridge': (3, 331, 360, 331, 342, 19.520300, .076022, 12),
+    '3lp_high_q12_interval_finish': (3, 361, 400, 361, 397, 23.436704, .060158, 8),
+    '3lp_q12_high_level': (3, 401, 430, 430, 430, 27.161420, .047243, 1),
+    '3lp_q13_vhigh': (3, 431, 512, 463, 463, 28.382285, .036996, 1),
+}
+ETA_TLP_POLICY = 'tlp-policy-v1:r1:g1:e0:b0000000000000000'
+ETA_BLEND = {2: (.40, .75), 3: (.45, .65)}
+
+
+def eta_history(context):
+    name, _, tuning = context['policy'].partition(';')
+    params = context['parameters']
+    mode = params['max_large_primes']
+    if tuning != (ETA_TLP_POLICY if mode == 3 else ''):
+        return None, True
+    row = ETA_HISTORY.get(name)
+    if row is None or row[:3] != (mode, params['policy_first_bits'], params['policy_last_bits']):
+        return None, True
+    _, first, last, observed_first, observed_last, base, slope, count = row
+    bits = context['bits']
+    if not first <= bits <= last:
+        return None, True
+    return base + slope * (bits - observed_first), count < 3 or not observed_first <= bits <= observed_last
+
+
+def eta_recent_work(points, target):
+    """Fit marginal yield to actual checkpoint intervals, in units of originals."""
+    if len(points) < 3:
+        return None, 0
+    originals, full = points[-1]
+    # Include the interval that straddles the start of the last fifth.
+    cutoff = (4 * originals + 4) // 5
+    start = max(0, bisect_right(points, (cutoff, full)) - 1)
+    count = len(points) - start - 1
+    if count < 2:
+        return None, count
+    intervals = []
+    previous_x, previous_y = points[start]
+    for x, y in points[start + 1:]:
+        dx = x - previous_x
+        midpoint = ((x - originals) + (previous_x - originals)) * .5
+        intervals.append((dx, midpoint, y - previous_y))
+        previous_x, previous_y = x, y
+
+    total = originals - points[start][0]
+    mean_x = math.fsum(dx * x for dx, x, _ in intervals) / total
+    mean_y = (full - points[start][1]) / total
+    variance = math.fsum(dx * (x - mean_x)**2 for dx, x, _ in intervals)
+    covariance = math.fsum((x - mean_x) * (dy - dx * mean_y) for dx, x, dy in intervals)
+    slope = max(0., covariance / variance) if variance > 0 else 0.
+    rate = min(1., max(0., mean_y - slope * mean_x))
+    needed = max(0, target - full)
+    if rate == 0.:
+        return None, count
+    if slope == 0.:
+        return needed / rate, count
+    # Integrate the growing yield until it reaches its ceiling, then hold
+    # it at one. The stable quadratic root avoids cancellation near zero.
+    cap = (1. - rate) / slope
+    before_cap = cap * (rate + 1.) * .5
+    if needed > before_cap:
+        return cap + needed - before_cap, count
+    return 2. * needed / (rate + math.sqrt(rate**2 + 2. * slope * needed)), count
+
+
+def eta_duplicate_work(originals, full, single, target):
+    """1-LP yield from direct completions and repeat large-prime labels."""
+    if not 0 <= single <= full <= originals or full == 0:
+        return None
+    needed = max(0, target - full)
+    if full == originals:
+        return float(needed)
+    if full == single:
+        return needed * originals / single
+    repeat_fraction = (full - single) / (originals - single)
+    if repeat_fraction == 1.:
+        return float(needed)
+    lower, upper = 0., 1. / (1. - repeat_fraction)
+    for _ in range(40):
+        middle = (lower + upper) * .5
+        if 1. + math.expm1(-middle) / middle < repeat_fraction:
+            lower = middle
+        else:
+            upper = middle
+    scaled = (lower + upper) * .5
+    scale = originals / scaled
+    unseen = (1. - single / originals) * math.exp(-scaled)
+    lower, upper = 0., needed / (1. - unseen)
+    for _ in range(40):
+        middle = (lower + upper) * .5
+        if middle + unseen * scale * math.expm1(-middle / scale) < needed:
+            lower = middle
+        else:
+            upper = middle
+    return (lower + upper) * .5
+
+
+class EtaWork:
+    """Keep work samples and handoff state on the journal's checkpoint clock."""
+    def __init__(self):
+        self.points = []
+        self.target = None
+        self.blend_start = None
+        self.handoff_excess = None
+
+    def record(self, originals, full, target, mode):
+        if self.target != target:
+            self.target = target
+            self.blend_start = None
+            self.handoff_excess = None
+        if mode not in ETA_BLEND or not target:
+            return
+        point = (originals, full)
+        if self.points and originals == self.points[-1][0]:
+            self.points[-1] = point
+        else:
+            self.points.append(point)
+            # Coarsen old samples to retain the work span of long runs and
+            # higher resolution in the recent part of the curve.
+            if len(self.points) >= 4096:
+                self.points[:2048] = self.points[:2048:2]
+        if (self.blend_start is None and len(self.points) >= 3
+                and self.points[-2][0] > (4 * originals + 4) // 5
+                and full > self.points[-3][1]):
+            self.blend_start = max(ETA_BLEND[mode][0], full / target)
+        if (self.handoff_excess is None and self.blend_start is not None
+                and full / target >= self.blend_start):
+            self.handoff_excess = originals - full
+
+    def estimate(self, target, mode):
+        work, count = eta_recent_work(self.points, target)
+        if work is None or self.blend_start is None:
+            return work, count, 0.
+        lo, hi = ETA_BLEND[mode]
+        progress = self.points[-1][1] / target
+        weight = min(1., max(0., (progress - self.blend_start) / (hi - lo)))
+        return work, count, weight
+
+
+def eta_pace_settled(samples, window):
+    if len(samples) < 3:
+        return False
+    first, last = samples[0], samples[-1]
+    midpoint = first[0] + (last[0] - first[0] + 1) // 2
+    middle = samples[min(bisect_left(samples, (midpoint,)), len(samples) - 2)]
+    before, after = middle[0] - first[0], last[0] - middle[0]
+    minimum = min(5., window / 4) * 1e6
+    if min(before, after) < minimum:
+        return False
+    early_rate = (middle[1] - first[1]) / before
+    late_rate = (last[1] - middle[1]) / after
+    slower = min(early_rate, late_rate)
+    return slower > 0 and slower >= .9 * max(early_rate, late_rate)
+
+
+def hybrid_eta(samples, target, context, window=300):
+    """Forecast collection work, then convert it using recent original throughput."""
+    result = collection_eta(samples, max(0, target - samples[-1][2]) if samples else target,
+                            window, model='linear')
+    params = context['parameters']
+    mode = params['max_large_primes']
+    if mode not in (1, 2, 3):
+        return result
+    result['model'] = 'hybrid'
+    if not samples:
+        return result
+    _, originals, full = samples[-1]
+    needed = max(0, target - full)
+    recent = recent_samples(samples, window)
+    span = (recent[-1][0] - recent[0][0]) / 1e6
+    rate = (originals - recent[0][1]) / span if span > 0 else 0.
+    ratio, rough = eta_history(context)
+    initial_target = target == params['target_relations']
+    historical = ratio * target - originals if ratio is not None and initial_target else None
+    weight, count = 0., 0
+    wait_for_live = False
+    blend_history = False
+    handoff_due = mode in ETA_BLEND and full >= target * ETA_BLEND[mode][0]
+    if mode == 1:
+        single = context['snapshot']['length_1']
+        live = eta_duplicate_work(originals, full, single, target)
+        weight = float(live is not None)
+    else:
+        curve = context['eta_work']
+        live, count, weight = curve.estimate(target, mode)
+        # A zero-yield window or loss of support during the handoff takes
+        # away the live forecast. Wait for new evidence in either case.
+        handoff_started = curve.blend_start is not None and full / target > curve.blend_start
+        wait_for_live = live is None and handoff_due and (count >= 2 or handoff_started)
+        if historical is not None and curve.handoff_excess is not None:
+            # Use the same prior eligibility for all estimates after handoff.
+            blend_history = curve.handoff_excess <= (ratio - 1.) * target
+            if not blend_history:
+                historical = None
+    if historical is not None and historical < needed:
+        if blend_history and live is not None:
+            # Preserve the handoff when the prior runs out. Its contribution
+            # is now only the physical minimum, with a rough forecast.
+            historical, rough = float(needed), True
+        else:
+            historical = None
+    if needed == 0:
+        work = 0.
+    elif wait_for_live:
+        work, weight = None, 0.
+    elif live is None or (historical is None and initial_target and mode in ETA_BLEND and not handoff_due):
+        work, weight = historical, 0.
+    elif historical is None:
+        work, weight = live, 1.
+    else:
+        work = historical + weight * (live - historical)
+    seconds = 0. if needed == 0 else work / rate if work is not None and rate > 0 else None
+    result.update(seconds=seconds, remaining_originals=work,
+                  historical_originals=historical, live_originals=live,
+                  live_weight=weight, fit_points=count,
+                  rough=(not eta_pace_settled(recent, window) or (weight < 1. and rough)
+                         or (handoff_due and live is None)))
     return result
 UNSIGNED = '''bits policy_first_bits policy_last_bits max_large_primes fb_size
 half_interval q_count poly_d target_relations sieve_start sieve_free_units
@@ -268,7 +507,8 @@ class Journal:
         self.active=dict(id=len(self.contexts)+1,n=str(n),bits=n.bit_length(),
                          multiplier=multiplier,policy=name,parameters=params,
                          pmax=primes[-1],initial_rng=initial_rng,relations=Counter(),families=0,raw_count=0,
-                         snapshot=None,ended=False,samples=deque(maxlen=5000),sample_run=None)
+                         snapshot=None,ended=False,samples=deque(maxlen=5000),sample_run=None,
+                         eta_work=EtaWork(),eta_pace_start=None)
         self.contexts.append(self.active)
 
     def batch_events(self, r, count, ctx):
@@ -353,14 +593,21 @@ class Journal:
                 require(snapshot[key]>=old[key],'decreasing '+key+' within context')
             require(all(snapshot[k]>=old[k] for k in PROGRESS[-8:]),'decreasing cycle histogram')
         ctx['snapshot']=snapshot
+        initial_target=ctx['parameters']['target_relations']
+        target=snapshot['collection_target'] or initial_target
+        ctx['eta_work'].record(raw,full,target,ctx['parameters']['max_large_primes'])
         if ctx['sample_run']!=run:
             ctx['samples'].clear();ctx['sample_run']=run
+            ctx['eta_pace_start']=None
             # A resumed run starts after replay, with these saved counters.
             # Older journals may start at zero, leaving no first interval.
             if not bad_clock and elapsed>0:
                 ctx['samples'].append((0,before,old['full_relations'] if old else 0))
         elif bad_clock:
             ctx['samples'].clear()
+            ctx['eta_pace_start']=None
+        elif old and target!=(old['collection_target'] or initial_target):
+            ctx['eta_pace_start']=elapsed
         if not bad_clock:
             ctx['samples'].append((elapsed,raw,full))
         self.runs[-1]['relations']+=raw-before
@@ -516,10 +763,11 @@ class Journal:
         return dict(totals,peak_rss_bytes=max(snapshot['peak_rss_bytes'] for snapshot in snapshots),
                     runs=recorded,final_runs=final,host_cpu_runs=host_cpu,journal_runs=total_runs,partial=partial)
 
-    def summary(self, window, eta_model='quadratic', eta_horizon=None):
+    def summary(self, window, eta_model='hybrid', eta_horizon=None):
         contexts=[]
         for ctx in self.contexts:
-            item={key:value for key,value in ctx.items() if key not in ('samples','sample_run','raw_count')}
+            item={key:value for key,value in ctx.items() if key not in
+                  ('samples','sample_run','raw_count','eta_work','eta_pace_start')}
             item['relations']=dict(ctx['relations'])
             rate=None
             samples=recent_samples(ctx['samples'],window)
@@ -530,7 +778,14 @@ class Journal:
                     raw=(last[1]-first[1])/seconds;full=(last[2]-first[2])/seconds
                     target=ctx['snapshot']['collection_target'] or ctx['parameters']['target_relations']
                     remaining=max(0,target-last[2])
-                    prediction=collection_eta(samples,remaining,window,eta_model,eta_horizon)
+                    if eta_model=='hybrid':
+                        pace_start=ctx['eta_pace_start']
+                        eta_samples=samples if pace_start is None else [s for s in samples if s[0]>=pace_start]
+                        if ctx is self.active and ctx['sample_run']!=self.runs[-1]['id']:
+                            eta_samples=[]
+                        prediction=hybrid_eta(eta_samples,target,ctx,window)
+                    else:
+                        prediction=collection_eta(samples,remaining,window,eta_model,eta_horizon)
                     rate=dict(run=ctx['sample_run'],window_seconds=seconds,raw_per_second=raw,
                               full_per_second=full,eta=prediction,
                               collection_eta_seconds=prediction['seconds'] if not ctx['ended'] else None)
@@ -554,9 +809,12 @@ class Journal:
 def duration(seconds, rough=False):
     if seconds is None:return 'insufficient progress'
     if rough and seconds<3600:
-        scale,unit=(1,'second') if seconds<60 else (60,'minute')
-        value=max(1,round(seconds/scale))
-        return f'{value} {unit}'+('s' if value!=1 else '')
+        if seconds>=600:
+            return f'{round(seconds/60)} minutes'
+        minutes,remainder=divmod(max(1,round(seconds)),60)
+        parts=[f'{value} {unit}'+('s' if value!=1 else '')
+               for value,unit in ((minutes,'minute'),(remainder,'second')) if value]
+        return ' '.join(parts)
     if seconds<60:return f'{seconds:.1f} seconds'
     if seconds<3600:return f'{seconds/60:.1f} minutes'
     return f'{seconds/3600:.1f} hours'
@@ -567,12 +825,16 @@ def collection_eta_text(ctx, window=300):
     seconds=rate['collection_eta_seconds'] if rate else None
     if seconds is None:return 'waiting for more data'
     if seconds<=0:return duration(seconds)
-    rough=rate['window_seconds']<min(60.0,window)
-    snapshot=ctx['snapshot']
-    if ctx['parameters']['max_large_primes']>0 and snapshot:
-        # A display cue for the early graph, not a confidence bound or model input.
-        full=snapshot['full_relations']
-        rough=rough or 2*(full-snapshot['length_1'])<full
+    eta=rate.get('eta',{})
+    if eta.get('model')=='hybrid':
+        rough=eta.get('rough',False)
+    else:
+        rough=rate['window_seconds']<min(60.0,window)
+        snapshot=ctx['snapshot']
+        if ctx['parameters']['max_large_primes']>0 and snapshot:
+            # The earlier estimators infer work from the completed graph.
+            full=snapshot['full_relations']
+            rough=rough or 2*(full-snapshot['length_1'])<full
     return ('roughly ' if rough else '')+duration(seconds,rough)
 
 
@@ -686,8 +948,8 @@ def main():
     ap.add_argument('--json',action='store_true',help='emit structured results; JSON lines in follow mode')
     ap.add_argument('--eta',action='store_true',help='show compact progress with a collection ETA')
     ap.add_argument('--window',type=float,default=300,help='recent rate window in seconds (default: 300)')
-    ap.add_argument('--eta-model',choices=('quadratic','linear'),default='quadratic',
-                    help='ETA forecast model (default: quadratic with linear fallback)')
+    ap.add_argument('--eta-model',choices=('hybrid','quadratic','linear'),
+                    help='ETA forecast model (default: policy history and recent yield)')
     ap.add_argument('--eta-horizon',type=float,
                     help='maximum seconds of future acceleration (default: one observed window)')
     ap.add_argument('--follow',action='store_true',help='follow appended frames until a final job record, without locking the writer')
@@ -698,6 +960,9 @@ def main():
         ap.error('window and interval must be positive finite values')
     if args.eta_horizon is not None and (not math.isfinite(args.eta_horizon) or args.eta_horizon<=0):
         ap.error('ETA horizon must be a positive finite value')
+    if args.eta_model=='hybrid' and args.eta_horizon is not None:
+        ap.error('--eta-horizon applies to the quadratic ETA model')
+    eta_model=args.eta_model or ('quadratic' if args.eta_horizon is not None else 'hybrid')
     detail=args.detail or args.json or args.verify_relations or args.strict
     journal=None;retry=None;first=True;previous=None
     try:
@@ -710,7 +975,7 @@ def main():
                 retry=str(error);time.sleep(args.interval);continue
             if args.strict and journal.tail:raise InvalidJournal(journal.tail)
             if first or added:
-                info=journal.summary(args.window,args.eta_model,args.eta_horizon)
+                info=journal.summary(args.window,eta_model,args.eta_horizon)
                 if args.json:print(json.dumps(info,sort_keys=True),flush=True)
                 else:
                     if args.eta:previous=display_eta(info,previous,args.window,detail=detail)

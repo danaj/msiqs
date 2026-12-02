@@ -2,6 +2,7 @@
 """Command-line checks for LP policy selection and progress reporting."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -78,10 +79,17 @@ def main():
     assert ordinary.returncode == 0, ordinary.stdout[-3000:] + ordinary.stderr
     assert '2-LP' in ordinary.stdout and f'{n}: {q} {p}' in ordinary.stdout
     assert '# siqs policy two_lp_' in ordinary.stdout
-    progress = [line for line in ordinary.stdout.splitlines() if line.startswith('# siqs relations ')]
+    progress = [line for line in ordinary.stdout.splitlines()
+                if line.startswith('# siqs ') and 'LP-free/s' in line]
+    duration = r'\d+[hms](?: \d+[ms])*'
+    progress_format = re.compile(rf'^# siqs {duration} (?:elapsed|of est {duration})\. '
+                                 r'\d+/\d+ LP-free, \S+ orig, \S+ polys\. '
+                                 r'[\d.]+ LP-free/s, [\d.]+ orig/s, [\d.]+ polys/s')
     assert progress and all(', pending ' not in line for line in progress), ordinary.stdout[-3000:]
+    assert all(progress_format.match(line) for line in progress), progress
+    assert any(' of est ' in line for line in progress), progress
     passed += 1
-    print('PASS 2LP progress omits the pending queue at diagnostic verbosity')
+    print('PASS 2LP progress shows time, counts, and rates at diagnostic verbosity')
 
     readiness_prefix = '# siqs matrix readiness:'
     readiness_start = '# siqs starting matrix readiness checks'
