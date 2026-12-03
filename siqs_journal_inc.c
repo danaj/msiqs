@@ -1019,6 +1019,48 @@ static void sj_read_solve(siqs_journal_t *j) {
   sj_consume(j);
 }
 
+/* Try only the previous FB geometry of the selected policy. sj_attach still
+ * validates the complete resolved context before replaying any work. */
+static const siqs_policy_band_t *sj_replay_fb_policy(
+    siqs_journal_t *j, const mpz_t n, const siqs_policy_band_t *profile,
+    siqs_policy_band_t *legacy) {
+  uint32_t bits, name_length;
+  uint64_t saved_fb;
+  const siqs_policy_band_t *band;
+  siqs_parameters_t params;
+  sj_reader r;
+  mpz_t saved_n;
+  int same_n;
+
+  if (j == NULL || !j->reading) return profile;
+  bits = (uint32_t)mpz_sizeinbase(n, 2);
+  band = profile != NULL ? profile : siqs_policy_band(bits);
+  if (band->legacy_fb_scale == 0.0 || !sj_peek(j) ||
+      j->frame_type != SJ_CONTEXT || j->frame_count != 1) return profile;
+
+  r = sj_frame_reader(j);
+  mpz_init(saved_n);
+  sj_get_mpz(&r, saved_n, (bits + 7U) / 8U);
+  same_n = mpz_cmp(saved_n, n) == 0;
+  mpz_clear(saved_n);
+  if (!same_n) return profile;
+  (void)sj_get64(&r);  /* multiplier */
+  (void)sj_get32(&r);  /* packed-factor row width */
+  name_length = sj_get32(&r);
+  if (name_length > r.left) sj_error(j, "invalid context policy name length");
+  r.data += name_length;
+  r.left -= name_length;
+  if (sj_get64(&r) != bits || sj_get64(&r) != band->first_bits ||
+      sj_get64(&r) != band->last_bits ||
+      sj_get64(&r) != band->production_large_primes) return profile;
+  saved_fb = sj_get64(&r);
+
+  *legacy = *band;
+  legacy->fb_scale = band->legacy_fb_scale;
+  siqs_select_parameters(&params, n, legacy);
+  return saved_fb == params.fb_size ? legacy : profile;
+}
+
 /* Return 1 only for a previously completed attempt; otherwise EOF has been
  * reached and the caller can continue collection and append new frames. */
 static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,

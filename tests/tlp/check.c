@@ -99,7 +99,8 @@ static void policy_table_kernels(void) {
     uint32_t matches = 0;
     siqs_resolve_policy(&ordinary, bits, NULL);
     assert(ordinary.max_large_primes >= 1 && ordinary.max_large_primes <= 2);
-    assert(ordinary.fb_scale == 1.0 && ordinary.lp_scale == 1.0 && ordinary.r2_scale == 1.0);
+    assert(ordinary.fb_scale == (bits >= 331U && bits <= 360U ? 1.10 : 1.0));
+    assert(ordinary.lp_scale == 1.0 && ordinary.r2_scale == 1.0);
     for (i = 0; i < SIQS_TLP_POLICY_BAND_COUNT; ++i) {
       const siqs_policy_band_t *row = &siqs_tlp_policy_bands[i];
       assert(row->first_bits <= row->last_bits);
@@ -116,8 +117,11 @@ static void policy_table_kernels(void) {
     assert(siqs_initial_policy_band(bits, SIQS_OPTION_3LP) == tlp);
     assert(siqs_initial_policy_band(bits, 0) == (bits >= 361U ? tlp : NULL));
     siqs_resolve_policy(&selected, bits, tlp);
-    if (tlp != NULL) assert(selected.max_large_primes == 3);
-    else assert(memcmp(&ordinary, &selected, sizeof(ordinary)) == 0);
+    if (tlp != NULL) {
+      assert(selected.max_large_primes == 3);
+      if (bits >= 361U)
+        assert(selected.fb_scale == (bits <= 430U ? 1.0 : 1.20));
+    } else assert(memcmp(&ordinary, &selected, sizeof(ordinary)) == 0);
     siqs_resolve_policy(&again, bits, NULL);
     assert(memcmp(&ordinary, &again, sizeof(ordinary)) == 0);
   }

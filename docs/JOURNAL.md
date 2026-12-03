@@ -250,12 +250,14 @@ so on.  The header therefore preserves the meaning of every packed row.
 `k*n` is derived from the stored cofactor and multiplier.
 
 Replay independently resolves the attempt's parameters and factor base,
-then requires an exact match with those fields.  It restores the three saved
-starting RNG states before regenerating A selections; caller-provided states
-do not override a recorded context.  An incompatible policy or factor base
-fails before new work is appended.  The format does not promise compatibility
-across arbitrary future code/tuning changes.  Binary64 hosts are required
-by this version.
+then requires an exact match with those fields. For the FB scale updates in
+the 331–360 bit 2-LP and 361–512 bit 3-LP bands, replay can resolve the
+prior scale when its factor-base size matches the recorded context. It
+restores the three saved starting RNG states before regenerating A selections;
+caller-provided states do not override a recorded context. An incompatible
+policy or factor base fails before new work is appended. The format does not
+promise compatibility across arbitrary future code or tuning changes.
+Version 2 requires binary64 hosts.
 
 ### 3: BATCH
 

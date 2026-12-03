@@ -149,6 +149,15 @@ data=path.read_bytes()
 step('wide-header-replay',[str(RESULTS/'journal-attempts'),str(path),'--wide'])
 assert path.read_bytes()==data
 step('wide-header-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+for mode in ('2lp', '3lp'):
+    name = f'legacy-{mode}-fb'
+    path = RESULTS/f'{name}.journal'
+    if path.exists():path.unlink()
+    step(f'{name}-record',[str(RESULTS/'journal-attempts'),f'--{name}',str(path)])
+    data = path.read_bytes()
+    step(f'{name}-replay',[str(EXE),'--journal',str(path)])
+    assert path.read_bytes() == data
+    assert (RESULTS/f'{name}-record.log').read_bytes() == (RESULTS/f'{name}-replay.log').read_bytes()
 step('existing-check-siqs',['make','check'],BUILD)
 step('journal-info',[sys.executable,'-u',str(FIXTURES/'test-journal-info.py')])
 print('All journal, recovery and existing SIQS checks passed.',flush=True)

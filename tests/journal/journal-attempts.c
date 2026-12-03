@@ -144,6 +144,56 @@ static int check_clock(const char *path) {
   return 0;
 }
 
+/* Record an old v2 geometry with real factor-base entries and a saved
+ * family. The ordinary CLI must replay it through its production resolver. */
+static int record_legacy_fb(const char *path, uint32_t bits) {
+  siqs_journal_t *journal;
+  siqs_factor_array_t result;
+  siqs_policy_band_t policy;
+  siqs_ctx_t ctx;
+  siqs_poly_t poly;
+  uint64_t families = 0, polys = 0;
+  mpz_t n, p, q;
+
+  mpz_inits(n, p, q, NULL);
+  mpz_ui_pow_ui(p, 2, (bits - 1) / 2);
+  mpz_add_ui(q, p, 87654321);
+  mpz_add_ui(p, p, 123456);
+  mpz_nextprime(p, p);
+  mpz_nextprime(q, q);
+  mpz_mul(n, p, q);
+
+  policy = *(bits == 331 ? siqs_policy_band(bits) : siqs_tlp_policy_band(bits));
+  policy.fb_scale = bits == 331 ? 1.00 : 0.90;
+  journal = gmp_siqs_journal_open(path, n);
+  siqs_factor_array_init(&result, n);
+  result.journal = journal;
+  siqs_ctx_init(&ctx, n, n, &result, &policy, 0);
+  ctx.matrix_next_target = ctx.params.target_relations;
+  if (!siqs_ctx_allocate(&ctx)) return 3;
+  siqs_poly_init(&ctx, &poly);
+  if (sj_attach(&ctx, &poly, &families, &polys)) return 4;
+  sj_begin_attempt(&ctx);
+  if (!siqs_new_family(&ctx, &poly)) return 5;
+  siqs_sieve_polynomial(&ctx, &poly);
+  ++polys;
+  if (!siqs_insert_divisor(&result, p)) return 6;
+  ctx.factor_found = 1;
+  sj_end_attempt(&ctx);
+  sj_finish_call(journal, n, result.values, result.count);
+  if (mpz_cmp(result.values[0], result.values[1]) > 0)
+    mpz_swap(result.values[0], result.values[1]);
+  gmp_siqs_journal_finish(journal, result.values, result.count, 1);
+  gmp_siqs_journal_close(journal);
+  siqs_poly_clear(&ctx, &poly);
+  siqs_ctx_clear(&ctx);
+  gmp_siqs_free(result.values, result.count);
+  free(result.primality);
+  gmp_printf("%Zd: %Zd %Zd\n", n, p, q);
+  mpz_clears(n, p, q, NULL);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   siqs_journal_t *journal;
   siqs_factor_array_t result;
@@ -153,6 +203,10 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--solve-events") == 0) return check_events(argv[2], 1);
   if (argc == 3 && strcmp(argv[1], "--clock") == 0) return check_clock(argv[2]);
   if (argc == 2 && strcmp(argv[1], "--codecs") == 0) return check_codecs();
+  if (argc == 3 && strcmp(argv[1], "--legacy-2lp-fb") == 0)
+    return record_legacy_fb(argv[2], 331);
+  if (argc == 3 && strcmp(argv[1], "--legacy-3lp-fb") == 0)
+    return record_legacy_fb(argv[2], 361);
   if (argc != 2 && (argc != 3 || strcmp(argv[2], "--wide") != 0)) return 2;
   wide = argc == 3;
   mpz_init_set_str(n, "1000000016000000063", 10);

@@ -612,6 +612,7 @@ typedef struct {
   double fb_scale;
   double lp_scale;
   double r2_scale;
+  double legacy_fb_scale;  /* Previous FB scale for a matching journal context. */
 } siqs_policy_band_t;
 
 typedef struct {
@@ -840,7 +841,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
   { "two_lp_high_q12_interval_rise", 311, 330, 2, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(248.0, 280.0, 311, 330), SIQS_R_DERIVED_FROM_LP,
     16, 384, 160, 96, 0, 0,
-    /* Geometry meets the next band's 331-bit setup. */
+    /* Continue the FB coefficient and interval ramps to 331 bits. */
     SIQS_POLICY_RAMP(0.31138, 0.31466, 311, 331),
     SIQS_POLICY_RAMP(0.25, 0.44, 311, 331),
     SIQS_POLICY_RATIO(0.15231778066, 39, -1, 50),
@@ -853,7 +854,8 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_LINEAR(0.31466, 0.00020, 331),               /* FB      */
     SIQS_POLICY_RAMP(0.44, 0.5071, 331, 360),                /* M       */
     SIQS_POLICY_RATIO(0.15231778066, 19, -1, 50),            /* M ratio */
-    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0, 0,0,0},   /* sieve-e */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
+    .fb_scale = 1.10, .legacy_fb_scale = 1.00 },
   /* Shorter M screened at 380/400 bits. */
   { "two_lp_high_q12_interval_finish", 361, 400,
     2, 12, 12, 0, 0,
@@ -938,7 +940,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RAMP(0.5046, 0.4063, 361, 400),              /* M       */
     SIQS_POLICY_RATIO(0.15231778066, -11, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
-    .fb_scale = 0.90, .lp_scale = 1.10, .r2_scale = 4.0 },
+    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 0.90 },
   { "3lp_q12_high_level", 401, 430,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(384.0, 416.0, 401, 430),                /* K_L     */
@@ -948,7 +950,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RAMP(0.4038, 0.3040, 401, 430),              /* M */
     SIQS_POLICY_RATIO(0.15231778066, -51, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
-    .fb_scale = 0.90, .lp_scale = 1.10, .r2_scale = 4.0 },
+    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 0.90 },
   { "3lp_q13_vhigh", 431, 512,
     3, 13, 12, 0, 0,
     SIQS_POLICY_RAMP(416.0, 512.0, 431, 512),                /* K_L     */
@@ -959,7 +961,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RATIO(0.15231778066, -81, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
-    .fb_scale = 1.10, .lp_scale = 1.10, .r2_scale = 4.0 }
+    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 1.10 }
 };
 
 /* Retry low q=1/q=2 failures with q=1 at 8K and 16K.
@@ -7293,8 +7295,10 @@ static int siqs_try_policy(const mpz_t original, const mpz_t n,
                            mpz_t divisor, mpz_t root, int verbose,
                            uint32_t nthreads) {
   siqs_ctx_t ctx;
+  siqs_policy_band_t legacy;
   int factor_found = 0;
 
+  profile = sj_replay_fb_policy(result->journal, n, profile, &legacy);
   siqs_ctx_init(&ctx, original, n, result, profile, verbose);
   ctx.nthreads = nthreads;
 #ifdef DMSIQS

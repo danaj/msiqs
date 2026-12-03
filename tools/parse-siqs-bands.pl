@@ -85,9 +85,7 @@ for my $field (split /;/, $struct) {
   push @fields, $1;
 }
 my %field_index = map { $fields[$_] => $_ } 0 .. $#fields;
-my $required_fields = @fields;
-$required_fields -= 3
-  if join(',', @fields[-3 .. -1]) eq 'fb_scale,lp_scale,r2_scale';
+my $required_fields = $field_index{fb_scale} // scalar @fields;
 my @bands;
 for my $row (split_top_level($array)) {
   $row =~ /^\s*\{(.*)\}\s*$/s or die "unrecognized band row: $row\n";
