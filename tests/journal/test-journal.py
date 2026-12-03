@@ -417,7 +417,8 @@ def main():
         assert path.read_bytes() == damaged
         check('corrupt frame length rejected instead of discarding a valid suffix')
 
-        # A well-checksummed context for the wrong resolved parameters must fail.
+        # A well-checksummed context with a multiplier inconsistent with its
+        # saved polynomial geometry/factor base must fail.
         path = tmp/'bad-context.journal'
         damaged = bytearray(data)
         start,end,_,_ = next(f for f in parsed if f[2] == 2)
@@ -427,9 +428,36 @@ def main():
         struct.pack_into('<I',damaged,start+52,zlib.crc32(damaged[start:start+52]+damaged[start+FRAME.size:end]))
         path.write_bytes(damaged)
         p = run(n,path,ok=False)
-        assert 'resolved parameters, factor base, or attempt differs' in p.stdout+p.stderr
+        assert 'invalid saved ' in p.stdout+p.stderr
         assert path.read_bytes() == damaged
-        check('compatible input with different context rejected')
+        check('inconsistent saved context rejected, file unchanged')
+
+        # Remove the penultimate eligible prime while keeping the size fields
+        # and checksums consistent and leaving the largest prime unchanged.
+        path = tmp/'incomplete-factor-base.journal'
+        payload = bytearray(data[start+FRAME.size:end])
+        name_length_at = 4 + length + 8 + 4
+        name_length, = struct.unpack_from('<I',payload,name_length_at)
+        params_at = name_length_at + 4 + name_length
+        fb_size_at, target_at = params_at + 4*8, params_at + 8*8
+        fb_size, = struct.unpack_from('<Q',payload,fb_size_at)
+        target, = struct.unpack_from('<Q',payload,target_at)
+        count_at = len(payload) - 24 - 12*fb_size - 4
+        row_at = count_at + 4 + 12*(fb_size-2)
+        del payload[row_at:row_at+12]
+        struct.pack_into('<Q',payload,fb_size_at,fb_size-1)
+        struct.pack_into('<Q',payload,target_at,target-1)
+        struct.pack_into('<I',payload,count_at,fb_size-1)
+        header = bytearray(data[start:start+FRAME.size])
+        struct.pack_into('<I',header,16,len(payload))
+        struct.pack_into('<I',header,48,zlib.crc32(header[:48]))
+        struct.pack_into('<I',header,52,zlib.crc32(payload,zlib.crc32(header[:52])))
+        damaged = data[:start] + header + payload
+        path.write_bytes(damaged)
+        p = run(n,path,ok=False)
+        assert 'saved factor base omits an eligible prime' in p.stdout+p.stderr
+        assert path.read_bytes() == damaged
+        check('saved factor base must include every eligible prime through pmax')
 
         path = tmp/'cofactor-calls.journal'
         run(SMALL**2, path)

@@ -637,12 +637,17 @@ void gmp_siqs_journal_close(siqs_journal_t *j) {
 /* Fields are encoded individually: never write C structs, pointers, padding,
  * native mpz limbs, or native integer byte order. Floating fields use binary64. */
 #define SJ_PARAMETER_U(X) \
- X(bits) X(policy_first_bits) X(policy_last_bits) X(max_large_primes) \
- X(fb_size) X(half_interval) X(q_count) X(poly_d) X(target_relations) \
- X(sieve_start) X(sieve_free_units) X(sieve_start_prime_floor) X(fb_floor) \
- X(relation_extra) X(multiplier_refine_divisor) X(fixed_half_interval) \
- X(sieve_initial) X(stage1_bias) X(sieve_raw_scores) X(sieve_saturating) \
- X(sieve_score_bound) X(large_prime_bound) X(smooth_bound) X(tlp_cutoff)
+ X(bits, uint32_t) X(policy_first_bits, uint32_t) X(policy_last_bits, uint32_t) \
+ X(max_large_primes, uint32_t) X(fb_size, uint32_t) X(half_interval, uint32_t) \
+ X(q_count, uint32_t) X(poly_d, uint32_t) X(target_relations, uint32_t) \
+ X(sieve_start, uint32_t) X(sieve_free_units, uint32_t) \
+ X(sieve_start_prime_floor, uint32_t) X(fb_floor, uint32_t) \
+ X(relation_extra, uint32_t) X(multiplier_refine_divisor, uint32_t) \
+ X(fixed_half_interval, uint32_t) \
+ X(sieve_initial, uint8_t) X(stage1_bias, uint8_t) \
+ X(sieve_raw_scores, uint8_t) X(sieve_saturating, uint8_t) \
+ X(sieve_score_bound, uint16_t) X(large_prime_bound, uint64_t) \
+ X(smooth_bound, uint64_t) X(tlp_cutoff, uint32_t)
 #define SJ_PARAMETER_D(X) \
  X(lp_multiplier) X(residual_multiplier) X(sieve_start_index_exponent) \
  X(fb_coefficient) X(interval_scale) X(sieve_hit_exponent) \
@@ -655,17 +660,22 @@ void gmp_siqs_journal_close(siqs_journal_t *j) {
 #define SJ_COUNT_COUNTER(field) + 1
 enum { SJ_COUNTER_COUNT = 0 SJ_COUNTERS(SJ_COUNT_COUNTER) };
 #undef SJ_COUNT_COUNTER
-static void sj_context(siqs_ctx_t *ctx, sj_buffer *b) {
-  uint32_t i; size_t name = strlen(ctx->params.policy_name);
-  static const char policy_tag[] = ";tlp-policy-v1:r1:g1:e0:b0000000000000000";
-  size_t tag_size = ctx->tlp_policy != NULL ? sizeof(policy_tag) - 1U : 0;
+static const char sj_tlp_policy_tag[] = ";tlp-policy-v1:r1:g1:e0:b0000000000000000";
+
+static void sj_check_binary64(void) {
   if (sizeof(double) != sizeof(uint64_t) || DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024)
     croak("SIQS journal: binary64 doubles required by this journal format");
+}
+
+static void sj_context(siqs_ctx_t *ctx, sj_buffer *b) {
+  uint32_t i; size_t name = strlen(ctx->params.policy_name);
+  size_t tag_size = ctx->tlp_policy != NULL ? sizeof(sj_tlp_policy_tag) - 1U : 0;
+  sj_check_binary64();
   sj_mpz(b, ctx->n); sj_u64(b, ctx->multiplier);
   sj_u32(b, SIQS_PACKED_FACTOR_ROW_BITS); sj_u32(b, (uint32_t)(name + tag_size));
   sj_bytes(b, ctx->params.policy_name, name);
-  if (tag_size != 0) sj_bytes(b, policy_tag, tag_size);
-#define SJ_PUT_U(field) sj_u64(b, (uint64_t)ctx->params.field);
+  if (tag_size != 0) sj_bytes(b, sj_tlp_policy_tag, tag_size);
+#define SJ_PUT_U(field, type) sj_u64(b, (uint64_t)ctx->params.field);
   SJ_PARAMETER_U(SJ_PUT_U)
 #undef SJ_PUT_U
 #define SJ_PUT_D(field) { uint64_t word; memcpy(&word, &ctx->params.field, 8); sj_u64(b, word); }
@@ -1019,46 +1029,149 @@ static void sj_read_solve(siqs_journal_t *j) {
   sj_consume(j);
 }
 
-/* Try only the previous FB geometry of the selected policy. sj_attach still
- * validates the complete resolved context before replaying any work. */
-static const siqs_policy_band_t *sj_replay_fb_policy(
-    siqs_journal_t *j, const mpz_t n, const siqs_policy_band_t *profile,
-    siqs_policy_band_t *legacy) {
-  uint32_t bits, name_length;
-  uint64_t saved_fb;
-  const siqs_policy_band_t *band;
-  siqs_parameters_t params;
-  sj_reader r;
+static void sj_restore_factor_base(siqs_ctx_t *ctx, sj_reader *r) {
+  siqs_journal_t *j = ctx->journal;
+  uint32_t i, previous = 0, previous_weight = 0;
+  uint32_t count = sj_get32(r);
+  PR32_ITER(iter);
+
+  if (count != ctx->params.fb_size || r->left != (size_t)count * 12U + 24U)
+    sj_error(j, "invalid saved factor-base length");
+  ctx->fb = siqs_calloc(count, sizeof(*ctx->fb));
+  for (i = 0; i < count; i++) {
+    uint32_t prime = sj_get32(r), root = sj_get32(r), weight = sj_get32(r);
+    uint32_t prime_check;
+    if (prime <= previous || prime >= UINT32_C(0x80000000) ||
+        (i == 0 && prime != 2) || root >= prime ||
+        weight == 0 || weight < previous_weight || weight >= SIQS_SIEVE_SCORE_TOP ||
+        (uint64_t)root * root % prime != mpz_fdiv_ui(ctx->kn, prime))
+      sj_error(j, "invalid saved factor-base entry");
+    /* The residual splitter assumes all eligible primes through pmax are
+     * represented. The first row is 2, so every skipped prime is odd. */
+    while ((prime_check = pr32_iter_next(&iter)) != 0 && prime_check < prime) {
+      uint32_t residue = (uint32_t)mpz_fdiv_ui(ctx->kn, prime_check);
+      if (siqs_jacobi_reduced_odd_u32(residue, prime_check) >= 0)
+        sj_error(j, "saved factor base omits an eligible prime");
+    }
+    if (prime_check != prime)
+      sj_error(j, "invalid saved factor-base prime");
+    ctx->fb[i].p = previous = prime;
+    ctx->fb[i].sqrt_kn = root;
+    ctx->fb[i].logp = (uint8_t)weight;
+    previous_weight = weight;
+  }
+  pr32_iter_destroy(&iter);
+  ctx->largest_fb_prime = previous;
+  if (ctx->params.large_prime_bound < previous)
+    sj_error(j, "saved large-prime bound is below the factor base");
+}
+
+/* Restore resolved geometry before the allocation of polynomial, sieve and
+ * collector state. Leave the frame pending for sj_attach and RNG replay. */
+static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
+  siqs_journal_t *j = ctx->journal;
+  siqs_parameters_t *p = &ctx->params;
+  uint32_t bits = (uint32_t)mpz_sizeinbase(ctx->n, 2);
+  size_t i, name_length;
+  const unsigned char *name;
+  uint64_t multiplier;
+  sj_reader r = sj_frame_reader(j);
   mpz_t saved_n;
   int same_n;
 
-  if (j == NULL || !j->reading) return profile;
-  bits = (uint32_t)mpz_sizeinbase(n, 2);
-  band = profile != NULL ? profile : siqs_policy_band(bits);
-  if (band->legacy_fb_scale == 0.0 || !sj_peek(j) ||
-      j->frame_type != SJ_CONTEXT || j->frame_count != 1) return profile;
-
-  r = sj_frame_reader(j);
+  if (j->frame_count != 1)
+    sj_error(j, "invalid saved context count");
+  sj_check_binary64();
   mpz_init(saved_n);
   sj_get_mpz(&r, saved_n, (bits + 7U) / 8U);
-  same_n = mpz_cmp(saved_n, n) == 0;
+  same_n = mpz_cmp(saved_n, ctx->n) == 0;
   mpz_clear(saved_n);
-  if (!same_n) return profile;
-  (void)sj_get64(&r);  /* multiplier */
-  (void)sj_get32(&r);  /* packed-factor row width */
+  if (!same_n)
+    sj_error(j, "saved context cofactor differs from the current attempt");
+  multiplier = sj_get64(&r);
+  if (multiplier == 0 || multiplier > 4095U || !siqs_squarefree_small((uint32_t)multiplier))
+    sj_error(j, "invalid saved multiplier");
+  ctx->multiplier = (unsigned long)multiplier;
+  mpz_mul_ui(ctx->kn, ctx->n, ctx->multiplier);
+  if (sj_get32(&r) != SIQS_PACKED_FACTOR_ROW_BITS)
+    sj_error(j, "unsupported saved packed-factor row width");
   name_length = sj_get32(&r);
-  if (name_length > r.left) sj_error(j, "invalid context policy name length");
+  if (name_length == 0 || name_length > r.left)
+    sj_error(j, "invalid saved policy name length");
+  name = r.data;
   r.data += name_length;
   r.left -= name_length;
-  if (sj_get64(&r) != bits || sj_get64(&r) != band->first_bits ||
-      sj_get64(&r) != band->last_bits ||
-      sj_get64(&r) != band->production_large_primes) return profile;
-  saved_fb = sj_get64(&r);
 
-  *legacy = *band;
-  legacy->fb_scale = band->legacy_fb_scale;
-  siqs_select_parameters(&params, n, legacy);
-  return saved_fb == params.fb_size ? legacy : profile;
+#define SJ_GET_U(field, type) do { \
+    uint64_t word = sj_get64(&r); \
+    p->field = (type)word; \
+    if ((uint64_t)p->field != word) sj_error(j, "invalid saved " #field); \
+  } while (0);
+  SJ_PARAMETER_U(SJ_GET_U)
+#undef SJ_GET_U
+#define SJ_GET_D(field) do { \
+    uint64_t word = sj_get64(&r); \
+    memcpy(&p->field, &word, sizeof(word)); \
+    if (!isfinite(p->field)) sj_error(j, "invalid saved " #field); \
+  } while (0);
+  SJ_PARAMETER_D(SJ_GET_D)
+#undef SJ_GET_D
+
+  if (p->bits != bits || p->policy_first_bits > bits || p->policy_last_bits < bits ||
+      p->max_large_primes < 1 || p->max_large_primes > 3 ||
+      p->q_count == 0 || p->q_count > SIQS_MAX_A_PRIMES ||
+      p->fb_size <= p->q_count || p->fb_size > SIQS_PACKED_FACTOR_ROW_MASK ||
+      p->poly_d != (mpz_fdiv_ui(ctx->kn, 8) == 1 ? 2U : 1U) ||
+      p->half_interval < SIQS_SIEVE_ALIGN || p->half_interval > SIQS_HALF_INTERVAL_MAX ||
+      (p->half_interval & (SIQS_SIEVE_ALIGN - 1U)) != 0 ||
+      p->target_relations != (uint64_t)p->fb_size + 1U + p->relation_extra ||
+      p->target_relations > (p->max_large_primes == 3 ? UINT32_MAX - 1024U :
+                             p->fb_size + 1U + SIQS_MAX_EXTRA_RELS) ||
+      p->large_prime_bound > SIQS_LP_MAX || p->smooth_bound == 0)
+    sj_error(j, "invalid saved SIQS parameters");
+  if (p->sieve_start == 0 || p->sieve_start >= p->fb_size ||
+      p->sieve_start > SIQS_POSTFILTER_MAX_SMALL ||
+      p->sieve_free_units >= SIQS_SIEVE_SCORE_TOP || p->sieve_initial >= SIQS_SIEVE_SCORE_TOP ||
+      p->sieve_raw_scores > 1 || p->sieve_saturating > p->sieve_raw_scores ||
+      (!p->sieve_raw_scores && (uint32_t)p->sieve_initial + p->stage1_bias > SIQS_SIEVE_SCORE_MAX) ||
+      p->sieve_score_bound > SIQS_SIEVE_SCORE_MAX + 1U || p->log_scale <= 0.0 ||
+      p->sieve_hit_bound_nominal <= 0.0 || p->sieve_hit_bound < p->sieve_hit_bound_nominal)
+    sj_error(j, "invalid saved sieve parameters");
+
+  if (lp_mode == SIQS_OPTION_2LP && p->max_large_primes > 2)
+    sj_error(j, "saved large-prime mode conflicts with --2lp");
+  if (lp_mode == SIQS_OPTION_3LP && p->max_large_primes != 3 && siqs_tlp_policy_band(bits) != NULL)
+    sj_error(j, "saved large-prime mode conflicts with --3lp");
+
+  if (p->max_large_primes == 3) {
+    const size_t tag_length = sizeof(sj_tlp_policy_tag) - 1U;
+    if (name_length <= tag_length ||
+        memcmp(name + name_length - tag_length, sj_tlp_policy_tag, tag_length) != 0)
+      sj_error(j, "unsupported saved 3LP cofactor policy");
+    name_length -= tag_length;
+  }
+  for (i = 0; i < name_length; i++)
+    if (name[i] < 0x20U || name[i] > 0x7eU)
+      sj_error(j, "invalid saved policy name");
+  ctx->saved_policy_name = siqs_malloc(name_length + 1U);
+  memcpy(ctx->saved_policy_name, name, name_length);
+  ctx->saved_policy_name[name_length] = '\0';
+  p->policy_name = ctx->saved_policy_name;
+  p->fb_scale = p->lp_scale = p->r2_scale = 1.0;
+  ctx->active_sieve_initial = p->sieve_initial;
+
+  sj_restore_factor_base(ctx, &r);
+  if (p->max_large_primes == 3) {
+    double upper = p->tlp_smooth_bound;
+    if (p->tlp_cutoff <= ctx->largest_fb_prime)
+      sj_error(j, "saved 3LP prime cutoff is below or at the factor base");
+    siqs_tlp_set_upper(ctx);
+    if (p->tlp_smooth_bound != upper)
+      sj_error(j, "invalid saved 3LP bounds");
+    siqs_tlp_policy_init(ctx);
+  } else if (p->tlp_cutoff != 0 || p->tlp_smooth_bound != 0.0) {
+    sj_error(j, "saved 3LP bounds outside 3LP mode");
+  }
 }
 
 /* Return 1 only for a previously completed attempt; otherwise EOF has been

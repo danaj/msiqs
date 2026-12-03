@@ -51,10 +51,10 @@ def main():
     module.loader.exec_module(checks)
     path = RESULTS / 'tlp-interrupted.journal'
     assert not path.exists(), 'use a fresh SIQS_JOURNAL_TEST_DIR'
-    command = [args.executable, '--3lp', *thread_args, '-vvv', '--journal', str(path)]
+    command = [args.executable, *thread_args, '-vvv', '--journal', str(path)]
     print('TLP integration artifacts:', RESULTS, flush=True)
     with (RESULTS / 'tlp-interrupted.log').open('w') as log:
-        process = subprocess.Popen(command + [str(N)], stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(command + ['--3lp', str(N)], stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline and process.poll() is None:
@@ -76,9 +76,9 @@ def main():
                               capture_output=True, text=True, timeout=60)
     (RESULTS / 'tlp-policy-mismatch.log').write_text(mismatch.stdout + mismatch.stderr)
     assert mismatch.returncode != 0
-    assert 'resolved parameters, factor base, or attempt differs' in mismatch.stderr
+    assert 'saved large-prime mode conflicts with --2lp' in mismatch.stderr
     assert path.read_bytes() == saved, 'policy mismatch changed the journal'
-    print('PASS interrupted TLP rejects ordinary-policy restart without writing', flush=True)
+    print('PASS interrupted TLP rejects explicit --2lp without writing', flush=True)
 
     with (RESULTS / 'tlp-resumed.log').open('w') as log:
         resumed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
@@ -92,7 +92,7 @@ def main():
     assert '# siqs matrix:' in output and ', 0 LP rows' in output
     assert f'# siqs resuming journal {path}' in output
     assert any(line.startswith('# siqs solve: ') for line in output.splitlines())
-    print('PASS resumed TLP factors the input through an LP-free matrix', flush=True)
+    print('PASS resume inherits the saved TLP mode and factors through an LP-free matrix', flush=True)
 
     inspected = subprocess.run([sys.executable, str(TOOL), '--json', '--verify-relations',
                                 str(path)], capture_output=True, text=True, timeout=180)

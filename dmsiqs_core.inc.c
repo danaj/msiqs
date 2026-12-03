@@ -141,21 +141,10 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
   if (!ds_reader_done(r) || p->large_prime_bound < previous) goto invalid;
   ctx->largest_fb_prime = previous;
   if (p->max_large_primes == 3) {
-    mpz_t cutoff;
-    int valid;
-    /* Check the bounds before calling the normal 3LP setup, which assumes
-     * internally generated parameters. */
-    mpz_init(cutoff);
-    siqs_mpz_set_u64(ctx->tlp_upper, p->large_prime_bound);
-    mpz_mul_ui(ctx->tlp_upper, ctx->tlp_upper, previous);
-    mpz_mul_ui(ctx->tlp_upper, ctx->tlp_upper, previous);
-    mpz_root(cutoff, ctx->tlp_upper, 3);
-    mpz_mul_ui(cutoff, cutoff, SIQS_TLP_CUTOFF_NUMERATOR);
-    mpz_fdiv_q_ui(cutoff, cutoff, SIQS_TLP_CUTOFF_DENOMINATOR);
-    valid = p->tlp_cutoff > previous && mpz_cmp_ui(cutoff, p->tlp_cutoff) == 0;
-    mpz_clear(cutoff);
-    if (!valid) goto invalid;
-    siqs_tlp_set_bounds(ctx);
+    /* The host sends the resolved cutoff, which can come from a journal. */
+    if (p->tlp_cutoff <= previous) goto invalid;
+    siqs_tlp_set_upper(ctx);
+    siqs_tlp_policy_init(ctx);
     ctx->residual_first = 1;
   }
   siqs_factor_array_init(result, ctx->n);

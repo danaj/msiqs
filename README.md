@@ -94,10 +94,9 @@ python3 tools/journal-info.py --follow --eta job.journal
 ```
 
 The [journal guide](docs/JOURNAL.md) describes restart behavior, inspection and
-the file format. Journalling is off unless requested.
-Use the same policy selection when restarting a journal: if the initial
-command used `--2lp` or `--3lp`, repeat that option on restart. Journals are
-release-specific; this release writes and reads format version 2 only.
+the file format. Journalling is off unless requested. On restart, the journal
+supplies the LP mode and resolved SIQS parameters for the saved attempt.
+This release reads and writes version 2 journals.
 
 ### Embedding in C
 

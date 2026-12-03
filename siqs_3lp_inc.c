@@ -34,23 +34,29 @@ static void siqs_tlp_policy_clear(siqs_ctx_t *ctx) {
   ctx->tlp_policy = NULL;
 }
 
-static void siqs_tlp_set_bounds(siqs_ctx_t *ctx) {
+/* The exact R3 is part of the current 3LP recipe. Both saved and new jobs
+ * derive it from the resolved LP bound and last factor-base prime. */
+static void siqs_tlp_set_upper(siqs_ctx_t *ctx) {
   uint64_t pmax = ctx->largest_fb_prime;
   siqs_parameters_t *p = &ctx->params;
-  mpz_t root;
-  mpz_init(root);
   siqs_mpz_set_u64(ctx->tlp_upper, p->large_prime_bound);
   mpz_mul_ui(ctx->tlp_upper, ctx->tlp_upper, (unsigned long)pmax);
   mpz_mul_ui(ctx->tlp_upper, ctx->tlp_upper, (unsigned long)pmax);
   if (mpz_sizeinbase(ctx->tlp_upper, 2) > 128)
     croak("SIQS 3LP: R3 exceeds the pending-record envelope");
   p->tlp_smooth_bound = mpz_get_d(ctx->tlp_upper);
+}
+
+static void siqs_tlp_set_bounds(siqs_ctx_t *ctx) {
+  mpz_t root;
+  mpz_init(root);
+  siqs_tlp_set_upper(ctx);
   mpz_root(root, ctx->tlp_upper, 3);
   mpz_mul_ui(root, root, SIQS_TLP_CUTOFF_NUMERATOR);
   mpz_fdiv_q_ui(root, root, SIQS_TLP_CUTOFF_DENOMINATOR);
-  if (mpz_cmp_ui(root, pmax) <= 0 || mpz_cmp_ui(root, UINT32_MAX) > 0)
+  if (mpz_cmp_ui(root, ctx->largest_fb_prime) <= 0 || mpz_cmp_ui(root, UINT32_MAX) > 0)
     croak("SIQS 3LP: prime cutoff outside (P,UINT32_MAX]");
-  p->tlp_cutoff = (uint32_t)mpz_get_ui(root);
+  ctx->params.tlp_cutoff = (uint32_t)mpz_get_ui(root);
   mpz_clear(root);
   siqs_tlp_policy_init(ctx);
 }

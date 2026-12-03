@@ -117,6 +117,23 @@ data=path.read_bytes()
 step('attempt-replay',[str(RESULTS/'journal-attempts'),str(path)])
 assert path.read_bytes()==data
 step('attempt-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+path = RESULTS/'retired-recovery.journal'
+if path.exists():path.unlink()
+step('retired-recovery-record',[str(RESULTS/'journal-attempts'),'--retired-recovery',str(path)])
+data = path.read_bytes()
+step('retired-recovery-resume',[str(EXE),'--journal',str(path)])
+assert path.read_bytes().startswith(data)
+assert (RESULTS/'retired-recovery-resume.log').read_text().strip() == '307973812251397: 15106783 20386459'
+path = RESULTS/'setup-recovery.journal'
+if path.exists():path.unlink()
+step('setup-recovery-record',[str(RESULTS/'journal-attempts'),'--setup-recovery',str(path)])
+data = path.read_bytes()
+step('setup-recovery-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+setup_recovery = json.loads((RESULTS/'setup-recovery-info.log').read_text())
+assert len(setup_recovery['contexts']) == len(setup_recovery['returned_partitions']) == 1
+step('setup-recovery-replay',[str(EXE),'--journal',str(path)])
+assert (RESULTS/'setup-recovery-replay.log').read_text().strip() == '551903297279: 257 2147483647'
+assert path.read_bytes() == data
 step('build-graph',['perl','tools/build-siqs.pl','--cflags','-O2',
                     '--output',str(RESULTS/'journal-graph'),str(FIXTURES/'journal-graph.c'),
                     str(BUILD/'lanczos.c'),str(BUILD/'pr32_iter.c'),
@@ -158,6 +175,37 @@ for mode in ('2lp', '3lp'):
     step(f'{name}-replay',[str(EXE),'--journal',str(path)])
     assert path.read_bytes() == data
     assert (RESULTS/f'{name}-record.log').read_bytes() == (RESULTS/f'{name}-replay.log').read_bytes()
+
+path = RESULTS/'interrupted-geometry.journal'
+if path.exists():path.unlink()
+step('interrupted-geometry-record',[str(RESULTS/'journal-attempts'),'--interrupted-geometry',str(path)])
+expected = (RESULTS/'interrupted-geometry-record.log').read_text().strip()
+data = path.read_bytes()
+step('interrupted-geometry-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+interrupted = json.loads((RESULTS/'interrupted-geometry-info.log').read_text())
+assert interrupted['job_end'] is None and len(interrupted['contexts']) == 1
+saved = interrupted['contexts'][0]
+assert saved['families'] == 1 and interrupted['relation_count'] > 0
+step('saved-geometry-resume',[str(EXE),'--journal',str(path)])
+assert path.read_bytes().startswith(data)
+assert (RESULTS/'saved-geometry-resume.log').read_text().strip() == expected
+step('saved-geometry-info',[sys.executable,str(BUILD/'tools/journal-info.py'),
+                           '--json','--verify-relations',str(path)])
+resumed = json.loads((RESULTS/'saved-geometry-info.log').read_text())
+assert resumed['job_end']['complete'] and len(resumed['contexts']) == 1
+assert resumed['contexts'][0]['parameters'] == saved['parameters']
+assert resumed['contexts'][0]['families'] > saved['families']
+assert resumed['relation_congruences_verified'] == resumed['relation_count']
+
+fresh = RESULTS/'fresh-geometry.journal'
+if fresh.exists():fresh.unlink()
+step('fresh-geometry-factor',[str(EXE),'--journal',str(fresh),interrupted['n']])
+assert (RESULTS/'fresh-geometry-factor.log').read_text().strip() == expected
+step('fresh-geometry-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(fresh)])
+params = json.loads((RESULTS/'fresh-geometry-info.log').read_text())['contexts'][0]['parameters']
+for field in ('fb_coefficient', 'fb_size', 'half_interval'):
+    assert params[field] != saved['parameters'][field], field
+
 step('existing-check-siqs',['make','check'],BUILD)
 step('journal-info',[sys.executable,'-u',str(FIXTURES/'test-journal-info.py')])
 print('All journal, recovery and existing SIQS checks passed.',flush=True)

@@ -144,9 +144,10 @@ static int check_clock(const char *path) {
   return 0;
 }
 
-/* Record an old v2 geometry with real factor-base entries and a saved
- * family. The ordinary CLI must replay it through its production resolver. */
-static int record_legacy_fb(const char *path, uint32_t bits) {
+/* Record v2 geometry with real factor-base entries and a saved family.
+ * The unfinished fixture deliberately uses a different FB curve and M. */
+static int record_saved_geometry(const char *path, uint32_t bits,
+                                  int interrupted) {
   siqs_journal_t *journal;
   siqs_factor_array_t result;
   siqs_policy_band_t policy;
@@ -163,27 +164,49 @@ static int record_legacy_fb(const char *path, uint32_t bits) {
   mpz_nextprime(q, q);
   mpz_mul(n, p, q);
 
-  policy = *(bits == 331 ? siqs_policy_band(bits) : siqs_tlp_policy_band(bits));
-  policy.fb_scale = bits == 331 ? 1.00 : 0.90;
+  policy = *(bits < 361 ? siqs_policy_band(bits) : siqs_tlp_policy_band(bits));
+  if (interrupted) {
+    siqs_parameters_t stock;
+    siqs_select_parameters(&stock, n, &policy);
+    policy.name = "journal_saved_geometry_fixture";
+    policy.fb_coefficient.begin += 0.012;
+    policy.fixed_half_interval = stock.half_interval + 8U * SIQS_SIEVE_ALIGN;
+  } else {
+    policy.fb_scale = bits == 331 ? 1.00 : 0.90;
+  }
   journal = gmp_siqs_journal_open(path, n);
   siqs_factor_array_init(&result, n);
   result.journal = journal;
   siqs_ctx_init(&ctx, n, n, &result, &policy, 0);
   ctx.matrix_next_target = ctx.params.target_relations;
+  ctx.use_bids = siqs_bids_enabled(&ctx);
+  ctx.bids_cap = ctx.params.fb_size + 1U + SIQS_BIDS_EXTRA_RELS;
   if (!siqs_ctx_allocate(&ctx)) return 3;
+  if (!interrupted && ctx.params.max_large_primes == 3) {
+    /* A prior policy can resolve a different cutoff for the same LP and R3. */
+    ctx.params.tlp_cutoff -= (ctx.params.tlp_cutoff - ctx.largest_fb_prime) / 2U;
+    siqs_tlp_policy_clear(&ctx);
+    siqs_tlp_policy_init(&ctx);
+  }
   siqs_poly_init(&ctx, &poly);
   if (sj_attach(&ctx, &poly, &families, &polys)) return 4;
   sj_begin_attempt(&ctx);
   if (!siqs_new_family(&ctx, &poly)) return 5;
-  siqs_sieve_polynomial(&ctx, &poly);
-  ++polys;
-  if (!siqs_insert_divisor(&result, p)) return 6;
-  ctx.factor_found = 1;
-  sj_end_attempt(&ctx);
-  sj_finish_call(journal, n, result.values, result.count);
-  if (mpz_cmp(result.values[0], result.values[1]) > 0)
-    mpz_swap(result.values[0], result.values[1]);
-  gmp_siqs_journal_finish(journal, result.values, result.count, 1);
+  do {
+    siqs_sieve_polynomial(&ctx, &poly);
+    ++polys;
+  } while (interrupted && !ctx.factor_found && siqs_next_B(&ctx, &poly));
+  if (interrupted) {
+    sj_flush(&ctx);
+  } else {
+    if (!siqs_insert_divisor(&result, p)) return 6;
+    ctx.factor_found = 1;
+    sj_end_attempt(&ctx);
+    sj_finish_call(journal, n, result.values, result.count);
+    if (mpz_cmp(result.values[0], result.values[1]) > 0)
+      mpz_swap(result.values[0], result.values[1]);
+    gmp_siqs_journal_finish(journal, result.values, result.count, 1);
+  }
   gmp_siqs_journal_close(journal);
   siqs_poly_clear(&ctx, &poly);
   siqs_ctx_clear(&ctx);
@@ -191,6 +214,44 @@ static int record_legacy_fb(const char *path, uint32_t bits) {
   free(result.primality);
   gmp_printf("%Zd: %Zd %Zd\n", n, p, q);
   mpz_clears(n, p, q, NULL);
+  return 0;
+}
+
+/* The first attempt exhausts an undersized factor base. In the setup-split
+ * case, recovery finds 257 while building its larger base and writes no
+ * context. Otherwise the current recovery must still run after replay. */
+static int record_recovery(const char *path, int setup_split) {
+  const char *names[] = {"retired_primary", "retired_recovery"};
+  siqs_factor_array_t result;
+  siqs_policy_band_t band = *siqs_policy_band(setup_split ? 40 : 49);
+  mpz_t n, divisor, root;
+  size_t i;
+
+  mpz_init_set_str(n, setup_split ? "551903297279" : "307973812251397", 10);
+  mpz_inits(divisor, root, NULL);
+  siqs_factor_array_init(&result, n);
+  result.journal = gmp_siqs_journal_open(path, n);
+  band.fb_coefficient.begin = 0.0;
+  band.fb_coefficient.step_or_end = 0.0;
+  band.q_count = 3;
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    int expect_split = setup_split && i == 1;
+    band.name = names[i];
+    band.fb_floor = expect_split ? 100 : 4;
+    if (siqs_try_policy(n, n, &result, &band, divisor, root, 0, 1, 0, NULL) != expect_split)
+      return 8;
+  }
+  if (setup_split) {
+    if (result.count != 2) return 9;
+    sj_finish_call(result.journal, n, result.values, result.count);
+    if (mpz_cmp(result.values[0], result.values[1]) > 0)
+      mpz_swap(result.values[0], result.values[1]);
+    gmp_siqs_journal_finish(result.journal, result.values, result.count, 1);
+  }
+  gmp_siqs_journal_close(result.journal);
+  gmp_siqs_free(result.values, result.count);
+  free(result.primality);
+  mpz_clears(n, divisor, root, NULL);
   return 0;
 }
 
@@ -204,9 +265,15 @@ int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--clock") == 0) return check_clock(argv[2]);
   if (argc == 2 && strcmp(argv[1], "--codecs") == 0) return check_codecs();
   if (argc == 3 && strcmp(argv[1], "--legacy-2lp-fb") == 0)
-    return record_legacy_fb(argv[2], 331);
+    return record_saved_geometry(argv[2], 331, 0);
   if (argc == 3 && strcmp(argv[1], "--legacy-3lp-fb") == 0)
-    return record_legacy_fb(argv[2], 361);
+    return record_saved_geometry(argv[2], 361, 0);
+  if (argc == 3 && strcmp(argv[1], "--interrupted-geometry") == 0)
+    return record_saved_geometry(argv[2], 151, 1);
+  if (argc == 3 && strcmp(argv[1], "--retired-recovery") == 0)
+    return record_recovery(argv[2], 0);
+  if (argc == 3 && strcmp(argv[1], "--setup-recovery") == 0)
+    return record_recovery(argv[2], 1);
   if (argc != 2 && (argc != 3 || strcmp(argv[2], "--wide") != 0)) return 2;
   wide = argc == 3;
   mpz_init_set_str(n, "1000000016000000063", 10);

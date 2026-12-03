@@ -270,9 +270,9 @@ worker stderr for per-worker history across host restarts.
 ## Journals and restart
 
 Pass `--journal` to the factoring host to save accepted relations and
-polynomial selection state. Resume with the same LP option and omit the
-input to read it from the journal. Worker and coordinator addresses can
-change between runs.
+polynomial selection state. On resume, the journal supplies the saved LP
+mode and SIQS parameters. Omit the input to read it from the journal.
+Worker and coordinator addresses can change between runs.
 
 ```sh
 ./dmsiqs --coord "$COORDINATOR_ADDR" --pool axion -t 8 --journal job.journal "$N"

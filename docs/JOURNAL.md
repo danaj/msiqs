@@ -4,11 +4,10 @@ The msiqs front end can save and resume its relation collection.
 The format is implemented in `siqs_journal_inc.c`. Journal support is always compiled; creating a journal is optional. This format currently
 supports serial and pthreads restart, with one coordinator owning the file.
 
-Journals are specific to the release that writes them. This release reads
-and writes version 2 only, for both ordinary and TLP collection. Earlier
-versions are rejected. Use the matching older checkout to read an older
-journal; no compatibility reader or converter is included. The format and
-resolved policies may change again during this period of development.
+This release reads and writes version 2 journals for both ordinary and TLP
+collection. Use the matching older checkout to read an earlier version.
+Policy retuning can change the defaults for new attempts while existing
+v2 attempts use their saved settings.
 
 
 ## Use and inspect
@@ -24,10 +23,10 @@ python3 tools/journal-info.py --verify-relations job.journal
 python3 tools/journal-info.py --follow --eta job.journal
 ```
 
-Use the same policy selection on the initial command and every restart.
-The default selects 3LP for post-trial cofactors from 361 bits; if the
-initial command used `--2lp` or `--3lp`, repeat that option on restart.
-A saved context must match the selected policy exactly.
+On restart, the journal supplies the LP mode and resolved SIQS settings for
+each recorded attempt. An explicit `--2lp` or `--3lp` that conflicts with
+the saved mode fails before writing. New attempts use the current policies.
+The default selects 3LP for post-trial cofactors from 361 bits.
 
 The Python 3.8+ inspector uses only the standard library. `--eta` prints one
 initial header followed by compact progress blocks. `--follow` exits after
@@ -214,7 +213,7 @@ This is the collection-attempt header.  Item count is one.  It contains:
 4. Policy-name byte length (`u32`) and those bytes, without a terminator.
    For 3LP, the name ends with the ASCII compatibility tag
    `;tlp-policy-v1:r1:g1:e0:b0000000000000000`. The length includes the tag,
-   and replay compares the entire field byte for byte.
+   which replay checks exactly. The policy name identifies the recorded policy.
 5. The resolved unsigned parameter fields below, each as `u64`.
 6. The resolved double parameter fields below, each encoded as its IEEE 754
    binary64 bit pattern in a little-endian `u64`.
@@ -249,15 +248,20 @@ Row zero represents the sign. Factor-base entry zero supplies row one, and
 so on.  The header therefore preserves the meaning of every packed row.
 `k*n` is derived from the stored cofactor and multiplier.
 
-Replay independently resolves the attempt's parameters and factor base,
-then requires an exact match with those fields. For the FB scale updates in
-the 331–360 bit 2-LP and 361–512 bit 3-LP bands, replay can resolve the
-prior scale when its factor-base size matches the recorded context. It
-restores the three saved starting RNG states before regenerating A selections;
-caller-provided states do not override a recorded context. An incompatible
-policy or factor base fails before new work is appended. The format does not
-promise compatibility across arbitrary future code or tuning changes.
-Version 2 requires binary64 hosts.
+Replay validates the recorded cofactor, multiplier, SIQS parameters and
+factor-base entries before using them. The saved context supplies the
+factor-base size, half-interval, large-prime bounds, 3LP prime cutoff, and
+sieve weights, so retuning these settings only affects new attempts. Replay
+reconstructs exact `R3` as `LP * P^2`, where `P` is the largest factor-base
+prime, and checks its saved binary64 value. Sieve cache blocking is selected
+locally by each sieving process.
+
+Replay restores the three saved starting RNG states, regenerates A
+selections, and checks their indices against the saved family records.
+It checks relation encodings and the reconstructed counts before
+appending new work. Changes to the polynomial chooser, RNG, or relation
+semantics may require separate compatibility handling. Version 2 requires
+binary64 hosts.
 
 ### 3: BATCH
 
@@ -324,8 +328,7 @@ This width is resolved once per context, not per relation.
 
 Current SIQS collection and replay support zero through three labels. The
 inspector also supports four labels in a context that allows them, including
-congruence checks with `--verify-relations`. The default selects 3LP from
-361 bits, with `--2lp` and `--3lp` overriding policy selection.
+congruence checks with `--verify-relations`.
 
 After the large prime labels:
 
@@ -412,8 +415,9 @@ Item count is one. Payload:
 
 The partition must multiply to that API-call input.  Its order is retained
 because the front end's pending-cofactor stack must make the same subsequent
-calls.  A completed unsuccessful attempt is followed by another CONTEXT if a
-recovery policy was used.  An incomplete attempt ends at EOF and is resumed.
+calls. A recovery that starts collection writes another CONTEXT. A recovery
+that finds a divisor during setup records its partition directly in RETURN.
+An incomplete attempt ends at EOF and is resumed.
 
 ### 5: RETURN
 

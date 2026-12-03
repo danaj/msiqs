@@ -365,7 +365,7 @@ static void cofactor_low_recovery(void) {
     for (j = 0; j < 3; j++) {
       if (mpz_sizeinbase(n, 2) > profiles[j]->last_bits) continue;
       siqs_factor_array_init(&partition, n);
-      CHECK(siqs_try_policy(n, n, &partition, profiles[j], divisor, root, 0, 1));
+      CHECK(siqs_try_policy(n, n, &partition, profiles[j], divisor, root, 0, 1, 0, NULL));
       factors = siqs_factor_array_release(&partition, &count);
       CHECK(count == 2 &&
             ((mpz_cmp(factors[0], p) == 0 && mpz_cmp(factors[1], q) == 0) ||
@@ -410,7 +410,7 @@ static void cofactor_q3_recovery(void) {
   mpz_set_str(p, "4728917", 10); mpz_set_str(q, "8371106701", 10);
   mpz_mul(divisor, p, q); CHECK(mpz_cmp(n, divisor) == 0);
   siqs_factor_array_init(&partition, n);
-  CHECK(siqs_try_policy(n, n, &partition, profile, divisor, root, 0, 1));
+  CHECK(siqs_try_policy(n, n, &partition, profile, divisor, root, 0, 1, 0, NULL));
   factors = siqs_factor_array_release(&partition, &count);
   CHECK(count == 2 &&
         ((mpz_cmp(factors[0], p) == 0 && mpz_cmp(factors[1], q) == 0) ||
@@ -461,7 +461,7 @@ static void cofactor_q2_geometry_recovery(void) {
     mpz_set_str(p, cases[i].p, 10); mpz_set_str(q, cases[i].q, 10);
     mpz_mul(divisor, p, q); CHECK(mpz_cmp(n, divisor) == 0);
     siqs_factor_array_init(&partition, n);
-    CHECK(siqs_try_policy(n, n, &partition, profile, divisor, root, 0, 1));
+    CHECK(siqs_try_policy(n, n, &partition, profile, divisor, root, 0, 1, 0, NULL));
     factors = siqs_factor_array_release(&partition, &count);
     CHECK(count == 2 &&
           ((mpz_cmp(factors[0], p) == 0 && mpz_cmp(factors[1], q) == 0) ||

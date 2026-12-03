@@ -612,7 +612,6 @@ typedef struct {
   double fb_scale;
   double lp_scale;
   double r2_scale;
-  double legacy_fb_scale;  /* Previous FB scale for a matching journal context. */
 } siqs_policy_band_t;
 
 typedef struct {
@@ -855,7 +854,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_RAMP(0.44, 0.5071, 331, 360),                /* M       */
     SIQS_POLICY_RATIO(0.15231778066, 19, -1, 50),            /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
-    .fb_scale = 1.10, .legacy_fb_scale = 1.00 },
+    .fb_scale = 1.10 },
   /* Shorter M screened at 380/400 bits. */
   { "two_lp_high_q12_interval_finish", 361, 400,
     2, 12, 12, 0, 0,
@@ -940,7 +939,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RAMP(0.5046, 0.4063, 361, 400),              /* M       */
     SIQS_POLICY_RATIO(0.15231778066, -11, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
-    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 0.90 },
+    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
   { "3lp_q12_high_level", 401, 430,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(384.0, 416.0, 401, 430),                /* K_L     */
@@ -950,7 +949,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RAMP(0.4038, 0.3040, 401, 430),              /* M */
     SIQS_POLICY_RATIO(0.15231778066, -51, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
-    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 0.90 },
+    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
   { "3lp_q13_vhigh", 431, 512,
     3, 13, 12, 0, 0,
     SIQS_POLICY_RAMP(416.0, 512.0, 431, 512),                /* K_L     */
@@ -961,7 +960,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RATIO(0.15231778066, -81, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
-    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0, .legacy_fb_scale = 1.10 }
+    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 }
 };
 
 /* Retry low q=1/q=2 failures with q=1 at 8K and 16K.
@@ -1404,6 +1403,7 @@ typedef struct siqs_ctx_t {
   int use_bids;
   siqs_bids_stop_t bids_stop;
   siqs_journal_t *journal;
+  char *saved_policy_name;  /* Owned by the collector when restoring geometry. */
   uint64_t *journal_poly_count;
   uint64_t journal_cycles[8];
 #ifdef DMSIQS
@@ -6684,10 +6684,9 @@ static void siqs_collect_bids(siqs_ctx_t *ctx, siqs_poly_t *poly,
   if (ctx->verbose > 0) siqs_print_polynomial_notice(ctx, *polynomials);
 }
 
-static void siqs_ctx_init(siqs_ctx_t *ctx, const mpz_t original,
-                          const mpz_t n, siqs_factor_array_t *result,
-                          const siqs_policy_band_t *profile, int verbose) {
-  uint64_t seed;
+static void siqs_ctx_init_base(siqs_ctx_t *ctx, const mpz_t original,
+                               const mpz_t n, siqs_factor_array_t *result,
+                               int verbose) {
   memset(ctx, 0, sizeof(*ctx));
   ctx->original_n = original;
   ctx->result = result;
@@ -6700,6 +6699,13 @@ static void siqs_ctx_init(siqs_ctx_t *ctx, const mpz_t original,
   mpz_init(ctx->eval.q);
   mpz_init(ctx->eval.rest);
   mpz_init(ctx->tlp_upper);
+}
+
+static void siqs_ctx_init(siqs_ctx_t *ctx, const mpz_t original,
+                          const mpz_t n, siqs_factor_array_t *result,
+                          const siqs_policy_band_t *profile, int verbose) {
+  uint64_t seed;
+  siqs_ctx_init_base(ctx, original, n, result, verbose);
   siqs_select_parameters(&ctx->params, n, profile);
   seed = (uint64_t)mpz_fdiv_ui(n, 4294967291UL);
   seed ^= (uint64_t)mpz_fdiv_ui(n, 4294967279UL) << 32;
@@ -6805,14 +6811,16 @@ static void siqs_cache_sieve_weight_ends(siqs_ctx_t *ctx) {
 static void siqs_workspace_allocate(siqs_ctx_t *ctx) {
   if (!ctx->shared_fb_tables) {
     uint32_t i;
+    int have_scores = ctx->saved_policy_name != NULL;
+#ifdef DMSIQS
+    have_scores |= ctx->distributed_worker;
+#endif
     ctx->prime = (uint32_t *)siqs_malloc(
         siqs_array_size(ctx->params.fb_size, sizeof(uint32_t)));
     ctx->sieve_logp = (uint8_t *)siqs_malloc(ctx->params.fb_size);
     ctx->fb_reciprocal = (uint32_t *)siqs_malloc(
         siqs_array_size(ctx->params.fb_size, sizeof(uint32_t)));
-#ifdef DMSIQS
-    if (!ctx->distributed_worker)
-#endif
+    if (!have_scores)
       siqs_set_log_weights(ctx);
     for (i = 0; i < ctx->params.fb_size; i++) {
       ctx->prime[i] = ctx->fb[i].p;
@@ -6820,9 +6828,7 @@ static void siqs_workspace_allocate(siqs_ctx_t *ctx) {
       ctx->fb_reciprocal[i] =
           (uint32_t)(UINT64_C(0x100000000) / ctx->prime[i]);
     }
-#ifdef DMSIQS
-    if (!ctx->distributed_worker)
-#endif
+    if (!have_scores)
       siqs_select_sieve_score_mode(ctx);
     siqs_cache_sieve_weight_ends(ctx);
   }
@@ -6876,9 +6882,11 @@ static void siqs_workspace_allocate(siqs_ctx_t *ctx) {
 }
 
 static int siqs_ctx_allocate(siqs_ctx_t *ctx) {
-  if (!siqs_build_factor_base(ctx))
-    return 0;
-  siqs_set_large_prime_bounds(ctx);
+  if (ctx->saved_policy_name == NULL) {
+    if (!siqs_build_factor_base(ctx))
+      return 0;
+    siqs_set_large_prime_bounds(ctx);
+  }
 #if SIQS_RESIDUAL_FIRST
   ctx->residual_first = ctx->params.max_large_primes == 3 && !ctx->buffer_relations;
 #endif
@@ -6963,6 +6971,7 @@ static void siqs_ctx_clear(siqs_ctx_t *ctx) {
   mpz_clear(ctx->tlp_upper);
   mpz_clear(ctx->n);
   mpz_clear(ctx->kn);
+  free(ctx->saved_policy_name);
   memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -7058,8 +7067,9 @@ static int siqs_run(siqs_ctx_t *ctx) {
     if (verbose > 2) {
       printf("# siqs policy %s, sieve init %u\n",
              ctx->params.policy_name, (unsigned)ctx->params.sieve_initial);
-      if (ctx->params.fb_scale != 1.0 || ctx->params.lp_scale != 1.0 ||
-        ctx->params.r2_scale != 1.0)
+      if (ctx->saved_policy_name == NULL &&
+          (ctx->params.fb_scale != 1.0 || ctx->params.lp_scale != 1.0 ||
+           ctx->params.r2_scale != 1.0))
         printf("# siqs policy scales: FB x%.9g, K_L x%.9g, derived R2 x%.9g\n",
                ctx->params.fb_scale, ctx->params.lp_scale, ctx->params.r2_scale);
     }
@@ -7286,20 +7296,29 @@ journal_cleanup:
   return ctx->factor_found;
 }
 
-/* Run one complete policy attempt.  Keeping context lifetime and the rare
- * multiplier-square shortcut here lets the public entry cleanly retry an
- * exhausted low-band primary under the named SIQS recovery profile. */
+/* Run one complete attempt with either a recorded setup or a new policy. */
 static int siqs_try_policy(const mpz_t original, const mpz_t n,
                            siqs_factor_array_t *result,
                            const siqs_policy_band_t *profile,
                            mpz_t divisor, mpz_t root, int verbose,
-                           uint32_t nthreads) {
+                           uint32_t nthreads, uint32_t options,
+                           uint8_t *replayed_recoveries) {
   siqs_ctx_t ctx;
-  siqs_policy_band_t legacy;
   int factor_found = 0;
 
-  profile = sj_replay_fb_policy(result->journal, n, profile, &legacy);
-  siqs_ctx_init(&ctx, original, n, result, profile, verbose);
+  if (result->journal != NULL && sj_peek(result->journal) &&
+      result->journal->frame_type == SJ_CONTEXT) {
+    siqs_ctx_init_base(&ctx, original, n, result, verbose);
+    sj_restore_context(&ctx, options);
+    if (replayed_recoveries != NULL) {
+      uint32_t i;
+      for (i = 0; i < SIQS_RECOVERY_POLICY_COUNT; i++)
+        if (strcmp(ctx.params.policy_name, siqs_recovery_policies[i].name) == 0)
+          replayed_recoveries[i] = 1;
+    }
+  } else {
+    siqs_ctx_init(&ctx, original, n, result, profile, verbose);
+  }
   ctx.nthreads = nthreads;
 #ifdef DMSIQS
   if (ctx.params.bits >= DMSIQS_MIN_BITS && ctx.params.max_large_primes >= 2)
@@ -7308,7 +7327,7 @@ static int siqs_try_policy(const mpz_t original, const mpz_t n,
   /* If the selected square-free multiplier completes a square, extract its
    * factor directly. A zero polynomial value lies outside the nonzero-norm
    * assumptions used to certify byte scores. */
-  if (mpz_perfect_square_p(ctx.kn)) {
+  if (ctx.saved_policy_name == NULL && mpz_perfect_square_p(ctx.kn)) {
     mpz_sqrt(root, ctx.kn);
     mpz_gcd(divisor, root, n);
     if (mpz_cmp_ui(divisor, 1) > 0 && mpz_cmp(divisor, n) < 0)
@@ -7337,7 +7356,8 @@ static mpz_t *siqs_factor_with_journal(const mpz_t n, uint32_t *nfactors,
   mpz_t work, divisor, root;
   size_t input_bits;
   uint32_t bits, trial_limit, next = 0U;
-  int factor_found;
+  uint8_t replayed_recoveries[SIQS_RECOVERY_POLICY_COUNT] = {0};
+  int factor_found, replayed_return = 0;
 #ifdef SIQS_TIMING
   uint64_t timing_start = 0;
 #endif
@@ -7432,14 +7452,45 @@ static mpz_t *siqs_factor_with_journal(const mpz_t n, uint32_t *nfactors,
 #endif
   profile = siqs_initial_policy_band(bits, options);
   factor_found = siqs_try_policy(
-      n, work, &result, profile, divisor, root, verbose, nthreads);
-  while (!factor_found &&
+      n, work, &result, profile, divisor, root, verbose, nthreads, options,
+      replayed_recoveries);
+  while (!factor_found
 #ifdef DMSIQS
-         (result.distributed == NULL || !result.distributed->failed) &&
+         && (result.distributed == NULL || !result.distributed->failed)
 #endif
-         (profile = siqs_next_policy(bits, &next)) != NULL)
+         ) {
+    /* Replay the saved attempts before trying unused recovery policies. */
+    if (journal != NULL && sj_peek(journal)) {
+      if (journal->frame_type == SJ_RETURN) {
+        /* A recovery can split during setup, before writing its context.
+         * The saved API return carries that split and its partition order. */
+        uint32_t count, i;
+        mpz_t *values = sj_cached_call(journal, n, &count);
+        /* A live split refines existing factors in place and appends the
+         * remaining pieces. The return must preserve those earlier slots. */
+        if (count < result.count)
+          sj_error(journal, "return partition loses factors from completed attempt");
+        for (i = 0; i < result.count; i++)
+          if (!mpz_divisible_p(result.values[i], values[i]))
+            sj_error(journal, "return partition does not refine completed attempt");
+        gmp_siqs_free(result.values, result.count);
+        result.values = values;
+        result.alloc = result.count = count;
+        replayed_return = 1;
+        break;
+      }
+      if (journal->frame_type != SJ_CONTEXT) break;
+      profile = NULL;
+    } else {
+      do {
+        profile = siqs_next_policy(bits, &next);
+      } while (profile != NULL && replayed_recoveries[profile - siqs_recovery_policies]);
+      if (profile == NULL) break;
+    }
     factor_found = siqs_try_policy(
-        n, work, &result, profile, divisor, root, verbose, nthreads);
+        n, work, &result, profile, divisor, root, verbose, nthreads, options,
+        replayed_recoveries);
+  }
   siqs_verify_partition(n, &result);
 
 #ifdef SIQS_TIMING
@@ -7518,9 +7569,11 @@ static mpz_t *siqs_factor_with_journal(const mpz_t n, uint32_t *nfactors,
 #endif
 
 finish:
+  if (!replayed_return
 #ifdef DMSIQS
-  if (result.distributed == NULL || !result.distributed->failed)
+      && (result.distributed == NULL || !result.distributed->failed)
 #endif
+      )
     sj_finish_call(journal, n, result.values, result.count);
   mpz_clear(work);
   mpz_clear(divisor);
