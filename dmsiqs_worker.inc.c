@@ -361,11 +361,41 @@ static void ds_worker_job_finish(ds_worker_job *job, const char *name, ds_buf *e
   fflush(stderr);
 }
 
-static ds_worker_job *ds_worker_job_open(ds_peer *peer, ds_reader *reader,
+/* The missing-table reply and families already sent by the host can cross
+ * on the wire. Keep those assignments until their indices can be checked. */
+static int ds_worker_receive_full_setup(ds_peer *peer, uint32_t threads,
+                                       ds_frame *setup, ds_frame *families,
+                                       uint32_t *count) {
+  double deadline = ds_now() + 120.0;
+  while (ds_now() < deadline) {
+    ds_frame frame = {0};
+    int status = ds_peer_recv(peer, &frame, 1000);
+    if (status < 0) return 0;
+    if (status == 0) continue;
+    if (frame.type == DS_SETUP) {
+      *setup = frame;
+      return 1;
+    }
+    if (frame.type == DS_FAMILY && *count < threads && frame.size >= 12U &&
+        frame.size <= 12U + 4U * SIQS_MAX_A_PRIMES) {
+      families[(*count)++] = frame;
+      continue;
+    }
+    ds_frame_clear(&frame);
+    return 0;
+  }
+  return 0;
+}
+
+static ds_worker_job *ds_worker_job_open(ds_peer *peer, const ds_frame *setup,
                                          uint32_t threads, uint8_t capabilities,
-                                         const char **error) {
+                                         const char *name, const char **error) {
+  int compact = setup->type == DS_CLAIM_SETUP;
+  ds_reader reader = { setup->data, setup->size, 0 };
+  ds_frame staged[PSIQS_MAX_THREADS];
+  uint32_t count = 0, factor, i;
   ds_worker_job *job = calloc(1, sizeof(*job));
-  uint32_t factor, i;
+  int status;
   if (job == NULL) {
     *error = DS_SETUP_RETRY_ERROR;
     return NULL;
@@ -374,10 +404,24 @@ static ds_worker_job *ds_worker_job_open(ds_peer *peer, ds_reader *reader,
   job->stats.started_at = time(NULL);
   job->stats.have_cpu = ds_process_cpu(&job->stats.cpu_start);
   job->capabilities = capabilities;
-  if (!ds_worker_setup(reader, &job->ctx, &job->result, threads)) {
-    *error = "invalid sieve setup";
+  if (compact) (void)ds_get_u8(&reader);
+  status = ds_worker_setup(&reader, &job->ctx, &job->result, threads, compact);
+  if (status < 0) {
+    ds_frame full = {0};
+    fprintf(stderr, "dmsiqs: worker %s factor-base digest differs, requesting the full table\n", name);
+    fflush(stderr);
+    if (ds_worker_send(peer, DS_NEED_FACTOR_BASE, NULL) &&
+        ds_worker_receive_full_setup(peer, threads, &full, staged, &count)) {
+      ds_reader full_reader = { full.data, full.size, 0 };
+      status = ds_worker_setup(&full_reader, &job->ctx, &job->result, threads, 0);
+      ds_frame_clear(&full);
+    }
+  }
+  if (status != 1) {
+    *error = status < 0 ? "could not receive the full factor base" : "invalid sieve setup";
     free(job);
-    return NULL;
+    job = NULL;
+    goto done;
   }
   job->peer = peer;
   job->ctx.distributed_emit = ds_worker_emit;
@@ -387,13 +431,58 @@ static ds_worker_job *ds_worker_job_open(ds_peer *peer, ds_reader *reader,
   if (factor == 0 || (job->pool = psiqs_pool_create(&job->ctx)) == NULL) {
     *error = factor == 0 ? "invalid sieve setup" : DS_SETUP_RETRY_ERROR;
     ds_worker_job_clear(job);
-    return NULL;
+    job = NULL;
+    goto done;
   }
   for (i = 0; !job->pool->workers[i].started; ++i) {}
   mpz_cdiv_q_ui(job->min_A, job->pool->workers[i].poly.target_A, factor);
   mpz_mul_ui(job->max_A, job->pool->workers[i].poly.target_A, factor);
   job->publication = job->pool->publication_polynomials;
   job->credit = job->pool->live * 2U;
+  /* In compact setup the host can send one wave at the configured count.
+   * Leave it room even if the actual pool starts with fewer threads. */
+  if (compact && job->credit < threads) job->credit = threads;
+  for (i = 0; i < count; ++i) {
+    ds_reader family = { staged[i].data, staged[i].size, 0 };
+    if (!ds_worker_enqueue(job, &family)) {
+      *error = "invalid family assignment";
+      ds_worker_job_clear(job);
+      job = NULL;
+      break;
+    }
+  }
+
+done:
+  for (i = 0; i < count; ++i) ds_frame_clear(&staged[i]);
+  return job;
+}
+
+static ds_worker_job *ds_worker_start_job(ds_worker_listener *server, ds_peer *peer,
+                                          const ds_frame *frame, uint8_t capabilities,
+                                          const char *name, const char **error) {
+  ds_worker_job *job = ds_worker_job_open(peer, frame, server->threads,
+                                         capabilities, name, error);
+  if (job != NULL) {
+    ds_buf body = {0};
+    char stamp[32], setup[32];
+    ds_worker_timestamp(stamp, job->stats.started_at);
+    siqs_log_duration(setup, sizeof(setup), ds_now() - job->stats.started);
+    gmp_fprintf(stderr, "%s: Started job on worker %s for %Zd (%u bits, %u-LP, %u sieve threads, setup %s)\n",
+                stamp, name, job->ctx.n, job->ctx.params.bits,
+                job->ctx.params.max_large_primes, job->pool->live, setup);
+    if (server->verbose > 2) {
+      if (job->ctx.block_prime_count != 0)
+        fprintf(stderr, "%s: Worker %s sieve block %u bytes (max %u)\n", stamp, name,
+                job->ctx.block_length, (unsigned)SIQS_SIEVE_BLOCK_SIZE);
+      else
+        fprintf(stderr, "%s: Worker %s sieve blocking disabled\n", stamp, name);
+    }
+    fflush(stderr);
+    ds_put_u32(&body, job->credit);
+    if (frame->type == DS_CLAIM_SETUP) ds_put_u32(&body, job->pool->live);
+    if (!ds_worker_send(peer, DS_READY, &body)) *error = "could not publish worker capacity";
+    ds_buf_clear(&body);
+  }
   return job;
 }
 
@@ -407,20 +496,20 @@ static void ds_worker_identity_field(ds_buf *body, const char *value) {
 }
 
 static int ds_worker_claim_valid(const ds_frame *frame) {
-  return frame->type == DS_CLAIM &&
-         (frame->size == 0 ||
-          (frame->size == 1 && (frame->data[0] == DS_CLAIM_CPU_CHECKPOINTS ||
-                               frame->data[0] == (DS_CLAIM_CPU_CHECKPOINTS | DS_CLAIM_PEAK_RSS))));
+  if (frame->type == DS_CLAIM && frame->size == 0) return 1;
+  if (!((frame->type == DS_CLAIM && frame->size == 1) ||
+        (frame->type == DS_CLAIM_SETUP && frame->size > 1))) return 0;
+  return frame->data[0] == DS_CLAIM_CPU_CHECKPOINTS ||
+         frame->data[0] == (DS_CLAIM_CPU_CHECKPOINTS | DS_CLAIM_PEAK_RSS);
 }
 
 static int ds_worker_claim(ds_peer *peer, const ds_worker_listener *server,
-                           uint8_t *capabilities) {
-  ds_frame frame = {0};
+                           ds_frame *frame, uint8_t *capabilities) {
   ds_buf identity = {0};
-  int okay = ds_peer_recv(peer, &frame, 5000) == 1 && ds_worker_claim_valid(&frame);
-  *capabilities = okay && frame.size != 0 ? frame.data[0] : 0;
-  ds_frame_clear(&frame);
-  if (!okay) return 0;
+  int okay;
+  if (ds_peer_recv(peer, frame, 5000) != 1 || !ds_worker_claim_valid(frame))
+    return 0;
+  *capabilities = frame->size != 0 ? frame->data[0] : 0;
   ds_worker_identity_field(&identity, server->name ? server->name : server->system.nodename);
   ds_worker_identity_field(&identity, server->system.nodename);
   ds_worker_identity_field(&identity, server->system.sysname);
@@ -436,13 +525,17 @@ static void *ds_worker_session_run(void *arg) {
   ds_worker_listener *server = session->server;
   ds_peer *peer = session->peer;
   ds_worker_job *job = NULL;
+  ds_frame claim = {0};
   uint8_t capabilities;
   const char *error = NULL;
   const char *name = server->name ? server->name : server->system.nodename;
   if (!*name) name = "unknown";
   free(session);
-  if (ds_worker_claim(peer, server, &capabilities)) {
-    while (ds_peer_alive(peer)) {
+  if (ds_worker_claim(peer, server, &claim, &capabilities)) {
+    if (claim.type == DS_CLAIM_SETUP)
+      job = ds_worker_start_job(server, peer, &claim, capabilities, name, &error);
+    ds_frame_clear(&claim);
+    while (!error && ds_peer_alive(peer)) {
       ds_frame frame = {0};
       int ready = 0, status;
       if (job) {
@@ -455,28 +548,7 @@ static void *ds_worker_session_run(void *arg) {
       if (status < 0) break;
       if (status == 0) continue;
       if (frame.type == DS_SETUP && job == NULL) {
-        ds_reader reader = { frame.data, frame.size, 0 };
-        job = ds_worker_job_open(peer, &reader, server->threads, capabilities, &error);
-        if (job != NULL) {
-          ds_buf body = {0};
-          char stamp[32], setup[32];
-          ds_worker_timestamp(stamp, job->stats.started_at);
-          siqs_log_duration(setup, sizeof(setup), ds_now() - job->stats.started);
-          gmp_fprintf(stderr, "%s: Started job on worker %s for %Zd (%u bits, %u-LP, %u sieve threads, setup %s)\n",
-                      stamp, name, job->ctx.n, job->ctx.params.bits,
-                      job->ctx.params.max_large_primes, job->pool->live, setup);
-          if (server->verbose > 2) {
-            if (job->ctx.block_prime_count != 0)
-              fprintf(stderr, "%s: Worker %s sieve block %u bytes (max %u)\n", stamp, name,
-                      job->ctx.block_length, (unsigned)SIQS_SIEVE_BLOCK_SIZE);
-            else
-              fprintf(stderr, "%s: Worker %s sieve blocking disabled\n", stamp, name);
-          }
-          fflush(stderr);
-          ds_put_u32(&body, job->credit);
-          if (!ds_worker_send(peer, DS_READY, &body)) error = "could not publish worker capacity";
-          ds_buf_clear(&body);
-        }
+        job = ds_worker_start_job(server, peer, &frame, capabilities, name, &error);
       } else if (frame.type == DS_FAMILY && job) {
         ds_reader reader = { frame.data, frame.size, 0 };
         if (!ds_worker_enqueue(job, &reader)) error = "invalid family assignment";
@@ -490,9 +562,9 @@ static void *ds_worker_session_run(void *arg) {
         ds_buf_clear(&body);
       } else error = "unexpected worker command";
       ds_frame_clear(&frame);
-      if (error) break;
     }
   } else error = "expected worker claim";
+  ds_frame_clear(&claim);
   if (error && ds_peer_alive(peer)) {
     ds_buf body = {0};
     ds_put_bytes(&body, error, strlen(error));

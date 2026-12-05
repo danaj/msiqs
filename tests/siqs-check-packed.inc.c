@@ -121,7 +121,7 @@ static void relation_large_polynomial(uint32_t q, uint32_t d,
       CHECK(mpz_cmp_ui(prime, UINT32_C(1) << 31) < 0);
       p = (uint32_t)mpz_get_ui(prime);
       residue = (uint32_t)mpz_fdiv_ui(ctx.kn, p);
-    } while (residue == 0 || siqs_legendre_u32(residue, p) != 1);
+    } while (siqs_powmod_u32(residue, (p - 1) / 2, p) != 1);
     fb[i].p = primes[i] = p;
     fb[i].sqrt_kn = siqs_sqrtmod_u32(residue, p);
     CHECK(fb[i].sqrt_kn != 0);

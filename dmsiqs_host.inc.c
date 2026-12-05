@@ -39,6 +39,8 @@ typedef struct {
   int configured, listed, seen;
   int busy, rejected, tried, busy_announced;
   int stall_pending;
+  int compact_setup, full_setup_requested, legacy_claim;
+  size_t setup_bytes;
   unsigned char claim_features;
   unsigned setup_failures;
   int have_checkpoint;
@@ -46,7 +48,7 @@ typedef struct {
   pthread_mutex_t connect_mutex;
   pthread_t connector;
   int connecting, connect_done, connected_fd;
-  uint32_t capacity, outstanding;
+  uint32_t capacity, outstanding, sieve_threads;
   ds_ticket *tickets;
   ds_worker_report *reports, *report;
 } ds_remote;
@@ -266,10 +268,15 @@ static void ds_host_close_peer(ds_remote *remote) {
   remote->retry = ds_now() + 2.0;
   remote->deadline = 0;
   remote->progress_deadline = 0;
+  remote->compact_setup = 0;
+  remote->full_setup_requested = 0;
+  remote->legacy_claim = 0;
+  remote->setup_bytes = 0;
   free(remote->tickets);
   remote->tickets = NULL;
   remote->capacity = 0;
   remote->outstanding = 0;
+  remote->sieve_threads = 0;
   remote->report = NULL;
 }
 
@@ -281,20 +288,28 @@ static const char *ds_host_print_name(char output[128], const char *name) {
   return output;
 }
 
-static void ds_host_drop(ds_collection *collection, ds_remote *remote,
-                         const char *reason, int rejected) {
-  char name[128];
+static void ds_host_release_tickets(ds_collection *collection, ds_remote *remote,
+                                    int uncertain) {
   uint32_t i;
   for (i = 0; i < remote->capacity; ++i) {
     uint32_t limit = remote->tickets[i].limit;
     if (remote->tickets[i].id != 0) {
       collection->state->reserved -= limit;
-      /* The host cannot know how much of this assignment ran. Spend the
-       * full reservation and retain all complete frames already imported. */
-      *collection->polynomials += limit;
-      collection->state->uncertain += limit;
+      if (uncertain) {
+        *collection->polynomials += limit;
+        collection->state->uncertain += limit;
+      }
+      remote->tickets[i].id = 0;
     }
   }
+  remote->outstanding = 0;
+}
+
+static void ds_host_drop(ds_collection *collection, ds_remote *remote,
+                         const char *reason, int rejected) {
+  char name[128];
+  /* On disconnect, count the full reservation for unconfirmed work. */
+  ds_host_release_tickets(collection, remote, 1);
   if (remote->report != NULL)
     fprintf(stderr, "DMSIQS: worker %s (%s) %s\n",
             ds_host_print_name(name, remote->report->name), remote->endpoint, reason);
@@ -305,7 +320,7 @@ static void ds_host_drop(ds_collection *collection, ds_remote *remote,
   ds_host_close_peer(remote);
 }
 
-static int ds_host_dial(ds_remote *remote, double now) {
+static int ds_host_dial(ds_remote *remote, const ds_buf *compact, double now) {
   int done, fd;
   if (remote->connecting) {
     pthread_mutex_lock(&remote->connect_mutex);
@@ -325,11 +340,21 @@ static int ds_host_dial(ds_remote *remote, double now) {
     }
     if (remote->peer != NULL) {
       ds_buf claim = { &remote->claim_features, 1, 1, 0 };
-      if (ds_peer_send(remote->peer, DS_CLAIM, remote->claim_features ? &claim : NULL)) {
+      int fast = compact != NULL && !remote->legacy_claim;
+      const ds_buf *request = fast ? compact : (remote->claim_features ? &claim : NULL);
+      if (ds_peer_send(remote->peer, fast ? DS_CLAIM_SETUP : DS_CLAIM, request)) {
+        remote->compact_setup = fast;
+        if (fast) {
+          remote->claim_features = compact->data[0];
+          remote->setup_started = now;
+          remote->setup_bytes = compact->size;
+        }
         remote->link = DS_LINK_CLAIM;
         remote->deadline = now + 10.0;
-      } else ds_host_close_peer(remote);
+        return 1;
+      }
     }
+    ds_host_close_peer(remote);
     return 1;
   }
   if ((!remote->configured && !remote->listed) || remote->rejected ||
@@ -423,15 +448,36 @@ static void ds_host_note_progress(const ds_host_state *state, ds_remote *remote,
       ? now + state->worker_stall_seconds : 0;
 }
 
-/* A new connection may reach a replacement with fewer claim capabilities. */
+/* Carry the downgrade across these immediate retries only. */
 static int ds_host_retry_claim(ds_remote *remote) {
   unsigned char features = remote->claim_features;
-  if (remote->link != DS_LINK_CLAIM || features == 0) return 0;
+  int compact = remote->compact_setup;
+  int legacy = remote->legacy_claim;
+  if (remote->link != DS_LINK_CLAIM || (!compact && features == 0)) return 0;
   ds_host_close_peer(remote);
-  remote->claim_features = features & DS_CLAIM_PEAK_RSS ? DS_CLAIM_CPU_CHECKPOINTS : 0;
+  remote->legacy_claim = compact || legacy;
+  if (!compact)
+    remote->claim_features = features & DS_CLAIM_PEAK_RSS ? DS_CLAIM_CPU_CHECKPOINTS : 0;
   remote->tried = 0;
   remote->retry = 0;
   return 1;
+}
+
+static void ds_host_begin_setup(const siqs_ctx_t *ctx, ds_remote *remote, double now) {
+  ++remote->report->jobs;
+  remote->job_cpu = (ds_cpu_usage){0, 0};
+  remote->have_checkpoint = 0;
+  remote->link = DS_LINK_SETUP;
+  remote->deadline = now + 120.0;
+  if (ctx->verbose > 1) {
+    char elapsed[32], name[128];
+    siqs_log_duration(elapsed, sizeof(elapsed),
+                      siqs_log_now() - ctx->collection_started - (now - remote->setup_started));
+    printf("# dmsiqs worker %s (%s) starting setup at %s (%zu bytes queued)\n",
+           ds_host_print_name(name, remote->report->name), remote->endpoint, elapsed,
+           remote->setup_bytes);
+    fflush(stdout);
+  }
 }
 
 static int ds_host_frame(ds_collection *collection, ds_remote *remote,
@@ -444,6 +490,9 @@ static int ds_host_frame(ds_collection *collection, ds_remote *remote,
     if (frame->size == sizeof(claim_error) - 1 &&
         memcmp(frame->data, claim_error, sizeof(claim_error) - 1) == 0 &&
         ds_host_retry_claim(remote)) return 1;
+    /* An explicit setup error precedes READY and any sieve work. */
+    if (remote->link == DS_LINK_SETUP)
+      ds_host_release_tickets(collection, remote, 0);
     if (remote->link == DS_LINK_SETUP &&
         frame->size == sizeof(DS_SETUP_RETRY_ERROR) - 1 &&
         memcmp(frame->data, DS_SETUP_RETRY_ERROR, frame->size) == 0) {
@@ -487,26 +536,42 @@ static int ds_host_frame(ds_collection *collection, ds_remote *remote,
       }
       if (frame->type != DS_GRANTED || !ds_host_identify(remote, &r, ctx->verbose)) return 0;
       remote->busy_announced = 0;
-      remote->link = DS_LINK_LEASE;
-      remote->deadline = 0;
+      if (remote->compact_setup) {
+        /* Allow one family per configured thread while actual credit is pending. */
+        remote->capacity = remote->report->threads;
+        remote->tickets = siqs_calloc(2U * remote->capacity, sizeof(*remote->tickets));
+        ds_host_begin_setup(ctx, remote, ds_now());
+      } else {
+        remote->link = DS_LINK_LEASE;
+        remote->deadline = 0;
+      }
       return 1;
     case DS_LINK_SETUP:
       if (frame->type == DS_READY) {
         uint32_t capacity = ds_get_u32(&r);
-        if (!ds_reader_done(&r) || capacity < 2 || capacity % 2 != 0 ||
-            capacity > 2U * remote->report->threads) return 0;
-        remote->tickets = siqs_calloc(capacity, sizeof(*remote->tickets));
+        uint32_t threads = remote->compact_setup ? ds_get_u32(&r) : capacity / 2U;
+        uint32_t configured = remote->report->threads;
+        uint32_t expected = 2U * threads;
+        if (remote->compact_setup && expected < configured) expected = configured;
+        if (!ds_reader_done(&r) || threads == 0 || threads > configured ||
+            capacity != expected || capacity < remote->outstanding) return 0;
+        if (remote->tickets == NULL)
+          remote->tickets = siqs_calloc(capacity, sizeof(*remote->tickets));
         remote->capacity = capacity;
+        remote->sieve_threads = threads;
+        remote->compact_setup = 0;
+        remote->full_setup_requested = 0;
         remote->link = DS_LINK_READY;
         remote->setup_failures = 0;
         remote->deadline = 0;
         remote->last_progress = 0;
+        ds_host_note_progress(state, remote, 0);
         state->ever_ready = 1;
         if (ctx->verbose > 0) {
           const ds_worker_report *report = remote->report;
           char name[128], hostname[128], system[128], machine[128];
           printf("# dmsiqs worker %s (%s) ready: %u sieve threads, ",
-                 ds_host_print_name(name, report->name), remote->endpoint, capacity / 2U);
+                 ds_host_print_name(name, report->name), remote->endpoint, threads);
           if (strcmp(report->name, report->hostname) != 0)
             printf("%s, ", ds_host_print_name(hostname, report->hostname));
           printf("%s %s", ds_host_print_name(system, report->system),
@@ -597,13 +662,20 @@ static int ds_host_frame(ds_collection *collection, ds_remote *remote,
 }
 
 /* Cap frames per pass so a heavily loaded worker cannot starve its peers. */
+static int ds_host_send_full_setup(const siqs_ctx_t *ctx, ds_remote *remote,
+                                   ds_buf *setup) {
+  if (setup->size == 0 && !ds_encode_setup(setup, ctx))
+    croak("DMSIQS: failed to encode setup");
+  return ds_peer_send(remote->peer, DS_SETUP, setup);
+}
+
 static int ds_host_service(ds_collection *collection, ds_remote *remote,
-                           const ds_buf *setup, int reconnect) {
+                           ds_buf *setup, const ds_buf *compact, int reconnect) {
   const siqs_ctx_t *ctx = collection->ctx;
   int progress = 0, frame_index;
   double now = ds_now();
   if (remote->peer == NULL)
-    return reconnect ? ds_host_dial(remote, now) : 0;
+    return reconnect ? ds_host_dial(remote, compact, now) : 0;
   for (frame_index = 0; frame_index < 4 && remote->peer != NULL; ++frame_index) {
     ds_frame frame = {0, NULL, 0};
     int received = ds_peer_recv(remote->peer, &frame, 0);
@@ -612,6 +684,18 @@ static int ds_host_service(ds_collection *collection, ds_remote *remote,
     if (received < 0) {
       if (!ds_host_retry_claim(remote))
         ds_host_drop(collection, remote, "disconnected", 0);
+    } else if (frame.type == DS_NEED_FACTOR_BASE && frame.size == 0 && setup != NULL &&
+               remote->link == DS_LINK_SETUP && remote->compact_setup &&
+               !remote->full_setup_requested) {
+      fprintf(stderr, "DMSIQS: worker %s factor base differs; sending full setup\n",
+              remote->endpoint);
+      if (!ds_host_send_full_setup(ctx, remote, setup)) {
+        ds_host_release_tickets(collection, remote, 0);
+        ds_host_drop(collection, remote, "could not receive full setup", 0);
+      } else {
+        remote->full_setup_requested = 1;
+        remote->deadline = ds_now() + 120.0;
+      }
     } else if (!ds_host_frame(collection, remote, &frame)) {
       ds_host_drop(collection, remote, "sent an invalid frame", 1);
     }
@@ -639,23 +723,12 @@ static int ds_host_service(ds_collection *collection, ds_remote *remote,
     return 1;
   }
   if (reconnect && remote->link == DS_LINK_LEASE) {
-    if (!ds_peer_send(remote->peer, DS_SETUP, setup)) {
+    if (!ds_host_send_full_setup(ctx, remote, setup)) {
       ds_host_drop(collection, remote, "could not receive setup", 0);
     } else {
-      ++remote->report->jobs;
-      remote->job_cpu = (ds_cpu_usage){0, 0};
-      remote->have_checkpoint = 0;
-      remote->link = DS_LINK_SETUP;
       remote->setup_started = now;
-      remote->deadline = now + 120.0;
-      if (ctx->verbose > 1) {
-        char elapsed[32], name[128];
-        siqs_log_duration(elapsed, sizeof(elapsed), siqs_log_now() - ctx->collection_started);
-        printf("# dmsiqs worker %s (%s) starting setup at %s (%zu bytes queued)\n",
-               ds_host_print_name(name, remote->report->name), remote->endpoint,
-               elapsed, setup->size);
-        fflush(stdout);
-      }
+      remote->setup_bytes = setup->size;
+      ds_host_begin_setup(ctx, remote, now);
     }
     progress = 1;
   }
@@ -683,7 +756,7 @@ static int ds_host_assign(ds_collection *collection, ds_remote *remote,
   ++remote->outstanding;
   if (remote->outstanding == 1) ds_host_note_progress(state, remote, 0);
   state->reserved += limit;
-  remote->link = DS_LINK_READY;
+  if (remote->link == DS_LINK_PAUSED) remote->link = DS_LINK_READY;
   return 1;
 }
 
@@ -694,6 +767,8 @@ static void ds_host_pause(ds_collection *collection) {
   int pending;
   for (i = 0; i < state->count; ++i) {
     ds_remote *remote = state->remotes[i];
+    if (remote->link == DS_LINK_SETUP && remote->outstanding != 0)
+      ds_host_drop(collection, remote, "cancelled during setup at collection end", 0);
     if (remote->link != DS_LINK_READY) continue;
     if (!ds_peer_send(remote->peer, DS_PAUSE, NULL))
       ds_host_drop(collection, remote, "disconnected before pause", 0);
@@ -708,7 +783,7 @@ static void ds_host_pause(ds_collection *collection) {
     for (i = 0; i < state->count; ++i) {
       ds_remote *remote = state->remotes[i];
       if (remote->link != DS_LINK_PAUSING) continue;
-      progress |= ds_host_service(collection, remote, NULL, 0);
+      progress |= ds_host_service(collection, remote, NULL, NULL, 0);
       pending |= remote->link == DS_LINK_PAUSING;
     }
     if (pending && !progress) ds_host_idle();
@@ -801,7 +876,7 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
   ds_collection_resources resources = {0};
   ds_collection collection = {ctx, state, family_count, poly_count, NULL};
   ds_collection_timing timing = {0};
-  ds_buf setup = {0}, family = {0};
+  ds_buf setup = {0}, compact = {0}, family = {0};
   uint64_t max_polynomials = siqs_polynomial_limit(&ctx->params);
   uint64_t journal_start = 0;
   uint32_t check_interval = ctx->params.fb_size / 128;
@@ -836,7 +911,9 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
   }
   if (ctx->journal != NULL && state->next_id < *family_count)
     state->next_id = *family_count;
-  if (!ds_encode_setup(&setup, ctx)) croak("DMSIQS: failed to encode setup");
+  ds_put_u8(&compact, DS_CLAIM_CPU_CHECKPOINTS | DS_CLAIM_PEAK_RSS);
+  if (!ds_encode_compact_setup(&compact, ctx) || compact.size > DS_FRAME_MAX)
+    ds_buf_clear(&compact);
   if (check_interval < SIQS_MATRIX_CHECK_MIN) check_interval = SIQS_MATRIX_CHECK_MIN;
   if (check_interval > SIQS_MATRIX_CHECK_MAX) check_interval = SIQS_MATRIX_CHECK_MAX;
   if (show_worker_progress) {
@@ -851,15 +928,16 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
     size_t usable = 0;
     for (i = 0; i < state->count; ++i) {
       ds_remote *remote = state->remotes[(state->first + i) % state->count];
-      progress |= ds_host_service(&collection, remote, &setup, !exhausted);
+      progress |= ds_host_service(&collection, remote, &setup,
+                                  compact.size ? &compact : NULL, !exhausted);
       busy |= remote->busy;
       eligible |= !remote->rejected;
       pending |= remote->connecting || !remote->tried || remote->link == DS_LINK_CLAIM ||
                  remote->link == DS_LINK_LEASE || remote->link == DS_LINK_SETUP;
       if (remote->link == DS_LINK_READY || remote->link == DS_LINK_PAUSED) {
         ++usable;
-        if (sieve_threads <= UINT32_MAX - remote->capacity / 2U)
-          sieve_threads += remote->capacity / 2U;
+        if (sieve_threads <= UINT32_MAX - remote->sieve_threads)
+          sieve_threads += remote->sieve_threads;
       }
     }
     if (state->count) state->first = (state->first + 1U) % state->count;
@@ -922,7 +1000,8 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
 
     for (i = 0; i < state->count && !exhausted; ++i) {
       ds_remote *remote = state->remotes[(state->first + i) % state->count];
-      if (remote->link != DS_LINK_READY && remote->link != DS_LINK_PAUSED) continue;
+      if (remote->link != DS_LINK_READY && remote->link != DS_LINK_PAUSED &&
+          !(remote->link == DS_LINK_SETUP && remote->compact_setup)) continue;
       while (remote->outstanding < remote->capacity) {
         uint32_t limit;
         remaining = max_polynomials - *poly_count - state->reserved;
@@ -978,6 +1057,7 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
     if (ctx->verbose > 0) fflush(stdout);
   }
   ds_buf_clear(&setup);
+  ds_buf_clear(&compact);
   ds_buf_clear(&family);
   if (ctx->verbose > 0) siqs_print_polynomial_notice(ctx, *poly_count);
   if (complete || ctx->factor_found || siqs_relation_target_reached(ctx, target)) return 1;
@@ -1024,10 +1104,12 @@ static void ds_host_end_attempt(ds_host *host) {
     ds_remote *remote = state->remotes[i];
     remote->rejected = 0;
     remote->setup_failures = 0;
+    remote->legacy_claim = 0;
     if (remote->link == DS_LINK_PAUSED || remote->link == DS_LINK_READY) {
       if (ds_peer_send(remote->peer, DS_END, NULL)) remote->link = DS_LINK_ENDING;
       else ds_host_close_peer(remote);
-    } else if (remote->link == DS_LINK_SETUP) {
+    } else if (remote->link == DS_LINK_SETUP ||
+               (remote->link == DS_LINK_CLAIM && remote->compact_setup)) {
       ds_host_close_peer(remote);
     }
   }
@@ -1043,6 +1125,7 @@ static void ds_host_end_attempt(ds_host *host) {
         free(remote->tickets);
         remote->tickets = NULL;
         remote->capacity = 0;
+        remote->sieve_threads = 0;
         remote->link = DS_LINK_LEASE;
       } else if (received != 0 || ds_now() >= deadline) ds_host_close_peer(remote);
       else pending = 1;

@@ -23,8 +23,11 @@ enum ds_type {
   DS_ENDED, DS_ERROR, DS_PING, DS_PONG,
   DS_REG_REGISTER, DS_REG_REGISTERED, DS_REG_LIST, DS_REG_LISTED,
   DS_RELATIONS_CPU, DS_REG_REPORT_STALL, DS_REG_REGISTER_MANAGED,
-  DS_REG_STALLED, DS_REG_REPAIRED
+  DS_REG_STALLED, DS_REG_REPAIRED, DS_CLAIM_SETUP, DS_NEED_FACTOR_BASE
 };
+/* DS_CLAIM_SETUP combines a one-byte claim with compact setup.
+ * Its DS_READY adds the live thread count after the assignment credit.
+ * DS_NEED_FACTOR_BASE requests the original DS_SETUP on the same lease. */
 /* DS_RELATIONS_CPU appends two cumulative u64 process CPU deltas in
  * microseconds to DS_RELATIONS. Nonempty DS_ENDED carries the final pair,
  * followed by u64 peak process RSS in bytes if the claim requested it. */

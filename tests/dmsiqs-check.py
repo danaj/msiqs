@@ -33,6 +33,7 @@ READY, DONE, RELATIONS, DIVISOR, PAUSE, PAUSED, END, ENDED = 5, 7, 8, 9, 10, 11,
 REGISTER, REGISTERED, LIST, LISTED = 17, 18, 19, 20
 RELATIONS_CPU = 21
 REPORT_STALL, REGISTER_MANAGED, STALLED, REPAIRED = 22, 23, 24, 25
+CLAIM_SETUP, NEED_FACTOR_BASE = 26, 27
 CHECKPOINT_CLAIM = b"\x01"
 CHECKPOINT_RSS_CLAIM = b"\x03"
 SETUP_RETRY_ERROR = b"temporarily unable to start sieve pool"
@@ -126,7 +127,7 @@ def worker(executable, name, threads, *, log=None, registry=None, pool="default"
             stop(process)
 
 
-def claim(endpoint, process, *, fragmented=False, features=b""):
+def claim(endpoint, process, *, fragmented=False, features=b"", compact_setup=None):
     deadline = time.monotonic() + 10
     while process.poll() is None and time.monotonic() < deadline:
         try:
@@ -136,7 +137,9 @@ def claim(endpoint, process, *, fragmented=False, features=b""):
             continue
         sock.settimeout(5)
         try:
-            if fragmented:
+            if compact_setup is not None:
+                send(sock, CLAIM_SETUP, compact_setup)
+            elif fragmented:
                 header = HEADER.pack(b"DMSQ", 1, CLAIM, len(features))
                 sock.sendall(header[:3])
                 time.sleep(0.025)
@@ -203,20 +206,29 @@ def mock_family(kind, body):
     return family_id, limit, body[12:]
 
 
-def claim_mock(sock, name, deadline, features):
-    sock.settimeout(20)
-    assert receive(sock, deadline) == (CLAIM, features)
+def grant_mock(sock, name, threads=1):
     fields = (name.encode("ascii"), b"loopback", b"mock", b"mock")
     identity_body = b"".join(bytes((len(field),)) + field for field in fields)
-    send(sock, GRANTED, identity_body + struct.pack("!I", 1))
+    send(sock, GRANTED, identity_body + struct.pack("!I", threads))
+
+
+def claim_compact_mock(sock, name):
+    kind, setup = receive(sock)
+    assert kind == CLAIM_SETUP and setup[:1] == CHECKPOINT_RSS_CLAIM, (kind, setup[:1])
+    grant_mock(sock, name)
+    return setup, mock_family(*receive(sock))
+
+
+def claim_mock(sock, name, deadline):
+    grant_mock(sock, name)
     kind, setup = receive(sock, deadline)
     assert kind == SETUP and setup
     return setup
 
 
-def setup_mock(sock, name, timeout=20, *, features=CHECKPOINT_RSS_CLAIM):
+def setup_mock(sock, name, timeout=20):
     deadline = time.monotonic() + timeout
-    setup = claim_mock(sock, name, deadline, features)
+    setup = claim_mock(sock, name, deadline)
     send(sock, READY, struct.pack("!I", 2))
     assigned = [mock_family(*receive(sock, deadline)) for _ in range(2)]
     return setup, assigned
@@ -240,6 +252,85 @@ def mock_listener():
         listener.listen(1)
         listener.settimeout(20)
         yield listener, f"127.0.0.1:{listener.getsockname()[1]}"
+
+
+@contextmanager
+def accept_legacy_claim(listener, features=CHECKPOINT_RSS_CLAIM, *, silent=False):
+    for attempt in range(2):
+        with listener.accept()[0] as peer:
+            peer.settimeout(20)
+            kind, body = receive(peer)
+            if attempt == 0 and kind == CLAIM_SETUP:
+                assert body[:1] == CHECKPOINT_RSS_CLAIM
+                if not silent:
+                    send(peer, ERROR, b"expected worker claim")
+                continue
+            assert (kind, body) == (CLAIM, features)
+            yield peer
+            return
+
+
+def check_compact_setup(executable):
+    with mock_listener() as (listener, endpoint), tempfile.TemporaryFile(mode="w+t") as log:
+        host = subprocess.Popen([str(executable), "--worker", endpoint, "--3lp", str(N)],
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            with listener.accept()[0] as peer:
+                peer.settimeout(20)
+                compact, first = claim_compact_mock(peer, "check-compact-host")
+                # Hold READY until the host sends a family and the full fallback.
+                send(peer, NEED_FACTOR_BASE)
+                kind, setup = receive(peer)
+                assert kind == SETUP and setup
+                fb_size, = struct.unpack_from("!I", setup, 1 + setup[0] + 4)
+                header_size = len(setup) - 9 * fb_size
+                assert 0 < header_size < len(compact) < len(setup) // 8
+                assert compact[1:1 + header_size] == setup[:header_size]
+                send(peer, READY, struct.pack("!II", 2, 1))
+                second = mock_family(*receive(peer))
+                assert second[0] > first[0] and second[2] != first[2], (first, second)
+                finish_mock(peer, [first, second], CPU_RSS_USAGE.pack(0, 0, 0))
+            assert host.wait(timeout=20) == 0
+            log.seek(0)
+            assert f"{N}: {P} {Q}" in log.read().splitlines()
+        except Exception:
+            stop(host)
+            log.seek(0)
+            print(log.read()[-3000:], end="")
+            raise
+        finally:
+            stop(host)
+
+    mismatched = bytearray(compact)
+    mismatched[1 + header_size] ^= 1
+    family_id, limit, indices = first
+    budget = min(limit, 128)
+    assignment = struct.pack("!QI", family_id, budget) + indices
+    with worker(executable, "check-compact-worker", 1) as (endpoint, process):
+        for mismatch, claim_body in ((False, compact), (True, bytes(mismatched))):
+            peer, report = claim(endpoint, process, compact_setup=claim_body)
+            with peer:
+                fields, threads = identity(report)
+                assert fields[0] == "check-compact-worker" and threads == 1
+                send(peer, FAMILY, assignment)
+                deadline = time.monotonic() + 20
+                if mismatch:
+                    assert receive(peer, deadline) == (NEED_FACTOR_BASE, b"")
+                    send(peer, SETUP, setup)
+                assert receive(peer, deadline) == (READY, struct.pack("!II", 2, 1))
+                for expected in ((DONE, struct.pack("!QI", family_id, budget)), (PAUSED, b"")):
+                    while True:
+                        kind, body = receive(peer, deadline)
+                        if kind == expected[0]:
+                            assert body == expected[1]
+                            break
+                        assert kind == RELATIONS_CPU, kind
+                    if kind == DONE:
+                        send(peer, PAUSE)
+                send(peer, END)
+                kind, body = receive(peer, deadline)
+                assert kind == ENDED and len(body) == CPU_RSS_USAGE.size
+    print("PASS compact startup: family before READY, same-lease factor-base fallback, and staged work preserved")
 
 
 def wait_for_host_log(process, path, matches):
@@ -382,7 +473,7 @@ def check_discovery(executable):
             wait_for_host_log(process, log_path, lambda output: waiting in output)
             assert registry_request(registry, REGISTER, pool, name="slot",
                                     endpoint=first_address) == (REGISTERED, b"")
-            with first_listener.accept()[0] as first:
+            with accept_legacy_claim(first_listener) as first:
                 setup, assigned = setup_mock(first, "check-first")
                 send(first, RELATIONS, original)
                 stop(broker)
@@ -400,7 +491,7 @@ def check_discovery(executable):
                               lambda output: output.count(waiting) >= 2 and reachable in output)
             assert registry_request(registry, REGISTER, pool, name="slot",
                                     endpoint=next_address) == (REGISTERED, b"")
-            with next_listener.accept()[0] as second:
+            with accept_legacy_claim(next_listener) as second:
                 setup_again, replacement = setup_mock(second, "check-second")
                 assert setup_again == setup
                 assert min(item[0] for item in replacement) > max(item[0] for item in assigned)
@@ -433,19 +524,17 @@ def check_reconnect(executable):
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
-            first, _ = listener.accept()
-            with first:
+            with accept_legacy_claim(listener) as first:
                 setup, lost = setup_mock(first, "check-loss")
                 for user_us in (900_000_000, 2_700_000_000):
                     send(first, RELATIONS_CPU, trivial_original + CPU_USAGE.pack(user_us, 900_000_000))
                 # A truncated combined frame must leave the previous totals intact.
                 body = trivial_original + CPU_USAGE.pack(5_400_000_000, 1_800_000_000)
                 first.sendall(HEADER.pack(b"DMSQ", 1, RELATIONS_CPU, len(body)) + body[:-1])
-            with listener.accept()[0] as old_worker:
-                assert receive(old_worker, time.monotonic() + 20) == (CLAIM, CHECKPOINT_RSS_CLAIM)
+            with accept_legacy_claim(listener) as old_worker:
                 send(old_worker, ERROR, b"expected worker claim")
-            with listener.accept()[0] as second:
-                setup_again, replacement = setup_mock(second, "check-reconnect", features=CHECKPOINT_CLAIM)
+            with accept_legacy_claim(listener, CHECKPOINT_CLAIM) as second:
+                setup_again, replacement = setup_mock(second, "check-reconnect")
                 assert setup == setup_again
                 assert min(item[0] for item in replacement) > max(item[0] for item in lost)
                 assert not {item[2] for item in replacement} & {item[2] for item in lost}
@@ -476,11 +565,11 @@ def check_setup_retry(executable):
         process = subprocess.Popen([str(executable), "--worker", endpoint, "-v", "--3lp", str(N)],
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
-            with listener.accept()[0] as first:
-                setup = claim_mock(first, "check-setup-retry", time.monotonic() + 20, CHECKPOINT_RSS_CLAIM)
+            with accept_legacy_claim(listener) as first:
+                setup = claim_mock(first, "check-setup-retry", time.monotonic() + 20)
                 failed_at = time.monotonic()
                 send(first, ERROR, SETUP_RETRY_ERROR)
-            with listener.accept()[0] as second:
+            with accept_legacy_claim(listener) as second:
                 assert time.monotonic() - failed_at >= 1.5, "setup retry did not back off"
                 setup_again, assigned = setup_mock(second, "check-setup-retry")
                 assert setup_again == setup
@@ -500,23 +589,61 @@ def check_setup_retry(executable):
     print("PASS temporary setup failure retries the same worker and completes with fresh assignments")
 
 
+def check_setup_rejection_accounting(executable):
+    for rejection in (b"invalid sieve setup", None):
+        with mock_listener() as (listener, endpoint), tempfile.TemporaryFile(mode="w+t") as log:
+            process = subprocess.Popen([str(executable), "--worker", endpoint, "-v", "--3lp", str(N)],
+                                       stdout=log, stderr=subprocess.STDOUT)
+            try:
+                with listener.accept()[0] as peer:
+                    peer.settimeout(20)
+                    _, (_, limit, _) = claim_compact_mock(peer, "check-setup-rejection")
+                    if rejection is not None:
+                        send(peer, ERROR, rejection)
+                        assert peer.recv(1) == b""
+                assert process.wait(timeout=20) != 0
+                log.seek(0)
+                output = log.read()
+                if rejection is None:
+                    assert f"0 confirmed polys, {limit} unconfirmed polys charged after disconnect" in output
+                else:
+                    assert "rejected this session" in output
+                    assert "unconfirmed polys charged" not in output
+            except Exception:
+                log.seek(0)
+                print(log.read()[-3000:], end="")
+                raise
+            finally:
+                stop(process)
+    print("PASS setup accounting: explicit rejection releases reservations and silent disconnect charges them")
+
+
 def check_legacy_replacement(executable):
     with mock_listener() as (listener, endpoint), tempfile.TemporaryFile(mode="w+t") as log:
         process = subprocess.Popen([str(executable), "--worker", endpoint, "--3lp", str(N)],
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
             with listener.accept()[0] as first:
-                setup, lost = setup_mock(first, "check-modern")
+                first.settimeout(20)
+                compact, first_family = claim_compact_mock(first, "check-modern")
+                send(first, READY, struct.pack("!II", 2, 1))
+                second_family = mock_family(*receive(first))
             # A legacy replacement may close on unknown claim contents without
             # sending an explicit error. Fall back even after a prior lease.
             for features in (CHECKPOINT_RSS_CLAIM, CHECKPOINT_CLAIM):
-                with listener.accept()[0] as peer:
-                    assert receive(peer, time.monotonic() + 20) == (CLAIM, features)
-            with listener.accept()[0] as legacy:
-                setup_again, assigned = setup_mock(legacy, "check-legacy", features=b"")
-                assert setup_again == setup
-                assert min(item[0] for item in assigned) > max(item[0] for item in lost)
-                finish_mock(legacy, assigned)
+                with accept_legacy_claim(listener, features, silent=True):
+                    pass
+            with accept_legacy_claim(listener, b"") as legacy:
+                _, assigned = setup_mock(legacy, "check-legacy")
+                assert min(item[0] for item in assigned) > max(first_family[0], second_family[0])
+            with listener.accept()[0] as current:
+                current.settimeout(20)
+                setup_again, third_family = claim_compact_mock(current, "check-modern-again")
+                assert setup_again == compact
+                assert third_family[0] > max(item[0] for item in assigned)
+                send(current, READY, struct.pack("!II", 2, 1))
+                fourth_family = mock_family(*receive(current))
+                finish_mock(current, [third_family, fourth_family], CPU_RSS_USAGE.pack(0, 0, 0))
             assert process.wait(timeout=20) == 0
             log.seek(0)
             assert f"{N}: {P} {Q}" in log.read().splitlines()
@@ -526,7 +653,7 @@ def check_legacy_replacement(executable):
             raise
         finally:
             stop(process)
-    print("PASS legacy worker replacement renegotiates a silent claim close at the same address")
+    print("PASS worker replacement: legacy fallback on silent close and compact setup on the next lease")
 
 
 def check_worker_stall(executable):
@@ -547,7 +674,7 @@ def check_worker_stall(executable):
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         stack.callback(stop, process)
         try:
-            with first_listener.accept()[0] as first:
+            with accept_legacy_claim(first_listener) as first:
                 setup, lost = setup_mock(first, "check-stalled")
                 send(first, RELATIONS_CPU, original + CPU_USAGE.pack(2_700_000_000, 900_000_000))
                 # Keep the connection responsive while doing no work on outstanding families.
@@ -578,7 +705,7 @@ def check_worker_stall(executable):
             assert registry_request(registry, REGISTER_MANAGED, pool, name="slot",
                                     endpoint=next_address) == (REGISTERED, b"")
             assert registry_request(registry, REPORT_STALL, pool, endpoint=first_address) == (REGISTERED, b"")
-            with next_listener.accept()[0] as second:
+            with accept_legacy_claim(next_listener) as second:
                 setup_again, replacement = setup_mock(second, "check-unstalled")
                 assert setup_again == setup
                 assert min(item[0] for item in replacement) > max(item[0] for item in lost)
@@ -616,12 +743,11 @@ def reject_bad_batch(executable):
         )
         try:
             for features in (CHECKPOINT_RSS_CLAIM, CHECKPOINT_CLAIM):
-                with listener.accept()[0] as first:
-                    assert receive(first, time.monotonic() + 20) == (CLAIM, features)
+                with accept_legacy_claim(listener, features, silent=True):
                     # Workers predating feature flags close on a nonempty claim.
-            peer, _ = listener.accept()
-            with peer:
-                setup_mock(peer, "check-bad-batch", features=b"")
+                    pass
+            with accept_legacy_claim(listener, b"") as peer:
+                setup_mock(peer, "check-bad-batch")
                 send(peer, RELATIONS, batch)
                 assert process.wait(timeout=20) != 0
             log.seek(0)
@@ -736,8 +862,7 @@ def reject_initial_worker(command, journal):
         host = subprocess.Popen(command + ["--worker", address, str(N)],
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
-            with listener.accept()[0] as peer:
-                assert receive(peer, time.monotonic() + 20) == (CLAIM, CHECKPOINT_RSS_CLAIM)
+            with accept_legacy_claim(listener) as peer:
                 send(peer, ERROR, b"initial worker rejected this test job")
                 status = host.wait(timeout=20)
             log.seek(0)
@@ -992,8 +1117,7 @@ def bounded_setup(executable, n, bits, *, force_3lp=False):
             command.insert(1, "--3lp")
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
-            capture, _ = listener.accept()
-            with capture:
+            with accept_legacy_claim(listener) as capture:
                 setup, assignments = setup_mock(capture, "capture-large", timeout=120)
                 assert int.from_bytes(setup[1:1 + setup[0]], "big") == n
                 # Setup starts with N, k, then FB size, M, q, d, and LP count.
@@ -1091,12 +1215,14 @@ def main():
     no_worker = subprocess.run([str(executable), str(N)], text=True, capture_output=True, timeout=5)
     assert no_worker.returncode == 2 and "--worker" in no_worker.stderr
     protocol(executable)
+    check_compact_setup(executable)
     check_coordinator_bind()
     check_registration(executable)
     check_registry_lifecycle()
     check_discovery(executable)
     check_reconnect(executable)
     check_setup_retry(executable)
+    check_setup_rejection_accounting(executable)
     check_legacy_replacement(executable)
     check_worker_stall(executable)
     reject_bad_batch(executable)

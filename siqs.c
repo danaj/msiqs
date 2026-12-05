@@ -1704,26 +1704,17 @@ static uint32_t siqs_powmod_u32(uint32_t a, uint32_t e, uint32_t p) {
   return (uint32_t)result;
 }
 
-static int siqs_legendre_u32(uint32_t a, uint32_t p) {
-  uint32_t r;
-  if (a == 0)
-    return 0;
-  r = siqs_powmod_u32(a, (p - 1) / 2, p);
-  return r == 1 ? 1 : r == p - 1 ? -1 : 0;
-}
-
-/* Jacobi(a,n) for an odd n and an already reduced 0 <= a < n.  The
- * multiplier search uses this only with a prime n, where it is exactly the
- * Legendre symbol, but the binary form is substantially cheaper than modular
- * exponentiation for every candidate. */
+/* Jacobi(a,n) for an odd n and an already reduced 0 <= a < n.
+ * For prime n this gives the Legendre symbol without modular exponentiation. */
 static int siqs_jacobi_reduced_odd_u32(uint32_t a, uint32_t n) {
   int symbol = 1;
   while (a != 0) {
-    while (!(a & 1U)) {
-      a >>= 1;
-      if ((n & 7U) == 3U || (n & 7U) == 5U)
-        symbol = -symbol;
-    }
+    uint32_t twos = siqs_ctz32(a);
+    a >>= twos;
+    if ((twos & 1U) && ((n & 7U) == 3U || (n & 7U) == 5U))
+      symbol = -symbol;
+    if (a == 1)
+      return symbol;
     {
       uint32_t t = a;
       a = n;
@@ -1752,11 +1743,16 @@ static uint32_t siqs_sqrtmod_u32(uint32_t n, uint32_t p) {
     q >>= 1;
     s++;
   }
-  for (z = 2; siqs_legendre_u32(z, p) != -1; z++)
+  /* Reuse n^((q - 1)/2) for x = n^((q + 1)/2) and t = n^q. */
+  uint32_t y = siqs_powmod_u32(n, (q - 1) / 2, p);
+  x = (uint32_t)((uint64_t)y * n % p);
+  t = (uint32_t)((uint64_t)y * x % p);
+  if (t == 1)
+    return x;
+  /* The least nonresidue preserves the root representative in saved tables. */
+  for (z = 2; siqs_jacobi_reduced_odd_u32(z, p) != -1; z++)
     ;
   c = siqs_powmod_u32(z, q, p);
-  x = siqs_powmod_u32(n, (q + 1) / 2, p);
-  t = siqs_powmod_u32(n, q, p);
   m = s;
   while (t != 1) {
     uint32_t i, b, tt = t;
@@ -2521,7 +2517,7 @@ static int siqs_build_factor_base(siqs_ctx_t *ctx) {
       croak("SIQS: factor-base prime exceeds the supported envelope");
     }
     r = (uint32_t)mpz_fdiv_ui(ctx->kn, p);
-    symbol = siqs_legendre_u32(r, p);
+    symbol = siqs_jacobi_reduced_odd_u32(r, p);
     if (symbol < 0)
       continue;
     if (r == 0 && mpz_divisible_ui_p(ctx->n, p)) {

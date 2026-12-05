@@ -55,9 +55,8 @@ static double ds_get_double(ds_reader *r) {
   return value;
 }
 
-static int ds_encode_setup(ds_buf *buf, const siqs_ctx_t *ctx) {
+static void ds_encode_setup_header(ds_buf *buf, const siqs_ctx_t *ctx) {
   const siqs_parameters_t *p = &ctx->params;
-  uint32_t i;
   ds_put_mpz(buf, ctx->n);
   ds_put_u32(buf, (uint32_t)ctx->multiplier);
 #define DS_SEND_U32(field) ds_put_u32(buf, p->field);
@@ -70,12 +69,61 @@ static int ds_encode_setup(ds_buf *buf, const siqs_ctx_t *ctx) {
   ds_put_u64(buf, p->large_prime_bound);
   ds_put_u64(buf, p->smooth_bound);
   ds_put_double(buf, p->log_scale);
-  for (i = 0; i < p->fb_size; ++i) {
+}
+
+static int ds_encode_setup(ds_buf *buf, const siqs_ctx_t *ctx) {
+  uint32_t i;
+  ds_encode_setup_header(buf, ctx);
+  for (i = 0; i < ctx->params.fb_size; ++i) {
     ds_put_u32(buf, ctx->fb[i].p);
     ds_put_u32(buf, ctx->fb[i].sqrt_kn);
     ds_put_u8(buf, ctx->fb[i].logp);
   }
   return !buf->bad;
+}
+
+/* FNV-1a over the big-endian prime and root bytes in factor-base row order. */
+static uint64_t ds_factor_base_checksum(const siqs_ctx_t *ctx) {
+  uint64_t hash = UINT64_C(14695981039346656037);
+  uint32_t i;
+  for (i = 0; i < ctx->params.fb_size; ++i) {
+    uint64_t row = (uint64_t)ctx->fb[i].p << 32 | ctx->fb[i].sqrt_kn;
+    unsigned shift;
+    for (shift = 64; shift != 0; shift -= 8) {
+      hash ^= (uint8_t)(row >> (shift - 8));
+      hash *= UINT64_C(1099511628211);
+    }
+  }
+  return hash;
+}
+
+static int ds_encode_compact_setup(ds_buf *buf, const siqs_ctx_t *ctx) {
+  uint32_t i = 0;
+  ds_encode_setup_header(buf, ctx);
+  ds_put_u64(buf, ds_factor_base_checksum(ctx));
+  while (i < ctx->params.fb_size) {
+    uint8_t weight = ctx->fb[i].logp;
+    do { ++i; } while (i < ctx->params.fb_size && ctx->fb[i].logp == weight);
+    ds_put_u8(buf, weight);
+    ds_put_u32(buf, i);
+  }
+  return !buf->bad;
+}
+
+/* Validate the runs before rebuilding. With fb supplied, install their exact
+ * weights into the verified rows. Each length is a cumulative row count. */
+static int ds_setup_weights(ds_reader *r, uint32_t size, siqs_fb_t *fb) {
+  uint32_t i = 0;
+  while (i < size) {
+    uint8_t weight = ds_get_u8(r);
+    uint32_t end = ds_get_u32(r);
+    if (r->bad || weight >= SIQS_SIEVE_SCORE_TOP || end <= i || end > size)
+      return 0;
+    if (fb != NULL)
+      for (; i < end; ++i) fb[i].logp = weight;
+    i = end;
+  }
+  return ds_reader_done(r);
 }
 
 static void ds_worker_clear(siqs_ctx_t *ctx, siqs_factor_array_t *result) {
@@ -86,9 +134,11 @@ static void ds_worker_clear(siqs_ctx_t *ctx, siqs_factor_array_t *result) {
 }
 
 static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
-                           siqs_factor_array_t *result, uint32_t threads) {
+                           siqs_factor_array_t *result, uint32_t threads,
+                           int compact) {
   siqs_parameters_t *p = &ctx->params;
   uint32_t i, previous = 0, score_bound;
+  int mismatch = 0;
   mpz_inits(ctx->n, ctx->kn, ctx->eval.y, ctx->eval.q, ctx->eval.rest,
             ctx->tlp_upper, NULL);
   if (!ds_get_mpz(r, ctx->n) || !mpz_odd_p(ctx->n)) goto invalid;
@@ -121,22 +171,37 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
       p->sieve_free_units >= SIQS_SIEVE_SCORE_TOP ||
       p->sieve_initial >= SIQS_SIEVE_SCORE_TOP ||
       p->sieve_raw_scores > 1 || p->sieve_saturating > 1 ||
-      score_bound > UINT16_MAX || !(p->log_scale > 0 && isfinite(p->log_scale)) ||
-      r->left != (size_t)p->fb_size * 9U)
+      score_bound > UINT16_MAX || !(p->log_scale > 0 && isfinite(p->log_scale)))
     goto invalid;
   p->sieve_score_bound = (uint16_t)score_bound;
-  ctx->fb = siqs_calloc(p->fb_size, sizeof(*ctx->fb));
-  for (i = 0; i < p->fb_size; ++i) {
-    uint32_t prime = ds_get_u32(r), root = ds_get_u32(r);
-    uint8_t weight = ds_get_u8(r);
-    if (prime <= previous || prime >= UINT32_C(0x80000000) ||
-        (i == 0 ? prime != 2 : !(prime & 1U)) || root >= prime ||
-        weight >= SIQS_SIEVE_SCORE_TOP ||
-        (uint64_t)root * root % prime != mpz_fdiv_ui(ctx->kn, prime))
+  siqs_factor_array_init(result, ctx->n);
+  ctx->result = result;
+  ctx->original_n = ctx->n;
+  if (compact) {
+    uint64_t checksum = ds_get_u64(r);
+    ds_reader weights = *r;
+    if (!ds_setup_weights(r, p->fb_size, NULL)) goto invalid;
+    if (!siqs_build_factor_base(ctx) || ds_factor_base_checksum(ctx) != checksum) {
+      mismatch = 1;
       goto invalid;
-    ctx->fb[i].p = previous = prime;
-    ctx->fb[i].sqrt_kn = root;
-    ctx->fb[i].logp = weight;
+    }
+    if (!ds_setup_weights(&weights, p->fb_size, ctx->fb)) goto invalid;
+    previous = ctx->largest_fb_prime;
+  } else {
+    if (r->left != (size_t)p->fb_size * 9U) goto invalid;
+    ctx->fb = siqs_calloc(p->fb_size, sizeof(*ctx->fb));
+    for (i = 0; i < p->fb_size; ++i) {
+      uint32_t prime = ds_get_u32(r), root = ds_get_u32(r);
+      uint8_t weight = ds_get_u8(r);
+      if (prime <= previous || prime >= UINT32_C(0x80000000) ||
+          (i == 0 ? prime != 2 : !(prime & 1U)) || root >= prime ||
+          weight >= SIQS_SIEVE_SCORE_TOP ||
+          (uint64_t)root * root % prime != mpz_fdiv_ui(ctx->kn, prime))
+        goto invalid;
+      ctx->fb[i].p = previous = prime;
+      ctx->fb[i].sqrt_kn = root;
+      ctx->fb[i].logp = weight;
+    }
   }
   if (!ds_reader_done(r) || p->large_prime_bound < previous) goto invalid;
   ctx->largest_fb_prime = previous;
@@ -147,9 +212,6 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
     siqs_tlp_policy_init(ctx);
     ctx->residual_first = 1;
   }
-  siqs_factor_array_init(result, ctx->n);
-  ctx->result = result;
-  ctx->original_n = ctx->n;
   ctx->nthreads = threads;
   ctx->cofactor_rng.state = siqs_mix64(mpz_fdiv_ui(ctx->n, 4294967291UL));
   ctx->distributed_worker = 1;
@@ -161,8 +223,8 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
   return 1;
 
 invalid:
-  siqs_ctx_clear(ctx);
-  return 0;
+  ds_worker_clear(ctx, result);
+  return mismatch ? -1 : 0;
 }
 
 static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw) {

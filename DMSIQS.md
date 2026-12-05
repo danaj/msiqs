@@ -167,6 +167,13 @@ backoff. Direct workers get two retries, and discovered workers can keep
 retrying while listed. Each new connection negotiates claim capabilities,
 including when a replacement worker uses an older claim format.
 
+With current workers, the first claim carries the resolved setup, the exact
+sieve weights, and a checksum of the ordered factor-base primes and roots.
+The host can send the first families after the grant while the worker
+rebuilds the table. A checksum mismatch triggers a full setup on the same
+connection, and queued families wait for the verified table. Older workers
+use the original claim and full setup exchange.
+
 ## Worker operations
 
 Build an update in a fresh directory using the

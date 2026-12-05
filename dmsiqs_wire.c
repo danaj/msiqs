@@ -306,7 +306,7 @@ static size_t frame_limit(unsigned type) {
 }
 
 static int valid_frame(unsigned type, size_t size) {
-  return type >= DS_CLAIM && type <= DS_REG_REPAIRED && size <= frame_limit(type);
+  return type >= DS_CLAIM && type <= DS_NEED_FACTOR_BASE && size <= frame_limit(type);
 }
 
 static void enqueue(ds_queue *q, ds_node *node) {
