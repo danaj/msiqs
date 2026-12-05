@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <gmp.h>
 
 #include "siqs.h"
@@ -21,10 +22,18 @@ typedef struct {
   uint32_t worker_report_seconds;
 } ds_host;
 
+typedef struct {
+  pid_t pid;
+  int control;
+  char endpoint[sizeof("127.0.0.1:65535")];
+} ds_local_worker;
+
 mpz_t *dmsiqs_factor(ds_host *, const mpz_t, uint32_t *, uint32_t,
                      int, uint32_t, uint32_t, siqs_journal_t *);
 void dmsiqs_close(ds_host *, siqs_journal_t *, int);
 int dmsiqs_worker(const char *, const char *, uint32_t, const char *,
                   const char *, const char *, const char *, int);
+int dmsiqs_local_start(ds_local_worker *, uint32_t, int);
+void dmsiqs_local_stop(ds_local_worker *);
 
 #endif

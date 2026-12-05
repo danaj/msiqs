@@ -344,6 +344,104 @@ def wait_for_host_log(process, path, matches):
 
 
 @contextmanager
+def local_worker_host(executable, log_path, *args, stdin=None):
+    with log_path.open("w") as log:
+        process = subprocess.Popen([str(executable), *args], stdin=stdin, stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            yield process
+        except Exception:
+            print(log_path.read_text()[-3000:], end="")
+            # Clean up the whole test group even if the managed worker leaks.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        finally:
+            stop(process)
+
+
+def local_worker_endpoint(output, threads):
+    banner = re.search(r"^dmsiqs: worker local listening on 127\.0\.0\.1:(\d+) "
+                       rf"with {threads} sieve threads$", output, re.M)
+    assert banner, output[-3000:]
+    return ("127.0.0.1", int(banner[1]))
+
+
+def check_local_worker_stopped(output, threads):
+    endpoint = local_worker_endpoint(output, threads)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(endpoint, timeout=0.25):
+                pass
+        except ConnectionRefusedError:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"local worker still listening at {endpoint}")
+
+
+def check_local_worker(executable):
+    for args in (("--local", "0", str(N)), ("--local", "-1", str(N)),
+                 ("--local", "bad", str(N)), ("--local", "1", "--local", "2", str(N)),
+                 ("--mode", "worker", "--local", "1")):
+        result = subprocess.run([str(executable), *args], text=True, capture_output=True, timeout=5)
+        assert result.returncode == 2 and "usage:" in result.stderr, (args, result.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="dmsiqs-local-") as directory:
+        log_path = Path(directory) / "host.log"
+        with mock_listener() as (listener, endpoint), local_worker_host(
+            executable, log_path, "--local", "2", "--worker", endpoint, "-t", "3", "-vvv",
+            "--worker-report", "1", "--3lp", str(N),
+        ) as process:
+            with accept_legacy_claim(listener) as peer:
+                _, assigned = setup_mock(peer, "check-extra-worker")
+                wait_for_host_log(process, log_path, lambda output: re.search(
+                    r"^#   local \(127\.0\.0\.1:\d+\) sieving: [\d.]+ polys/s, [1-9][\d.]* rels/s",
+                    output, re.M,
+                ))
+                finish_mock(peer, assigned, CPU_RSS_USAGE.pack(0, 0, 0))
+            assert process.wait(timeout=20) == 0
+            output = log_path.read_text()
+            assert f"{N}: {P} {Q}" in output.splitlines()
+            assert "# dmsiqs remote collection, up to 3 solver threads" in output
+            assert re.search(r"^# dmsiqs worker local \(127\.0\.0\.1:\d+\) ready: 2 sieve threads", output, re.M)
+            report = next(line for line in output.splitlines() if line.startswith("# dmsiqs worker local (")
+                          and "families with confirmed work" in line)
+            assert "1/1 jobs reported" in report, report
+            if sys.platform in ("darwin", "linux"):
+                assert "peak RSS" in report, report
+            check_local_worker_stopped(output, 2)
+
+        with local_worker_host(executable, log_path, "--local", "1", "-vv", str(RSA_110)) as process:
+            wait_for_host_log(process, log_path, lambda output: re.search(
+                r"^# dmsiqs worker local \(127\.0\.0\.1:\d+\) ready: 1 sieve threads", output, re.M,
+            ))
+            process.kill()
+            assert process.wait(timeout=10) == -signal.SIGKILL
+            check_local_worker_stopped(log_path.read_text(), 1)
+
+        journal = Path(directory) / "suspended.journal"
+        with local_worker_host(executable, log_path, "--local", "1", "--journal", str(journal), "-",
+                               stdin=subprocess.PIPE) as process:
+            wait_for_host_log(process, log_path, lambda output: "worker local listening" in output)
+            endpoint = local_worker_endpoint(log_path.read_text(), 1)
+            # Wait until the worker has passed its startup handshake. Stop its
+            # isolated process group and resume only the host.
+            with socket.create_connection(endpoint, timeout=5) as peer:
+                send(peer, PING)
+                assert receive(peer) == (PONG, b"")
+            os.killpg(process.pid, signal.SIGSTOP)
+            os.kill(process.pid, signal.SIGCONT)
+            process.communicate(b"invalid\n", timeout=5)
+            output = log_path.read_text()
+            assert process.returncode == 2 and "--journal requires one input on stdin" in output
+            check_local_worker_stopped(output, 1)
+    print("PASS local worker: CLI validation, mixed collection, accounting, and process cleanup")
+
+
+@contextmanager
 def coordinator(port=None, ttl=12, *, bind=None):
     command = [sys.executable, str(COORDINATOR_PROGRAM), "--ttl", str(ttl)]
     if bind is None and port is None:
@@ -1214,6 +1312,7 @@ def main():
         return
     no_worker = subprocess.run([str(executable), str(N)], text=True, capture_output=True, timeout=5)
     assert no_worker.returncode == 2 and "--worker" in no_worker.stderr
+    check_local_worker(executable)
     protocol(executable)
     check_compact_setup(executable)
     check_coordinator_bind()

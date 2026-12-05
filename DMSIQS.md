@@ -42,12 +42,21 @@ the worker's private interface and point the host at that address.
 ./dmsiqs --worker "$WORKER_BIND" -t 8 -v "$N"
 ```
 
-A worker listens on `127.0.0.1:8012` by default. Starting one on the
-factoring host and adding `--worker 127.0.0.1` uses it like any other
-worker. A host holds each worker exclusively while connected and can
-continue with its other workers after a disconnect. Each host run accepts
-one integer. LP policy selection works as in `msiqs`, and cofactors below
-270 bits use the local path.
+A manually started worker listens on `127.0.0.1:8012` by default. A host
+holds each worker exclusively while connected and can continue with its
+other workers after a disconnect. Each host run accepts one integer.
+LP policy selection works as in `msiqs`, and cofactors below 270 bits use
+the local path.
+
+Use `--local THREADS` in host mode to start a local sieve worker.
+It can run by itself or alongside workers selected by `--worker` or
+`--coord`. The worker listens on an OS-assigned loopback port and exits
+with the host. Its CPU time and, where available, peak RSS are reported
+under the worker name `local`. The host's `-t` still sets the solver thread count.
+
+```sh
+./dmsiqs --local 12 -t 8 -v "$N"
+```
 
 ## Coordinator discovery
 
@@ -334,9 +343,8 @@ python3 tools/n4a-manager.py up --project "$GCE_PROJECT" --count 6
 ./dmsiqs --coord 127.0.0.1:8013 --pool axion -t 8 -vv "$N"
 ```
 
-To include the local sieve worker used in the timing example, run
-`./dmsiqs --mode worker --name local -t 12` in another terminal. Add
-`--worker 127.0.0.1` to the factoring command and use `-t 18` for the host.
+To add 12 local sieve threads and use up to 18 solver threads on the host,
+run the factoring command with `--local 12 -t 18`.
 
 `--count` accepts 1 through 12 and defaults to 6. The snapshot defaults to
 `axion-snap`, and `--vm-user` defaults to the local username. The manager

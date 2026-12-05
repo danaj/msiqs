@@ -2,6 +2,7 @@
  * originals. Its private pool uses the ordinary pthread sieve and 3LP jobs. */
 
 #include <errno.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -640,18 +641,15 @@ static int ds_worker_start_registration(ds_worker_listener *server,
   return 0;
 }
 
-static int ds_worker_server(const char *bind_address, const char *port,
-                            uint32_t threads, const char *name,
+static int ds_worker_server(int listener, int parent, const char *bind_address,
+                            const char *port, uint32_t threads, const char *name,
                             const char *coordinator, const char *pool,
                             const char *advertise, int verbose) {
   ds_worker_listener *server = calloc(1, sizeof(*server));
   pthread_attr_t detached;
-  int listener, attributes_ready, mutex_ready;
-  if (server == NULL) return 1;
-  listener = ds_listen(bind_address, port);
-  if (listener < 0) {
-    fprintf(stderr, "dmsiqs: could not listen on %s:%s\n", bind_address, port);
-    free(server);
+  int status = 1, attributes_ready, mutex_ready;
+  if (server == NULL) {
+    close(listener);
     return 1;
   }
   server->threads = threads;
@@ -671,6 +669,7 @@ static int ds_worker_server(const char *bind_address, const char *port,
   }
   fprintf(stderr, "dmsiqs: worker %s listening on %s:%s with %u sieve threads\n",
           name ? name : server->system.nodename, bind_address, port, threads);
+  fflush(stderr);
   if (coordinator && !ds_worker_start_registration(server, &detached, port,
                                                    coordinator, pool, advertise)) {
     fprintf(stderr, "dmsiqs: could not start worker registration\n");
@@ -680,13 +679,35 @@ static int ds_worker_server(const char *bind_address, const char *port,
     free(server);
     return 1;
   }
+  if (parent >= 0 && write(parent, "R", 1) != 1) {
+    close(listener);
+    pthread_attr_destroy(&detached);
+    pthread_mutex_destroy(&server->mutex);
+    free(server);
+    return 1;
+  }
   for (;;) {
-    int busy, client = accept(listener, NULL, NULL);
+    int busy, client;
     ds_peer *peer;
     ds_worker_session *session;
     pthread_t manager;
+    if (parent >= 0) {
+      struct pollfd fds[] = {{parent, POLLIN, 0}, {listener, POLLIN, 0}};
+      if (poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
+        perror("dmsiqs: worker poll");
+        break;
+      }
+      /* The host sends no data. Closing its control socket ends our lifetime. */
+      if (fds[0].revents != 0) {
+        status = 0;
+        break;
+      }
+    }
+    client = accept(listener, NULL, NULL);
     if (client < 0) {
-      if (errno == EINTR || errno == ECONNABORTED) continue;
+      if (errno == EINTR || errno == ECONNABORTED ||
+          errno == EAGAIN || errno == EWOULDBLOCK) continue;
       perror("dmsiqs: accept");
       break;
     }
@@ -724,7 +745,6 @@ static int ds_worker_server(const char *bind_address, const char *port,
   pthread_mutex_unlock(&server->mutex);
   close(listener);
   pthread_attr_destroy(&detached);
-  /* The command exits after a listener failure. Detached managers and the
-   * registration thread can still reference this state until process exit. */
-  return 1;
+  /* Detached managers and registration can retain this state until exit. */
+  return status;
 }

@@ -1,5 +1,9 @@
 /* Canonical job and relation payloads. Included by siqs.c after PSIQS. */
 #include "dmsiqs_registry.h"
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #if !defined(PSIQS) || !SIQS_RESIDUAL_FIRST
 # error "dmsiqs requires the pthread residual-first build"
@@ -340,5 +344,82 @@ void dmsiqs_close(ds_host *host, siqs_journal_t *journal, int verbose) {
 int dmsiqs_worker(const char *address, const char *port, uint32_t threads,
                   const char *name, const char *coordinator, const char *pool,
                   const char *advertise, int verbose) {
-  return ds_worker_server(address, port, threads, name, coordinator, pool, advertise, verbose);
+  int listener = ds_listen(address, port);
+  if (listener < 0) {
+    fprintf(stderr, "dmsiqs: could not listen on %s:%s\n", address, port);
+    return 1;
+  }
+  return ds_worker_server(listener, -1, address, port, threads, name, coordinator,
+                          pool, advertise, verbose);
+}
+
+void dmsiqs_local_stop(ds_local_worker *worker) {
+  const struct timespec interval = {0, 10 * 1000 * 1000};
+  double deadline;
+  if (worker->pid <= 0) return;
+  close(worker->control);
+  deadline = ds_now() + 2.0;
+  for (;;) {
+    pid_t result = waitpid(worker->pid, NULL, WNOHANG);
+    if (result > 0 || (result < 0 && errno != EINTR)) break;
+    if (ds_now() >= deadline) {
+      /* A stopped worker cannot observe the closed control socket. */
+      if (kill(worker->pid, SIGKILL) == 0 || errno == ESRCH)
+        while (waitpid(worker->pid, NULL, 0) < 0 && errno == EINTR) {}
+      break;
+    }
+    nanosleep(&interval, NULL);
+  }
+  worker->pid = 0;
+}
+
+/* Fork before host threads or journal I/O. Keep the bound listening socket
+ * open across the fork so the chosen port cannot be taken in between. */
+int dmsiqs_local_start(ds_local_worker *worker, uint32_t threads, int verbose) {
+  static const char address[] = "127.0.0.1";
+  struct sockaddr_in bound;
+  struct sigaction child_exit = {.sa_handler = SIG_DFL};
+  socklen_t length = sizeof(bound);
+  int control[2], flags, listener = ds_listen(address, "0");
+  char port[6], ready;
+  ssize_t received;
+  pid_t child;
+  if (listener < 0) return 0;
+  /* A queued connection can disappear between poll and accept. */
+  flags = fcntl(listener, F_GETFL);
+  /* Keep the child waitable, even if the caller inherited SIGCHLD ignored. */
+  sigemptyset(&child_exit.sa_mask);
+  if (flags < 0 || fcntl(listener, F_SETFL, flags | O_NONBLOCK) < 0 ||
+      getsockname(listener, (struct sockaddr *)&bound, &length) < 0 ||
+      sigaction(SIGCHLD, &child_exit, NULL) < 0 ||
+      socketpair(AF_UNIX, SOCK_STREAM, 0, control) < 0) {
+    close(listener);
+    return 0;
+  }
+  snprintf(port, sizeof(port), "%u", (unsigned)ntohs(bound.sin_port));
+  child = fork();
+  if (child == 0) {
+    close(control[0]);
+    /* On Ctrl-C, exit when the host closes its control socket. */
+    if (signal(SIGINT, SIG_IGN) == SIG_ERR) _exit(1);
+    _exit(ds_worker_server(listener, control[1], address, port, threads, "local",
+                           NULL, NULL, NULL, verbose));
+  }
+  close(control[1]);
+  close(listener);
+  if (child < 0) {
+    close(control[0]);
+    return 0;
+  }
+  worker->pid = child;
+  worker->control = control[0];
+  do {
+    received = read(worker->control, &ready, 1);
+  } while (received < 0 && errno == EINTR);
+  if (received != 1 || ready != 'R') {
+    dmsiqs_local_stop(worker);
+    return 0;
+  }
+  snprintf(worker->endpoint, sizeof(worker->endpoint), "%s:%s", address, port);
+  return 1;
 }

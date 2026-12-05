@@ -24,7 +24,8 @@ int main(int argc, char **argv) {
   const char *journal_path = NULL;
   char *coordinator = NULL, *listener = NULL, *external = NULL;
   const char **workers = calloc((size_t)argc, sizeof(*workers));
-  uint32_t threads = 1, flags = 0;
+  ds_local_worker local = {0};
+  uint32_t threads = 1, local_threads = 0, flags = 0;
   int worker_mode = 0, mode_seen = 0, worker_stall_seen = 0, worker_report_seen = 0;
   int positional = 0, i, status = 2;
   mpz_t n;
@@ -70,6 +71,8 @@ int main(int argc, char **argv) {
         char *endpoint = ds_registry_endpoint(value, DS_WORKER_PORT);
         if (endpoint == NULL) goto usage;
         workers[distributed_host.count++] = endpoint;
+      } else if (!strcmp(arg, "--local") && local_threads == 0) {
+        if (!parse_thread_count(value, &local_threads)) goto usage;
       } else if (!strcmp(arg, "--journal") && journal_path == NULL) journal_path = value;
       else if (!strcmp(arg, "--worker-stall") && !worker_stall_seen) {
         if (!parse_uint32(value, &distributed_host.worker_stall_seconds)) goto usage;
@@ -105,7 +108,7 @@ int main(int argc, char **argv) {
   if (pool == NULL) pool = DS_DEFAULT_POOL;
   if (worker_mode) {
     char *port_separator;
-    if (input || distributed_host.count || flags || journal_path ||
+    if (input || distributed_host.count || local_threads || flags || journal_path ||
         worker_stall_seen || worker_report_seen) goto usage;
     listener = ds_registry_endpoint(bind_address ? bind_address : "127.0.0.1",
                                     port ? port : DS_WORKER_PORT);
@@ -133,11 +136,19 @@ int main(int argc, char **argv) {
     status = dmsiqs_worker(bind_address, port, threads, name, coordinator, pool, external, verbose_level);
   } else {
     if ((input == NULL && journal_path == NULL) ||
-        (distributed_host.count == 0 && coordinator == NULL) ||
+        (distributed_host.count == 0 && coordinator == NULL && local_threads == 0) ||
         bind_address || port || name || external_arg)
       goto usage;
     distributed_host.coordinator = coordinator;
     distributed_host.pool = pool;
+    if (local_threads != 0) {
+      if (!dmsiqs_local_start(&local, local_threads, verbose_level)) {
+        fputs("dmsiqs: could not start local worker\n", stderr);
+        status = 1;
+        goto done;
+      }
+      workers[distributed_host.count++] = local.endpoint;
+    }
     if (journal_path != NULL) {
       status = factor_journal(journal_path, input, threads, flags);
     } else {
@@ -154,6 +165,10 @@ int main(int argc, char **argv) {
 usage:
   print_usage(stderr, argv[0]);
 done:
+  if (local.pid != 0) {
+    dmsiqs_local_stop(&local);
+    --distributed_host.count;
+  }
   free(external);
   free(listener);
   free(coordinator);

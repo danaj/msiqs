@@ -46,13 +46,14 @@ static void print_usage(FILE *stream, const char *program) {
 #ifdef DMSIQS
   fprintf(stream,
           "usage: %s [--worker ADDRESS[:PORT] ...] [--coord ADDRESS[:PORT] [--pool NAME]]\n"
-          "           [-t N] [-v] [--2lp|--3lp] [--journal FILE]\n"
+          "           [--local N] [-t N] [-v] [--2lp|--3lp] [--journal FILE]\n"
           "           [--worker-stall SECONDS] [--worker-report SECONDS] [INTEGER]\n"
           "       %s --mode worker [--bind ADDRESS[:PORT]] [--name NAME] [-t N]\n"
           "           [--coord ADDRESS[:PORT] [--external ADDRESS[:PORT]] [--pool NAME]]\n"
-          "Host mode requires --worker or --coord. Worker addresses default to port " DS_WORKER_PORT ".\n"
+          "Host mode requires --worker, --coord, or --local. Worker addresses default to port " DS_WORKER_PORT ".\n"
           "Coordinator addresses default to port " DS_COORDINATOR_PORT ".\n"
           "Host -t sets solver threads. Worker -t sets sieve threads. Both default to 1.\n"
+          "--local N starts a managed local worker with N sieve threads.\n"
           "--worker-stall drops a worker with outstanding work after SECONDS without\n"
           "progress (default %u). Use 0 to disable.\n"
           "-v shows summaries, -vv adds timed progress, -vvv adds diagnostics.\n"
