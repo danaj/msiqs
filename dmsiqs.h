@@ -12,6 +12,8 @@
 #define DMSIQS_DEFAULT_WORKER_STALL_SECONDS 600U
 #define DMSIQS_DEFAULT_WORKER_REPORT_SECONDS 60U
 
+enum ds_connection_mode { DS_CONNECTION_DEFAULT, DS_CONNECTION_SINGLE, DS_CONNECTION_SPLIT };
+
 typedef struct {
   const char *const *endpoints;
   size_t count;
@@ -20,6 +22,7 @@ typedef struct {
   const char *coordinator, *pool;
   uint32_t worker_stall_seconds;
   uint32_t worker_report_seconds;
+  enum ds_connection_mode connection_mode;
 } ds_host;
 
 typedef struct {

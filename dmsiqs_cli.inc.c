@@ -59,6 +59,12 @@ int main(int argc, char **argv) {
       uint32_t selected = !strcmp(arg, "--3lp") ? SIQS_OPTION_3LP : SIQS_OPTION_2LP;
       if (flags != 0 && flags != selected) goto usage;
       flags = selected;
+    } else if (!strcmp(arg, "--split-connection") || !strcmp(arg, "--single-connection")) {
+      enum ds_connection_mode selected = !strcmp(arg, "--split-connection")
+                                          ? DS_CONNECTION_SPLIT : DS_CONNECTION_SINGLE;
+      if (distributed_host.connection_mode != DS_CONNECTION_DEFAULT &&
+          distributed_host.connection_mode != selected) goto usage;
+      distributed_host.connection_mode = selected;
     } else if (!strcmp(arg, "--verbose")) {
       ++verbose_level;
     } else if (arg[1] == 'v' && arg[1 + strspn(arg + 1, "v")] == '\0') {
@@ -109,7 +115,8 @@ int main(int argc, char **argv) {
   if (worker_mode) {
     char *port_separator;
     if (input || distributed_host.count || local_threads || flags || journal_path ||
-        worker_stall_seen || worker_report_seen) goto usage;
+        worker_stall_seen || worker_report_seen ||
+        distributed_host.connection_mode != DS_CONNECTION_DEFAULT) goto usage;
     listener = ds_registry_endpoint(bind_address ? bind_address : "127.0.0.1",
                                     port ? port : DS_WORKER_PORT);
     if (listener == NULL) goto usage;

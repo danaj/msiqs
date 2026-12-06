@@ -30,7 +30,7 @@ typedef struct ds_node {
 
 typedef struct {
   ds_node *head, *tail;
-  size_t bytes;
+  size_t bytes, count;
 } ds_queue;
 
 struct ds_peer {
@@ -306,6 +306,7 @@ static size_t frame_limit(unsigned type) {
 }
 
 static int valid_frame(unsigned type, size_t size) {
+  if (type == DS_BULK_ATTACH) return size == DS_BULK_TOKEN_BYTES;
   return type >= DS_CLAIM && type <= DS_NEED_FACTOR_BASE && size <= frame_limit(type);
 }
 
@@ -315,6 +316,7 @@ static void enqueue(ds_queue *q, ds_node *node) {
   else q->head = node;
   q->tail = node;
   q->bytes += sizeof(*node) + node->frame.size;
+  ++q->count;
 }
 
 static ds_node *dequeue(ds_queue *q) {
@@ -323,6 +325,7 @@ static ds_node *dequeue(ds_queue *q) {
     q->head = node->next;
     if (q->head == NULL) q->tail = NULL;
     q->bytes -= sizeof(*node) + node->frame.size;
+    --q->count;
   }
   return node;
 }
@@ -580,6 +583,14 @@ int ds_peer_recv(ds_peer *p, ds_frame *frame, unsigned timeout_ms) {
   free(node);
   if (backlogged) wake_io(p);
   return 1;
+}
+
+size_t ds_peer_input_count(ds_peer *p) {
+  size_t count;
+  pthread_mutex_lock(&p->lock);
+  count = p->input.count;
+  pthread_mutex_unlock(&p->lock);
+  return count;
 }
 
 size_t ds_peer_input_high_water(ds_peer *p) {

@@ -7003,6 +7003,12 @@ static int siqs_run(siqs_ctx_t *ctx) {
   int threaded;
   double run_started = verbose > 0 ? siqs_log_now() : 0;
   if (ctx->params.max_large_primes == 3) target_limit = UINT32_MAX - 1024U;
+#ifdef DMSIQS
+  /* A fleet can deliver more than the local retry allowance while draining.
+   * Distributed retries already share the journaled polynomial budget. */
+  if (ctx->distributed != NULL && ctx->params.max_large_primes == 2)
+    target_limit = UINT32_MAX - 1024U;
+#endif
   if (retry_batch < 8)
     retry_batch = 8;
   if (retry_batch > SIQS_MATRIX_RETRY_BATCH_MAX)
@@ -7124,7 +7130,7 @@ static int siqs_run(siqs_ctx_t *ctx) {
     if (ctx->matrix_next_target != ctx->params.target_relations)
       next_matrix_check = ctx->matrix_next_target;
     while (!ctx->factor_found && ctx->matrix_next_target <= target_limit) {
-      uint32_t target = ctx->matrix_next_target;
+      uint32_t target = ctx->matrix_next_target, collected_count;
       int collected;
 #ifdef SIQS_TIMING
       uint64_t collector_cpu_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS
@@ -7170,9 +7176,14 @@ static int siqs_run(siqs_ctx_t *ctx) {
       /* Readiness may stop below target, while one polynomial may overshoot
        * it.  Anchor the retry to the relations actually present so it adds
        * new work. */
-      ctx->matrix_next_target = siqs_relation_count(ctx) + retry_batch;
+      collected_count = siqs_relation_count(ctx);
+      if (collected_count > target_limit - retry_batch) {
+        ctx->matrix_next_target = target_limit + 1U;
+        break;
+      }
+      ctx->matrix_next_target = collected_count + retry_batch;
       next_matrix_check = ctx->matrix_next_target;
-      if (verbose > 0 && ctx->matrix_next_target <= target_limit)
+      if (verbose > 0)
         printf("# siqs collecting more relations for a retry (target %u)\n",
                ctx->matrix_next_target);
     }

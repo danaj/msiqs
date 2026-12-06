@@ -34,12 +34,16 @@ REGISTER, REGISTERED, LIST, LISTED = 17, 18, 19, 20
 RELATIONS_CPU = 21
 REPORT_STALL, REGISTER_MANAGED, STALLED, REPAIRED = 22, 23, 24, 25
 CLAIM_SETUP, NEED_FACTOR_BASE = 26, 27
+BULK_ATTACH = 28
 CHECKPOINT_CLAIM = b"\x01"
 CHECKPOINT_RSS_CLAIM = b"\x03"
+SPLIT_CLAIM = b"\x27"
+BULK_TOKEN_BYTES = 16
 SETUP_RETRY_ERROR = b"temporarily unable to start sieve pool"
 HEADER = struct.Struct("!4sHHI")
 CPU_USAGE = struct.Struct("!QQ")
 CPU_RSS_USAGE = struct.Struct("!QQQ")
+QUEUE_STATUS = struct.Struct("!QQQIIQ")
 JOURNAL_V2 = b"MPUSIQJ\0" + struct.pack("<II", 2, 0x01020304)
 JOURNAL_FRAME = struct.Struct("<4sIQIIQQQII")
 JOURNAL_BATCH, JOURNAL_JOB_END, JOURNAL_SOLVE, JOURNAL_COLLECTION = 3, 6, 7, 8
@@ -206,10 +210,10 @@ def mock_family(kind, body):
     return family_id, limit, body[12:]
 
 
-def grant_mock(sock, name, threads=1):
+def grant_mock(sock, name, threads=1, token=b""):
     fields = (name.encode("ascii"), b"loopback", b"mock", b"mock")
     identity_body = b"".join(bytes((len(field),)) + field for field in fields)
-    send(sock, GRANTED, identity_body + struct.pack("!I", threads))
+    send(sock, GRANTED, identity_body + struct.pack("!I", threads) + token)
 
 
 def claim_compact_mock(sock, name):
@@ -268,6 +272,69 @@ def accept_legacy_claim(listener, features=CHECKPOINT_RSS_CLAIM, *, silent=False
             assert (kind, body) == (CLAIM, features)
             yield peer
             return
+
+
+def check_split_worker(endpoint, process, setup, family, compact):
+    control, hello = claim(endpoint, process, compact_setup=compact)
+    family_id, = struct.unpack_from("!Q", family)
+    with control, socket.create_connection(endpoint, timeout=5) as bulk:
+        _, threads = identity(hello[:-BULK_TOKEN_BYTES])
+        assert threads == 1
+        send(bulk, BULK_ATTACH, hello[-BULK_TOKEN_BYTES:])
+        send(control, FAMILY, family)
+        deadline = time.monotonic() + 60
+        assert receive(control, deadline) == (NEED_FACTOR_BASE, b"")
+        send(control, SETUP, setup)
+        assert receive(control, deadline) == (READY, struct.pack("!II", 2, threads))
+        kind, body = receive(control, deadline)
+        assert kind == DONE and body[:-QUEUE_STATUS.size] == family[:12]
+        # Leave bulk unread until PAUSED has arrived on control. Its announced
+        # batch count is what permits the host to finish draining the job.
+        send(control, PAUSE)
+        kind, body = receive(control, deadline)
+        assert kind == PAUSED
+        batches, = struct.unpack("!Q", body)
+        assert batches > 0
+        count = 0
+        checkpoints = []
+        sequences = []
+        for _ in range(batches):
+            kind, body = receive(bulk, deadline)
+            assert kind == RELATIONS_CPU
+            records, = struct.unpack_from("!I", body)
+            count += records
+            seq, last_id, _, _, _, published = QUEUE_STATUS.unpack_from(
+                body, len(body) - QUEUE_STATUS.size)
+            assert records > 0 and last_id == family_id and published == count
+            sequences.append(seq)
+            checkpoints.append(CPU_USAGE.unpack_from(
+                body, len(body) - QUEUE_STATUS.size - CPU_USAGE.size))
+        assert all(a < b for a, b in zip(sequences, sequences[1:]))
+        send(control, END)
+        kind, body = receive(control, deadline)
+        assert kind == ENDED
+        user, system, rss = CPU_RSS_USAGE.unpack(body)
+        assert user > 0 and rss > 0
+        for earlier, later in zip(checkpoints, checkpoints[1:] + [(user, system)]):
+            assert all(a <= b for a, b in zip(earlier, later)), (earlier, later)
+
+        send(control, SETUP, setup)
+        assert receive(control, deadline) == (READY, struct.pack("!II", 2, threads))
+        send(control, FAMILY, family)
+        kind, body = receive(control, deadline)
+        assert kind == DONE and body[:-QUEUE_STATUS.size] == family[:12]
+        send(control, PAUSE)
+        kind, body = receive(control, deadline)
+        assert kind == PAUSED and struct.unpack("!Q", body)[0] > 0
+        kind, body = receive(bulk, deadline)
+        assert kind == RELATIONS_CPU and QUEUE_STATUS.unpack_from(
+            body, len(body) - QUEUE_STATUS.size)[-1] == struct.unpack_from("!I", body)[0]
+        bulk.close()
+        # The control socket is still open locally. A fresh claim must be
+        # possible once the worker notices loss of its relation socket.
+        replacement, _ = claim(endpoint, process)
+        replacement.close()
+    print(f"PASS split worker: factor-base fallback, {batches} 3LP batches drained, CPU accounted, lease reclaimed after bulk loss")
 
 
 def check_compact_setup(executable):
@@ -330,6 +397,7 @@ def check_compact_setup(executable):
                 send(peer, END)
                 kind, body = receive(peer, deadline)
                 assert kind == ENDED and len(body) == CPU_RSS_USAGE.size
+        check_split_worker(endpoint, process, setup, assignment, SPLIT_CLAIM + mismatched[1:])
     print("PASS compact startup: family before READY, same-lease factor-base fallback, and staged work preserved")
 
 
@@ -714,6 +782,61 @@ def check_setup_rejection_accounting(executable):
             finally:
                 stop(process)
     print("PASS setup accounting: explicit rejection releases reservations and silent disconnect charges them")
+
+
+def check_split_fallback(executable):
+    token = bytes(range(BULK_TOKEN_BYTES))
+    for failure in ("old worker", "attach rejected", "bulk disconnected"):
+        with mock_listener() as (listener, endpoint), tempfile.TemporaryFile(mode="w+t") as log:
+            process = subprocess.Popen([str(executable), "--worker", endpoint, "-vvv", str(N)],
+                                       stdout=log, stderr=subprocess.STDOUT)
+            try:
+                abandoned = None
+                with listener.accept()[0] as first:
+                    first.settimeout(20)
+                    kind, split_setup = receive(first)
+                    assert kind == CLAIM_SETUP and split_setup[:1] == SPLIT_CLAIM
+                    if failure == "old worker":
+                        send(first, ERROR, b"expected worker claim")
+                        assert first.recv(1) == b""
+                    else:
+                        grant_mock(first, "check-split-fallback", token=token)
+                        with listener.accept()[0] as bulk:
+                            bulk.settimeout(20)
+                            assert receive(bulk) == (BULK_ATTACH, token)
+                            abandoned = mock_family(*receive(first))
+                            if failure == "attach rejected":
+                                send(first, ERROR, b"could not attach bulk connection")
+                            else:
+                                bulk.shutdown(socket.SHUT_RDWR)
+                            assert first.recv(1) == b""
+                with listener.accept()[0] as fallback:
+                    fallback.settimeout(20)
+                    single_setup, first_family = claim_compact_mock(fallback, "check-split-fallback")
+                    assert single_setup[1:] == split_setup[1:]
+                    if abandoned is not None:
+                        assert first_family[0] > abandoned[0] and first_family[2] != abandoned[2]
+                    send(fallback, READY, struct.pack("!II", 2, 1))
+                    second_family = mock_family(*receive(fallback))
+                    finish_mock(fallback, [first_family, second_family], CPU_RSS_USAGE.pack(0, 0, 0))
+                assert process.wait(timeout=20) == 0
+                log.seek(0)
+                output = log.read()
+                uncertain = failure == "bulk disconnected"
+                charged = abandoned[1] if uncertain else 0
+                assert f"2 confirmed polys, {charged} unconfirmed polys charged after disconnect" in output
+                cpu = next(line for line in output.splitlines() if line.startswith("# dmsiqs CPU:"))
+                assert f"(1/{2 if uncertain else 1} jobs reported)" in cpu, cpu
+                assert cpu.endswith(" partial total core-hours") == uncertain, cpu
+                assert f"{N}: {P} {Q}" in output.splitlines()
+            except Exception:
+                stop(process)
+                log.seek(0)
+                print(log.read()[-3000:], end="")
+                raise
+            finally:
+                stop(process)
+    print("PASS default 2LP falls back to compact single setup with consistent work and CPU accounting")
 
 
 def check_legacy_replacement(executable):
@@ -1322,6 +1445,7 @@ def main():
     check_reconnect(executable)
     check_setup_retry(executable)
     check_setup_rejection_accounting(executable)
+    check_split_fallback(executable)
     check_legacy_replacement(executable)
     check_worker_stall(executable)
     reject_bad_batch(executable)

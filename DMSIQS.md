@@ -58,6 +58,16 @@ under the worker name `local`. The host's `-t` still sets the solver thread coun
 ./dmsiqs --local 12 -t 8 -v "$N"
 ```
 
+For 2-LP, `dmsiqs` defaults to two TCP connections to each updated worker's
+existing address and port. Control messages can then arrive
+while relations are delayed. The host stops assigning families to a worker
+when its reported relation backlog reaches 24,000 originals and resumes at
+12,000. Work already assigned can add to that backlog. For 3-LP, the default
+is a single connection. The host also falls back to one connection when a
+worker rejects the default 2-LP split claim or the second connection fails
+during setup. Use `--single-connection` or `--split-connection` in host mode
+to override the default. An explicit split request requires updated workers.
+
 ## Coordinator discovery
 
 For a pool that changes during a run, start the Python coordinator on a
@@ -239,6 +249,13 @@ solving. The distributed collection breakdown includes startup through the
 first usable worker, time with usable workers, any later wait for capacity,
 and the final drain. With `--journal`, `journal-info.py` also shows those
 timings along with the matrix, solver, and dependency-test durations.
+
+For 2-LP inputs through 330 bits, the host gives ready workers up to half a
+second to collect a relation surplus once the matrix is ready. It then gives
+workers up to 0.75 seconds to drain before starting the solve. Workers still
+draining at the cutoff are disconnected. The host keeps their accepted
+relations and last CPU checkpoints and can collect again if the solve needs
+more relations.
 
 With `-vv`, the host lists its configured endpoints and coordinator pool
 before dialing workers. Each worker setup line marks when the host queues
