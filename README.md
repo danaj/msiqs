@@ -111,38 +111,43 @@ without GMP, and are not tied to this SIQS implementation.
 
 All settings left at default, no tuning for machine or input.
 
-Representative timing results on an Apple M1 Pro, using multiple
-balanced semiprimes and an October 2026 SIQS build.
+Representative approximate timing results on an Apple M5 Max, using
+multiple balanced semiprimes and a December 2026 SIQS build.
 
 | Decimal digits | Median time <br> 1 thread | Median time <br> 8 threads | Peak RSS <br> 1 thread |
 | ---: | ---: | ---: | ---: |
-| 30 | 0.95 ms | 1.08ms | 2.8 MiB |
-| 40 | 7.2 ms | 3.0ms | 3.3 MiB |
-| 60 | 0.51 s | 0.089s | 11 MiB |
-| 80 | 39 s | 5.6s | 66 MiB |
-| 100 | 51 min | 7 min | 410 MiB |
+| 30 | 0.52 ms | 0.45 ms | 3.5 MiB |
+| 40 | 3.6 ms | 1.3 ms | 3.7 MiB |
+| 60 | 0.28 s | 0.053 s | 13 MiB |
+| 80 | 23 s | 3.7 s | 62 MiB |
+| 100 | 23 min | 4 min | 430 MiB |
 
-With 8 threads on a 2021 MacBook M1 Pro, RSA-100 completed in 4m 42.8s,
-RSA-110 in 50m 55.9s.
+With 8 threads on a 2021 MacBook M1 Pro, RSA-100 completed in 4m 3.8s,
+RSA-110 in 36m 46s.  With 18 threads on a 2026 MacBook M5 Max they are
+respectively 2m 5.7s and 17m 58s.
 
-A 2026 MacBook M5 Pro with 18 threads completed RSA-100 in 2m 16.2s.
-
-November 2026 timing results:
+December 2026 timing results:
 
 48-core AMD Turin (EPYC 9B45 4.1GHz, Zen5), 48 threads:
 
 | Input    | digits | bits | Wall time | CPU time |
 | :---:    | ---: | ---: | ---: | ---: |
-| RSA-100  | 100  | 330 |      36.0 s | |
-| RSA-110  | 110  | 364 |   5m 35s | 4.1 core hrs |
-| RSA-120  | 120  | 397 |  34m 56s | 27.0 core hrs |
-| RSA-130  | 130  | 430 | 5h 3m   | 241 core hrs |
+| RSA-100  | 100  | 330 |      31.7 s | 0.40 core hrs |
+| RSA-110  | 110  | 364 |   5m 13s | 3.8 core hrs |
+| RSA-120  | 120  | 397 |  32m 31s | 24.9 core hrs |
+| RSA-130  | 130  | 430 | 4h 38m   | 220 core hrs |
 
-With 96 threads on an Intel Xeon 8581C, RSA-100 took 31.0 s and RSA-130 took 4h 13m (379 core-hours).
+On 48-core AMD EPYC 9B45 instances, msiqs ran faster than YAFU main
+(Nov 20, Dec 4) on RSA-100 through RSA-130.
+For RSA-110 through RSA-130, msiqs' default policy is 3LP, while
+YAFU defaults to 2LP for all of these input sizes.
 
-See the [distributed timings](DMSIQS.md#distributed-benchmark-results) for six Axion workers plus a MacBook M5.
+See the [distributed timings](DMSIQS.md#distributed-benchmark-results) for
+eight Axion workers plus a MacBook M5 Max.
+As of December 2026, the distributed runs had lower wall times than the
+[published cuda-mpqs results](https://github.com/drjanosch42/cuda-mpqs#performance) for RSA-100 through RSA-130.
 
-More comparisons can be seen in the [benchmarks document](docs/BENCHMARKS.md)
+More comparisons can be seen in the [benchmarks document](docs/BENCHMARKS.md).
 
 ### Supported range
 
