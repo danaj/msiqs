@@ -6,24 +6,38 @@
 # undef NDEBUG
 #endif
 #include <assert.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include "../dmsiqs_wire.h"
 #include "../lanczos.h"
 
 static uint64_t *retry_lanczos(unsigned long, unsigned long, unsigned long,
                                const la_col_t *, uint64_t, uint64_t *, int, int,
                                uint32_t, la_lanczos_stats_t *);
+static double test_ds_now(void);
 #define la_block_lanczos_report retry_lanczos
+#define ds_now test_ds_now
 #include "../siqs.c"
+#undef ds_now
 #undef la_block_lanczos_report
 
 typedef struct {
   ds_host_state *host;
   uint64_t before, after;
   unsigned failures;
+  int ready_on_resume;
 } retry_fixture;
 
 static _Thread_local retry_fixture *retry_test;
+static _Thread_local const ds_worker_report *deadline_report;
+
+static double test_ds_now(void) {
+  /* Let one frame be imported before the deadline expires. */
+  if (deadline_report != NULL) return deadline_report->received == 0 ? 1.0 : 3.0;
+  return ds_now();
+}
 
 static uint64_t *retry_lanczos(unsigned long rows, unsigned long dense_rows,
                                unsigned long cols, const la_col_t *entries,
@@ -32,10 +46,11 @@ static uint64_t *retry_lanczos(unsigned long rows, unsigned long dense_rows,
   if (retry_test != NULL) {
     ds_host_state *host = retry_test->host;
     size_t i;
-    assert(host->reserved == 0);
-    for (i = 0; i < host->count; ++i)
-      assert(host->remotes[i]->link == DS_LINK_PAUSED);
+    assert(host != NULL);  /* A restart below the retry target must collect first. */
     if (retry_test->failures < 2) {
+      if (retry_test->ready_on_resume) assert(host->count == 0 && host->drain_deadline == 0);
+      for (i = 0; i < host->count; ++i)
+        assert(host->remotes[i]->link == DS_LINK_PAUSING);
       if (retry_test->failures == 0) retry_test->before = host->next_id;
       assert(host->next_id == retry_test->before);
       assert(retain_all_rows == (int)retry_test->failures);
@@ -85,35 +100,54 @@ static int admit_cpu(ds_collection *collection, ds_remote *remote, ds_buf *batch
   return accepted;
 }
 
-static void check_split_flow(ds_collection *collection, unsigned long root) {
-  ds_worker_report report = {.jobs = 1};
-  ds_remote remote = {.link = DS_LINK_READY, .report = &report, .sieve_threads = 4,
+static void check_split_flow(ds_collection *collection, ds_worker_report *report, unsigned long root) {
+  ds_remote remote = {.endpoint = "split-drain", .link = DS_LINK_READY,
+                      .report = report, .sieve_threads = 4,
                       .claim_features = DS_CLAIM_SPLIT_TCP | DS_CLAIM_QUEUE_STATUS |
                                         DS_CLAIM_CPU_CHECKPOINTS};
+  ds_remote *remotes[] = {&remote};
+  ds_host_state state = {.remotes = remotes, .count = 1};
+  ds_collection drain = *collection;
+  const uint64_t received = report->received, accepted = report->accepted;
+  const uint32_t lp_free = siqs_relation_count(collection->ctx);
   const ds_queue_status stale = {.sequence = 1, .originals_published = 1};
+  ds_peer *control_sender, *bulk_sender;
+  ds_frame frame = {0};
   ds_buf body = {0};
-  int sockets[2];
+  int control[2], bulk[2];
+  double deadline;
 
   ds_host_note_queue_status(&remote, &(ds_queue_status){.sequence = 2,
                             .originals_published = DS_RELATION_BACKLOG_HIGH});
-  assert(remote.backlog_blocked && report.backlog_pauses == 1);
+  assert(remote.backlog_blocked && report->backlog_pauses == 1);
   remote.job_originals_received = DS_RELATION_BACKLOG_HIGH - DS_RELATION_BACKLOG_LOW - 1;
   ds_host_note_queue_status(&remote, &stale);
   assert(remote.backlog_blocked && remote.queue_sequence == 2);
   ++remote.job_originals_received;
   ds_host_note_queue_status(&remote, &stale);
-  assert(!remote.backlog_blocked && report.backlog_peak == DS_RELATION_BACKLOG_HIGH);
+  assert(!remote.backlog_blocked && report->backlog_peak == DS_RELATION_BACKLOG_HIGH);
   ds_host_note_queue_status(&remote, &(ds_queue_status){.sequence = 3, .queued = 1, .active = 3,
                             .originals_published = DS_RELATION_BACKLOG_HIGH});
-  assert(report.queue_snapshots == 1 && report.low_queue_snapshots == 1);
+  assert(report->queue_snapshots == 1 && report->low_queue_snapshots == 1);
 
-  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-  remote.bulk = ds_peer_open(sockets[0]);
-  assert(remote.bulk != NULL);
-  remote.link = DS_LINK_PAUSING;
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, bulk) == 0);
+  remote.peer = ds_peer_open(control[0]);
+  remote.bulk = ds_peer_open(bulk[0]);
+  control_sender = ds_peer_open(control[1]);
+  bulk_sender = ds_peer_open(bulk[1]);
+  assert(remote.peer && remote.bulk && control_sender && bulk_sender);
+  drain.state = &state;
+  (void)ds_host_start_pause(&drain, 1, 0);
+  assert(remote.link == DS_LINK_PAUSING);
+  assert(ds_peer_recv(control_sender, &frame, 1000) == 1 && frame.type == DS_PAUSE);
+  ds_frame_clear(&frame);
   ds_put_u64(&body, 1);
-  assert(ds_host_frame(collection, &remote, &(ds_frame){DS_PAUSED, body.data, body.size}));
-  assert(remote.link == DS_LINK_PAUSING && remote.pause_ack && remote.relation_batches == 0);
+  assert(ds_peer_send(control_sender, DS_PAUSED, &body));
+  deadline = ds_now() + 5.0;
+  while (ds_peer_input_count(remote.peer) == 0 && ds_now() < deadline) ds_host_idle();
+  assert(ds_peer_input_count(remote.peer) == 1);
+  assert(remote.link == DS_LINK_PAUSING && remote.relation_batches == 0);
   encode_triple(collection->ctx, &body, &root, 1);
   ds_put_u64(&body, 16);  /* Worker CPU checkpoint. */
   ds_put_u64(&body, 4);
@@ -123,18 +157,31 @@ static void check_split_flow(ds_collection *collection, unsigned long root) {
   ds_put_u32(&body, 0);
   ds_put_u32(&body, 0);
   ds_put_u64(&body, 1);
-  assert(ds_host_frame(collection, &remote, &(ds_frame){DS_RELATIONS_CPU, body.data, body.size}));
+  assert(ds_peer_send(bulk_sender, DS_RELATIONS_CPU, &body));
+  deadline = ds_now() + 5.0;
+  while (ds_peer_input_count(remote.bulk) == 0 && ds_now() < deadline) ds_host_idle();
+  assert(ds_peer_input_count(remote.bulk) == 1);
+  assert(siqs_relation_count(collection->ctx) == lp_free && report->received == received);
+  assert(!ds_host_service(&drain, &remote, NULL, NULL, 0, ds_now() - 1.0));
+  assert(ds_peer_input_count(remote.peer) == 1 && ds_peer_input_count(remote.bulk) == 1);
+  /* A solve can outlast the drain deadline; complete buffered frames still count. */
+  ds_host_drain(&drain, 1, ds_now() - 1.0);
   assert(remote.link == DS_LINK_PAUSED && remote.relation_batches == 1 && remote.queue_sequence == 3);
-  assert(report.received == 1 && report.accepted == 0 && report.cpu.user_us == 16);
-  assert(report.cpu.system_us == 4 && report.checkpointed_jobs == 1);
+  assert(siqs_relation_count(collection->ctx) == lp_free + 1);
+  assert(report->received == received + 1 && report->accepted == accepted + 1);
+  assert(report->cpu.user_us == 16 && report->cpu.system_us == 4 && report->checkpointed_jobs == 1);
   ds_buf_clear(&body);
-  ds_peer_close(remote.bulk);
-  close(sockets[1]);
-  puts("PASS split host: backlog hysteresis and PAUSED waits for a delayed 3LP batch and its CPU checkpoint");
+  ds_host_close_peer(&remote);
+  ds_peer_close(control_sender);
+  ds_peer_close(bulk_sender);
+  puts("PASS split host: deferred drain admits a buffered 3LP batch and CPU checkpoint after the cutoff");
 }
 
-static void check_split_control_loss(siqs_ctx_t *ctx, unsigned long root) {
+typedef enum { LOSS_WITHOUT_CUTOFF, LOSS_DURING_OVERSIEVE, LOSS_SENDING_PAUSE } control_loss_case;
+
+static void check_split_control_loss(siqs_ctx_t *ctx, unsigned long root, control_loss_case test_case) {
   const unsigned batches = 5;
+  const unsigned imported = test_case == LOSS_WITHOUT_CUTOFF ? batches : test_case == LOSS_DURING_OVERSIEVE;
   uint64_t families = 0, polynomials = 0;
   ds_host_state state = {.reserved = 128};
   ds_collection collection = {ctx, &state, &families, &polynomials, NULL};
@@ -143,6 +190,7 @@ static void check_split_control_loss(siqs_ctx_t *ctx, unsigned long root) {
                       .outstanding = 1, .capacity = 1, .sieve_threads = 1,
                       .claim_features = DS_CLAIM_SPLIT_TCP | DS_CLAIM_QUEUE_STATUS |
                                         DS_CLAIM_CPU_CHECKPOINTS};
+  ds_remote *remotes[] = {&remote};
   ds_buf body = {0};
   ds_peer *sender;
   int control[2], bulk[2];
@@ -176,15 +224,28 @@ static void check_split_control_loss(siqs_ctx_t *ctx, unsigned long root) {
   deadline = ds_now() + 5.0;
   while (ds_peer_alive(remote.peer) && ds_now() < deadline) ds_host_idle();
   assert(!ds_peer_alive(remote.peer));
-  assert(ds_host_service(&collection, &remote, NULL, NULL, 0, 0));
+  if (test_case == LOSS_SENDING_PAUSE) {
+    state.remotes = remotes;
+    state.count = 1;
+    (void)ds_host_start_pause(&collection, 0, ds_now() - 1.0);
+  } else {
+    if (test_case == LOSS_DURING_OVERSIEVE) deadline_report = &report;
+    assert(ds_host_service(&collection, &remote, NULL, NULL, 0, test_case == LOSS_DURING_OVERSIEVE ? 2.0 : 0.0));
+    deadline_report = NULL;
+  }
   assert(remote.peer == NULL && remote.bulk == NULL);
-  assert(report.received == batches && report.cpu.user_us == 16U * batches &&
-         report.cpu.system_us == 4U * batches);
-  assert(report.checkpointed_jobs == 1 && report.timed_jobs == 0);
+  assert(report.received == imported && report.cpu.user_us == 16U * imported &&
+         report.cpu.system_us == 4U * imported);
+  assert(report.checkpointed_jobs == (imported != 0) && report.timed_jobs == 0);
   assert(state.reserved == 0 && state.uncertain == 128 && polynomials == 128);
   ds_peer_close(sender);
   ds_buf_clear(&body);
-  puts("PASS split host: control loss preserves queued relations and CPU checkpoints");
+  if (test_case == LOSS_SENDING_PAUSE)
+    puts("PASS split host: a failed PAUSE send respects the expired oversieve deadline");
+  else if (test_case == LOSS_DURING_OVERSIEVE)
+    puts("PASS split host: control loss stops importing bulk frames at the oversieve deadline");
+  else
+    puts("PASS split host: control loss preserves queued relations and CPU checkpoints");
 }
 
 static void check_split_relation_loss(void) {
@@ -382,8 +443,7 @@ static void check_cross_worker_combination(void) {
   assert(ctx.accepted_three_lp == 1 && siqs_relation_count(&ctx) == 0);
   assert(admit(&collection, peers + 1, &batch));
   assert(reports[1].received == 1 && reports[1].accepted == 0);
-  encode_triple(&ctx, &batch, &b, 1);
-  assert(admit(&collection, peers + 1, &batch));
+  check_split_flow(&collection, reports + 1, b);
   assert(ctx.accepted_three_lp == 2 && siqs_relation_count(&ctx) == 1);
   assert(reports[0].accepted == 1 && reports[1].accepted == 1);
   assert(resources.received == 3 && resources.wire_bytes == reports[0].bytes + reports[1].bytes);
@@ -396,8 +456,9 @@ static void check_cross_worker_combination(void) {
   assert(reports[0].cpu.user_us == 13 && reports[0].cpu.system_us == 4);
   assert(reports[0].timed_jobs == 1 && reports[0].checkpointed_jobs == 0);
   assert(reports[0].peak_rss_bytes == 3U * 1024U * 1024U);
-  check_split_flow(&collection, a);
-  check_split_control_loss(&ctx, a);
+  check_split_control_loss(&ctx, a, LOSS_WITHOUT_CUTOFF);
+  check_split_control_loss(&ctx, a, LOSS_DURING_OVERSIEVE);
+  check_split_control_loss(&ctx, a, LOSS_SENDING_PAUSE);
 
   columns = siqs_lp_combiner_matrix(&ctx, &rows, &cols);
   assert(rows == 6 && cols == 1 && columns[0].weight == 0);
@@ -415,36 +476,111 @@ static void check_cross_worker_combination(void) {
   puts("PASS distributed collector: atomic frame rejection, duplicate attribution and exact cross-worker 3LP dependency");
 }
 
-static void check_retry_journal(const char *path) {
+typedef struct {
+  uint64_t retry_end, ready_end, ready_relations;
+} retry_checkpoints;
+
+static void read_batch_progress(siqs_journal_t *journal, uint64_t *polynomials,
+                                uint64_t *target, uint64_t *useful) {
+  sj_reader r = sj_frame_reader(journal);
+  size_t offset = (SJ_COUNTER_COUNT + 3U + 2U) * 8U;
+  (void)sj_get64(&r);
+  *polynomials = sj_get64(&r);
+  assert(r.left >= offset);
+  r.data += offset;
+  r.left -= offset;
+  *target = sj_get64(&r);
+  *useful = sj_get64(&r);
+}
+
+static retry_checkpoints check_retry_journal(const char *path, uint64_t confirmed_polynomials) {
   siqs_journal_t *journal = gmp_siqs_journal_open(path, NULL);
-  uint64_t initial_target = 0, count_before_retry = 0;
-  int saw_solve = 0, saw_retry = 0;
+  retry_checkpoints checkpoints = {0};
+  uint64_t count_before_retry = 0, polynomials = 0;
+  unsigned solves = 0;
   while (sj_peek(journal)) {
     if (journal->frame_type == SJ_BATCH) {
-      sj_reader r = sj_frame_reader(journal);
-      /* Skip families, polynomials, counters, RNGs and retained counts. */
-      size_t offset = (2U + SJ_COUNTER_COUNT + 3U + 2U) * 8U;
       uint64_t target, useful;
-      assert(r.left >= offset);
-      r.data += offset;
-      r.left -= offset;
-      target = sj_get64(&r);
-      useful = sj_get64(&r);
-      if (!saw_solve) {
-        initial_target = target;
+      read_batch_progress(journal, &polynomials, &target, &useful);
+      if (solves == 0) {
         count_before_retry = useful;
-      } else if (!saw_retry) {
-        assert(initial_target != 0 && target != initial_target);
-        assert(target > count_before_retry);
-        saw_retry = 1;
+      } else if (checkpoints.retry_end == 0) {
+        /* The first checkpoint after failure precedes any drained relations. */
+        assert(solves == 2 && journal->frame_count == 0);
+        assert(useful == count_before_retry);
+        assert(target == count_before_retry + SIQS_MATRIX_RETRY_BATCH_MAX);
+        checkpoints.retry_end = sj_tell(journal);
+      } else if (solves == 2 && useful >= target) {
+        checkpoints.ready_end = sj_tell(journal);
+        checkpoints.ready_relations = useful;
       }
     } else if (journal->frame_type == SJ_SOLVE) {
-      saw_solve = 1;
+      ++solves;
     }
     sj_consume(journal);
   }
-  assert(saw_retry);
+  assert(solves >= 3 && checkpoints.retry_end != 0 && checkpoints.ready_end > checkpoints.retry_end);
+  assert(polynomials == confirmed_polynomials);
   gmp_siqs_journal_close(journal);
+  return checkpoints;
+}
+
+static void check_retry_without_drain(const char *path, mpz_srcptr n, retry_checkpoints checkpoints) {
+  static const char waiting[] = "# dmsiqs waiting for workers in coordinator pool ";
+  int output[2], status;
+  char line[512];
+  int waiting_for_workers = 0, saved_retry = 0;
+  unsigned solves = 0;
+  assert(truncate(path, (off_t)checkpoints.ready_end) == 0);
+  assert(pipe(output) == 0 && fflush(stdout) == 0);
+  pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ds_host host = {.coordinator = "unused"};
+    retry_fixture failed = {.host = ds_host_get(&host), .ready_on_resume = 1};
+    uint32_t count;
+    close(output[0]);
+    assert(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO);
+    close(output[1]);
+    alarm(30);
+    /* Keep the pool empty without starting a registry thread. */
+    failed.host->registry.next_poll = HUGE_VAL;
+    retry_test = &failed;
+    siqs_journal_t *journal = gmp_siqs_journal_open(path, n);
+    (void)dmsiqs_factor(&host, n, &count, 2, 1, 2, SIQS_OPTION_3LP, journal);
+    _exit(1);
+  }
+  close(output[1]);
+  FILE *log = fdopen(output[0], "r");
+  assert(log != NULL);
+  while (fgets(line, sizeof(line), log) != NULL) {
+    if (strncmp(line, waiting, sizeof(waiting) - 1) == 0) {
+      waiting_for_workers = 1;
+      assert(kill(child, SIGKILL) == 0);
+      break;
+    }
+  }
+  fclose(log);
+  assert(waitpid(child, &status, 0) == child && waiting_for_workers && WIFSIGNALED(status));
+
+  siqs_journal_t *journal = gmp_siqs_journal_open(path, NULL);
+  while (sj_peek(journal)) {
+    if (sj_tell(journal) > checkpoints.ready_end) {
+      if (journal->frame_type == SJ_SOLVE) {
+        ++solves;
+      } else if (journal->frame_type == SJ_BATCH) {
+        uint64_t polynomials, target, useful;
+        read_batch_progress(journal, &polynomials, &target, &useful);
+        assert(solves == 2 && journal->frame_count == 0 && useful == checkpoints.ready_relations);
+        assert(target == useful + SIQS_MATRIX_RETRY_BATCH_MAX);
+        saved_retry = 1;
+      }
+    }
+    sj_consume(journal);
+  }
+  assert(solves == 2 && saved_retry);
+  gmp_siqs_journal_close(journal);
+  puts("PASS distributed retry: failed solve from a ready journal saves its next target before waiting for workers");
 }
 
 static void check_solve_retry(void) {
@@ -454,10 +590,11 @@ static void check_solve_retry(void) {
   ds_host host = {.endpoints = endpoints, .count = 2};
   ds_worker_listener workers[2] = {{0}};
   pthread_t sessions[2];
-  retry_fixture fixture = {ds_host_get(&host), 0, 0, 0};
+  retry_fixture fixture = {.host = ds_host_get(&host)};
   mpz_t n, product;
   mpz_t *values;
   uint32_t count, i;
+  uint64_t confirmed_polynomials = 0;
   char directory[] = "/tmp/dmsiqs-solve-retry-XXXXXX";
   char path[sizeof(directory) + sizeof("/retry.journal") - 1];
   siqs_journal_t *journal;
@@ -490,9 +627,13 @@ static void check_solve_retry(void) {
   values = dmsiqs_factor(&host, n, &count, 2, 0, 2, SIQS_OPTION_3LP, journal);
   retry_test = NULL;
   assert(!host.failed && count == 2);
-  assert(fixture.failures == 2 && fixture.before != 0 && fixture.after > fixture.before);
-  for (i = 0; i < 2; ++i)
-    assert(fixture.host->remotes[i]->report->polynomials > 0);
+  assert(fixture.failures == 2 && fixture.before != 0 && fixture.after >= fixture.before);
+  for (i = 0; i < 2; ++i) {
+    const ds_worker_report *report = fixture.host->remotes[i]->report;
+    assert(report->polynomials > 0 && report->jobs == 1 && report->timed_jobs == 1);
+    assert(report->checkpointed_jobs == 0);
+    confirmed_polynomials += report->polynomials;
+  }
   mpz_init_set_ui(product, 1);
   for (i = 0; i < count; ++i) {
     assert(siqs_is_prob_prime(values[i]));
@@ -502,15 +643,29 @@ static void check_solve_retry(void) {
   gmp_siqs_free(values, count);
   dmsiqs_close(&host, journal, 0);
   gmp_siqs_journal_close(journal);
-  check_retry_journal(path);
-  assert(unlink(path) == 0);
-  assert(rmdir(directory) == 0);
   for (i = 0; i < 2; ++i) {
     assert(pthread_join(sessions[i], NULL) == 0);
     assert(pthread_mutex_destroy(&workers[i].mutex) == 0);
   }
+  retry_checkpoints checkpoints = check_retry_journal(path, confirmed_polynomials);
+  check_retry_without_drain(path, n, checkpoints);
+  /* Simulate a host restart as soon as the retry checkpoint commits. With
+   * no workers available, recovery should leave the attempt open. */
+  assert(truncate(path, (off_t)checkpoints.retry_end) == 0);
+  ds_host no_workers = {0};
+  retry_fixture reject_solve = {0};
+  journal = gmp_siqs_journal_open(path, n);
+  retry_test = &reject_solve;
+  values = dmsiqs_factor(&no_workers, n, &count, 2, 0, 2, SIQS_OPTION_3LP, journal);
+  retry_test = NULL;
+  assert(no_workers.failed && count == 1 && mpz_cmp(values[0], n) == 0);
+  gmp_siqs_free(values, count);
+  dmsiqs_close(&no_workers, journal, 0);
+  gmp_siqs_journal_close(journal);
+  assert(unlink(path) == 0);
+  assert(rmdir(directory) == 0);
   mpz_clears(n, product, NULL);
-  puts("PASS distributed collector: workers drain, collect to a journaled retry target, and factor the input");
+  puts("PASS distributed collector: workers pause during solve, meet a journaled retry target, and report final CPU");
 }
 
 static void check_progress_reporting(void) {
@@ -666,7 +821,7 @@ static void check_unattached_finish(void) {
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
   workers[1].bulk = ds_peer_open(fd[0]);
   assert(workers[1].bulk != NULL);
-  ds_host_pause(&collection, 1);
+  ds_host_pause(&collection, 1, 0);
   assert(workers[0].link == DS_LINK_DOWN && reports[0].jobs == reports[0].timed_jobs);
   assert(workers[1].link == DS_LINK_SETUP && reports[1].jobs == 1);
   assert(state.reserved == 0 && state.uncertain == 0 && polys == 0 && families == 0);
@@ -699,7 +854,7 @@ static void check_short_drain(void) {
     workers[i].tickets[0] = (ds_ticket){1, 10};
   }
   assert(pthread_create(&responsive, NULL, reply_to_pause, peers[0]) == 0);
-  ds_host_pause(&collection, 1);
+  ds_host_pause(&collection, 1, 0);
   assert(pthread_join(responsive, NULL) == 0);
   assert(workers[0].link == DS_LINK_PAUSED && workers[1].link == DS_LINK_DOWN);
   assert(!workers[1].rejected && !workers[1].stall_pending);
@@ -712,6 +867,26 @@ static void check_short_drain(void) {
   puts("PASS short drain: a slow worker is retired and reservations remain accounted for");
 }
 
+static void check_oversieve_plan(void) {
+  uint64_t goal = 0;
+  assert(ds_host_oversieve_wait(99999, 99999, 12000.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(154822, 154822, 0.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(154822, 154822, 5000.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(154822, 154822, 100000.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(154822, 154822, 11988.0, &goal) == 0.250);
+  assert(goal == 157819);
+  assert(ds_host_oversieve_wait(376694, 376694, 825.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(376694, 376694, 900.0, &goal) == 1.0);
+  assert(goal == 377594);
+  assert(ds_host_oversieve_wait(376694, 377694, 900.0, &goal) == 0.0);
+  assert(fabs(ds_host_oversieve_wait(376694, 377694, 5000.0, &goal) - 0.3886) < 1e-9);
+  assert(goal == 379637);
+  assert(ds_host_oversieve_wait(376694, 379637, 5000.0, &goal) == 0.0);
+  assert(ds_host_oversieve_wait(376694, 376662, 900.0, &goal) == 1.0);
+  assert(goal == 377562);
+  puts("PASS oversieve: rate gate, wait caps and relations already collected");
+}
+
 int main(int argc, char **argv) {
   check_cross_worker_combination();
   check_split_relation_loss();
@@ -720,6 +895,7 @@ int main(int argc, char **argv) {
   check_collection_timing();
   check_unattached_finish();
   check_short_drain();
+  check_oversieve_plan();
   if (argc == 2 && strcmp(argv[1], "--solve-retry") == 0) check_solve_retry();
   else if (argc != 1) return 1;
   return 0;

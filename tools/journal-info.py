@@ -20,6 +20,7 @@ ACCOUNTING = struct.Struct('<8QI')
 ACCOUNTING_FIELDS = ('worker_user_us','worker_system_us','host_user_us','host_system_us',
                      'peak_rss_bytes','jobs','timed_jobs','checkpointed_jobs')
 ACCOUNTING_HOST_CPU, ACCOUNTING_FINAL = 1, 2
+SPLIT = 10
 SOLVE_METHODS = {1: 'dense', 2: 'Lanczos', 3: 'Lanczos (all rows)'}
 PREAMBLE = b'MPUSIQJ\0'+struct.pack('<II',2,0x01020304)
 MAX_FRAME = 64*1024*1024
@@ -685,8 +686,15 @@ class Journal:
             self.batch(r,count,run,elapsed,bad_clock)
         elif kind==4:
             require(self.active is not None and not self.active['ended'],'attempt end outside context')
-            require(count==1 and r.u32() in (0,1),'invalid attempt-end flag')
-            self.partition(r);r.done();self.active['ended']=True
+            found=r.u32()
+            require(count==1 and found in (0,1),'invalid attempt-end flag')
+            part=self.partition(r);r.done()
+            split=self.active.get('split')
+            if split is not None:
+                require(found==1 and part['n']==split['n'] and len(part['factors'])>=len(split['factors']) and
+                        all(int(old)%int(new)==0 for old,new in zip(split['factors'],part['factors'])),
+                        'attempt end does not refine saved split')
+            self.active['ended']=True
             self.bytes['input_and_returns']+=len(payload)
         elif kind==5:
             require(count==1,'invalid RETURN item count')
@@ -701,6 +709,14 @@ class Journal:
             part=self.partition(r);r.done()
             require(part['n']==str(self.n),'job-end input differs from original input')
             self.job_end=dict(complete=bool(complete),partition=part)
+            self.bytes['input_and_returns']+=len(payload)
+        elif kind==SPLIT:
+            require(self.active is not None and not self.active['ended'],'SPLIT outside active context')
+            require(count==1 and 'split' not in self.active,'invalid or duplicate SPLIT')
+            part=self.partition(r);r.done()
+            require(int(part['n']) % int(self.active['n'])==0 and len(part['factors'])>=2,
+                    'saved split does not match active context')
+            self.active['split']=part
             self.bytes['input_and_returns']+=len(payload)
         else:
             raise InvalidJournal('unknown frame type')
@@ -718,7 +734,7 @@ class Journal:
             magic,kind,seq,length,count,run,utc,elapsed,hcrc,crc=FRAME.unpack(header)
             if zlib.crc32(header[:48])!=hcrc:
                 self.file.seek(at);raise FrameChecksumError('frame header checksum mismatch at byte '+str(at))
-            require(magic==0x4b4c424a and seq==self.sequence and 1<=kind<=9,'invalid frame magic/type/sequence')
+            require(magic==0x4b4c424a and seq==self.sequence and 1<=kind<=SPLIT,'invalid frame magic/type/sequence')
             require(self.sequence!=0 or kind==1,'first frame must be INPUT')
             require(length<=MAX_FRAME,'frame exceeds size limit')
             payload=self.file.read(length)
@@ -733,9 +749,9 @@ class Journal:
             if not self.runs or run!=self.runs[-1]['id']:
                 self.runs.append(dict(id=run,frames=0,relations=0,first_utc_us=utc,last_utc_us=utc,elapsed_us=elapsed))
             bad_clock=False
-            # Phase timings do not participate in collection rate intervals.
-            timing_only=kind in (7,8,9)
-            if not timing_only and self.previous_clock:
+            # Solve, timing and accounting records do not measure collection work.
+            metadata_only=kind in (7,8,9,SPLIT)
+            if not metadata_only and self.previous_clock:
                 prev_run,prev_utc,prev_elapsed=self.previous_clock
                 if utc<prev_utc:self.warn('UTC timestamp moved backwards (run '+str(run)+')')
                 if run==prev_run and elapsed<prev_elapsed:
@@ -744,7 +760,7 @@ class Journal:
                     if self.active is not None:self.active['samples'].clear()
             self.consume(kind,count,payload,run,elapsed,bad_clock)
             self.runs[-1]['frames']+=1;self.runs[-1]['last_utc_us']=utc;self.runs[-1]['elapsed_us']=elapsed
-            if not timing_only:self.previous_clock=(run,utc,elapsed)
+            if not metadata_only:self.previous_clock=(run,utc,elapsed)
             self.bytes['frame_headers']+=FRAME.size
             self.last_type=kind;self.sequence+=1;added+=1;self.committed=self.file.tell()
         require(self.sequence>0,'missing complete INPUT frame')
@@ -788,7 +804,7 @@ class Journal:
                         prediction=collection_eta(samples,remaining,window,eta_model,eta_horizon)
                     rate=dict(run=ctx['sample_run'],window_seconds=seconds,raw_per_second=raw,
                               full_per_second=full,eta=prediction,
-                              collection_eta_seconds=prediction['seconds'] if not ctx['ended'] else None)
+                              collection_eta_seconds=prediction['seconds'] if not ctx['ended'] and 'split' not in ctx else None)
             item['rate']=rate
             contexts.append(item)
         runs=[dict(v,first_utc=utc_text(v['first_utc_us']),last_utc=utc_text(v['last_utc_us'])) for v in self.runs]
@@ -883,7 +899,7 @@ def display(info, eta, window=300, detail=True):
         rate=ctx['rate']
         if rate:
             print(f"  Run {rate['run']} recent rates: {rate['raw_per_second']:.3f} raw/s, {rate['full_per_second']:.3f} full/s over {rate['window_seconds']:.1f}s")
-        if eta and not ctx['ended']:
+        if eta and not ctx['ended'] and 'split' not in ctx:
             print('  Collection ETA: '+collection_eta_text(ctx,window))
     for collection in info['collections']:
         print(f"Collection (context {collection['context']}, run {collection['run']}) "
@@ -932,7 +948,7 @@ def display_eta(info, previous, window=300, detail=True):
     if rate:
         print(f"recent rates: {rate['raw_per_second']:.3f} raw/s, {rate['full_per_second']:.3f} full/s over {rate['window_seconds']:.1f}s")
     else:print('recent rates: waiting for more data')
-    if info['job_end'] is None and not (ctx and ctx['ended']):
+    if info['job_end'] is None and not (ctx and (ctx['ended'] or 'split' in ctx)):
         seconds=rate['collection_eta_seconds'] if rate else None
         print('ETA: '+collection_eta_text(ctx,window)+' until collection complete' if seconds is not None else 'ETA: waiting for more data')
     return dict(context=context,target=target,warnings=info['warning_count'],tail=info['tail'])

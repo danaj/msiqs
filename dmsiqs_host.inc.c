@@ -91,26 +91,9 @@ typedef struct {
 } ds_host_registry;
 
 typedef struct {
-  ds_remote **remotes;
-  size_t count, capacity, first;
-  ds_host_registry registry;
-  uint64_t next_id, reserved, uncertain;
-  uint32_t worker_stall_seconds, worker_report_seconds;
-  unsigned char requested_features;
-  int require_split, ever_ready, targets_announced;
-} ds_host_state;
-
-typedef struct {
   uint64_t received, wire_bytes;
   double import_seconds;
 } ds_collection_resources;
-
-typedef struct {
-  siqs_ctx_t *ctx;
-  ds_host_state *state;
-  uint64_t *families, *polynomials;
-  ds_collection_resources *resources;
-} ds_collection;
 
 enum ds_collection_phase {
   DS_PHASE_STARTUP, DS_PHASE_COLLECTION, DS_PHASE_WAITING, DS_PHASE_DRAIN, DS_PHASE_COUNT
@@ -121,6 +104,31 @@ typedef struct {
   enum ds_collection_phase phase;
   uint64_t us[DS_PHASE_COUNT];
 } ds_collection_timing;
+
+typedef struct {
+  ds_collection_timing timing;
+  ds_collection_resources resources;
+  uint64_t journal_start;
+} ds_collection_summary;
+
+typedef struct {
+  ds_remote **remotes;
+  size_t count, capacity, first;
+  ds_host_registry registry;
+  ds_collection_summary deferred_collection;
+  double drain_deadline;
+  uint64_t next_id, reserved, uncertain;
+  uint32_t worker_stall_seconds, worker_report_seconds;
+  unsigned char requested_features;
+  int require_split, ever_ready, targets_announced;
+} ds_host_state;
+
+typedef struct {
+  siqs_ctx_t *ctx;
+  ds_host_state *state;
+  uint64_t *families, *polynomials;
+  ds_collection_resources *resources;
+} ds_collection;
 
 static void ds_host_change_phase(ds_collection_timing *timing, enum ds_collection_phase phase,
                                   double now) {
@@ -888,14 +896,18 @@ static int ds_host_frame(ds_collection *collection, ds_remote *remote,
   }
 }
 
+static int ds_host_receive_time_left(double deadline) {
+  return deadline == 0.0 || ds_now() < deadline;
+}
+
 /* Salvage only the complete frames already queued when control failed.
  * The bulk socket may still be alive, so do not wait for more frames. */
 static void ds_host_control_lost(ds_collection *collection, ds_remote *remote,
-                                 const char *reason, double drain_deadline) {
+                                 const char *reason, double receive_deadline) {
   if (remote->bulk != NULL &&
       (remote->link == DS_LINK_READY || remote->link == DS_LINK_PAUSING)) {
     size_t pending = ds_peer_input_count(remote->bulk);
-    for (; pending != 0 && (drain_deadline == 0 || ds_now() < drain_deadline); --pending) {
+    for (; pending != 0 && ds_host_receive_time_left(receive_deadline); --pending) {
       ds_frame frame = {0, NULL, 0};
       int valid;
       if (ds_peer_recv(remote->bulk, &frame, 0) != 1) break;
@@ -944,11 +956,11 @@ static void ds_host_control_frame(ds_collection *collection, ds_remote *remote,
 
 /* Keep confirmations already queued on control, but never wait for more. */
 static void ds_host_relation_lost(ds_collection *collection, ds_remote *remote,
-                                  double drain_deadline) {
+                                  double receive_deadline) {
   const char *reason = "disconnected on the relation connection";
   size_t pending = ds_peer_input_count(remote->peer);
   for (; pending != 0 && remote->peer != NULL && remote->link != DS_LINK_PAUSED &&
-         (drain_deadline == 0 || ds_now() < drain_deadline); --pending) {
+         ds_host_receive_time_left(receive_deadline); --pending) {
     ds_frame frame = {0, NULL, 0};
     if (ds_peer_recv(remote->peer, &frame, 0) != 1) break;
     ds_host_control_frame(collection, remote, &frame, NULL);
@@ -958,13 +970,41 @@ static void ds_host_relation_lost(ds_collection *collection, ds_remote *remote,
     ds_host_drop(collection, remote, reason, 0);
 }
 
+static int ds_host_receive_control(ds_collection *collection, ds_remote *remote,
+                                   ds_buf *setup, double receive_deadline) {
+  ds_frame frame = {0, NULL, 0};
+  int received = ds_peer_recv(remote->peer, &frame, 0);
+  if (received < 0) {
+    if (!ds_host_retry_claim(collection, remote) &&
+        !ds_host_retry_single(collection, remote, "disconnected during setup", remote->bulk != NULL))
+      ds_host_control_lost(collection, remote, "disconnected", receive_deadline);
+  } else if (received != 0) ds_host_control_frame(collection, remote, &frame, setup);
+  ds_frame_clear(&frame);
+  return received != 0;
+}
+
+static int ds_host_receive_bulk(ds_collection *collection, ds_remote *remote,
+                                double receive_deadline) {
+  ds_frame frame = {0, NULL, 0};
+  int received = ds_peer_recv(remote->bulk, &frame, 0);
+  if (received < 0)
+    ds_host_relation_lost(collection, remote, receive_deadline);
+  else if (received != 0 &&
+           ((frame.type != DS_RELATIONS && frame.type != DS_RELATIONS_CPU) ||
+            !ds_host_frame(collection, remote, &frame)))
+    ds_host_drop(collection, remote, "sent an invalid relation frame", 1);
+  ds_frame_clear(&frame);
+  return received != 0;
+}
+
 /* Cap frames per pass so a heavily loaded worker cannot starve its peers. */
 static int ds_host_service(ds_collection *collection, ds_remote *remote,
                            ds_buf *setup, ds_buf *compact, int reconnect,
-                           double drain_deadline) {
+                           double receive_deadline) {
   const siqs_ctx_t *ctx = collection->ctx;
   int progress = 0, frame_index;
   double now = ds_now();
+  if (receive_deadline != 0.0 && now >= receive_deadline) return 0;
   if (remote->peer == NULL)
     return reconnect ? ds_host_dial(remote, compact, now) : 0;
   if (remote->connecting) {
@@ -983,37 +1023,23 @@ static int ds_host_service(ds_collection *collection, ds_remote *remote,
       progress = 1;
     }
   }
-  for (frame_index = 0; frame_index < 4 && remote->peer != NULL; ++frame_index) {
-    ds_frame frame = {0, NULL, 0};
-    int received = ds_peer_recv(remote->peer, &frame, 0);
-    if (received == 0) break;
+  for (frame_index = 0; frame_index < 4 && remote->peer != NULL &&
+       ds_host_receive_time_left(receive_deadline); ++frame_index) {
+    if (!ds_host_receive_control(collection, remote, setup, receive_deadline)) break;
     progress = 1;
-    if (received < 0) {
-      if (!ds_host_retry_claim(collection, remote) &&
-          !ds_host_retry_single(collection, remote, "disconnected during setup", remote->bulk != NULL))
-        ds_host_control_lost(collection, remote, "disconnected", drain_deadline);
-    } else ds_host_control_frame(collection, remote, &frame, setup);
-    ds_frame_clear(&frame);
   }
   /* Wait for READY on control before importing relations. PAUSED can arrive
    * before the last relations, so keep importing until its count is met. */
   for (frame_index = 0; frame_index < 4 && remote->bulk != NULL &&
-       (remote->link == DS_LINK_READY || remote->link == DS_LINK_PAUSING); ++frame_index) {
-    ds_frame frame = {0, NULL, 0};
-    int received = ds_peer_recv(remote->bulk, &frame, 0);
-    if (received == 0) break;
+       (remote->link == DS_LINK_READY || remote->link == DS_LINK_PAUSING) &&
+       ds_host_receive_time_left(receive_deadline); ++frame_index) {
+    if (!ds_host_receive_bulk(collection, remote, receive_deadline)) break;
     progress = 1;
-    if (received < 0)
-      ds_host_relation_lost(collection, remote, drain_deadline);
-    else if ((frame.type != DS_RELATIONS && frame.type != DS_RELATIONS_CPU) ||
-             !ds_host_frame(collection, remote, &frame))
-      ds_host_drop(collection, remote, "sent an invalid relation frame", 1);
-    ds_frame_clear(&frame);
   }
-  if (remote->peer == NULL) return progress;
+  if (remote->peer == NULL || !ds_host_receive_time_left(receive_deadline)) return progress;
   if (remote->bulk != NULL && remote->link != DS_LINK_READY && remote->link != DS_LINK_PAUSING &&
       !ds_peer_alive(remote->bulk)) {
-    ds_host_relation_lost(collection, remote, drain_deadline);
+    ds_host_relation_lost(collection, remote, receive_deadline);
     return 1;
   }
   if (remote->deadline != 0 && now >= remote->deadline) {
@@ -1051,7 +1077,8 @@ static int ds_host_service(ds_collection *collection, ds_remote *remote,
 }
 
 static int ds_host_assign(ds_collection *collection, ds_remote *remote,
-                          siqs_poly_t *dispatch, uint32_t limit, ds_buf *family) {
+                          siqs_poly_t *dispatch, uint32_t limit, ds_buf *family,
+                          double receive_deadline) {
   ds_host_state *state = collection->state;
   uint64_t id = ++state->next_id;
   uint32_t i, ticket;
@@ -1063,7 +1090,7 @@ static int ds_host_assign(ds_collection *collection, ds_remote *remote,
   for (i = 0; i < dispatch->q_count; ++i) ds_put_u32(family, dispatch->a_index[i]);
   if (family->bad) croak("DMSIQS: failed to encode family");
   if (!ds_peer_send(remote->peer, DS_FAMILY, family)) {
-    ds_host_control_lost(collection, remote, "could not receive another family", 0);
+    ds_host_control_lost(collection, remote, "could not receive another family", receive_deadline);
     return 0;
   }
   remote->tickets[ticket].id = id;
@@ -1079,14 +1106,40 @@ static int ds_host_assign(ds_collection *collection, ds_remote *remote,
 }
 
 #define DS_SHORT_FINISH_MAX_BITS 330U
-#define DS_SHORT_FINISH_SURPLUS_SECONDS 0.5
 #define DS_SHORT_FINISH_DRAIN_SECONDS 0.75
 
-static void ds_host_pause(ds_collection *collection, int short_finish) {
+static int ds_host_short_drain(const siqs_ctx_t *ctx) {
+  return ctx->params.max_large_primes == 2U && ctx->params.bits <= DS_SHORT_FINISH_MAX_BITS;
+}
+
+/* Replay measurements give conservative solve savings per extra LP-free
+ * relation. Charge collection time before extending the current attempt. */
+static double ds_host_oversieve_wait(uint32_t target, uint32_t count, double rate,
+                                    uint64_t *goal) {
+  const double minimum = 0.050;
+  int small = target < 250000U;
+  uint32_t tranche = small ? 3000U : target / 128U + (target % 128U != 0);
+  double cap = small ? 0.250 : 1.0;
+  double savings_per_relation = small ? 0.00018 : 0.00125;
+  if (target < 100000U || rate <= 0.0) return 0.0;
+  uint64_t stop = (uint64_t)(count < target ? count : target) +
+                  (uint64_t)fmin(tranche, floor(cap * rate));
+  if (stop <= count) return 0.0;
+  double wait = (stop - count) / rate;
+  double savings = (stop - count) * savings_per_relation;
+  if (wait < minimum || savings - wait < minimum) return 0.0;
+  *goal = stop;
+  return wait;
+}
+
+static double ds_host_start_pause(ds_collection *collection, int short_finish,
+                                 double oversieve_deadline) {
   ds_host_state *state = collection->state;
   double deadline = ds_now() + (short_finish ? DS_SHORT_FINISH_DRAIN_SECONDS : 60.0);
+  /* A disconnect while queuing PAUSE also has to respect the oversieve cap. */
+  double receive_deadline = oversieve_deadline == 0.0 ? deadline : fmin(deadline, oversieve_deadline);
   size_t i;
-  int pending, report_drain = collection->ctx->verbose > 2;
+  int report_drain = collection->ctx->verbose > 2;
   for (i = 0; i < state->count; ++i) {
     ds_remote *remote = state->remotes[i];
     if (report_drain) remote->drain = (ds_drain_report){0};
@@ -1098,11 +1151,11 @@ static void ds_host_pause(ds_collection *collection, int short_finish) {
     if (remote->link != DS_LINK_READY) continue;
     ds_host_finish_credit_interval(remote);
     if (!ds_peer_send(remote->peer, DS_PAUSE, NULL))
-      ds_host_control_lost(collection, remote, "disconnected before pause", deadline);
+      ds_host_control_lost(collection, remote, "disconnected before pause", receive_deadline);
     else {
       remote->link = DS_LINK_PAUSING;
       remote->pause_ack = 0;
-      remote->deadline = short_finish ? 0 : deadline;
+      remote->deadline = 0;
       if (report_drain)
         remote->drain = (ds_drain_report){
           .report = remote->report,
@@ -1113,14 +1166,35 @@ static void ds_host_pause(ds_collection *collection, int short_finish) {
         };
     }
   }
+  return deadline;
+}
+
+/* The peer threads can fill their bounded queues while the solver runs.
+ * At the cutoff, consume the frames already queued without waiting for more. */
+static void ds_host_finish_buffered_drain(ds_collection *collection, ds_remote *remote) {
+  size_t control = ds_peer_input_count(remote->peer);
+  size_t bulk = remote->bulk != NULL ? ds_peer_input_count(remote->bulk) : 0;
+  for (; control != 0 && remote->link == DS_LINK_PAUSING; --control)
+    if (!ds_host_receive_control(collection, remote, NULL, 0)) break;
+  for (; bulk != 0 && remote->link == DS_LINK_PAUSING && remote->bulk != NULL; --bulk)
+    if (!ds_host_receive_bulk(collection, remote, 0)) break;
+}
+
+static void ds_host_drain(ds_collection *collection, int short_finish, double deadline) {
+  ds_host_state *state = collection->state;
+  size_t i;
+  int pending;
   do {
     int progress = 0;
     pending = 0;
     for (i = 0; i < state->count; ++i) {
       ds_remote *remote = state->remotes[i];
       if (remote->link != DS_LINK_PAUSING) continue;
-      if (short_finish && ds_now() >= deadline) {
-        ds_host_drop(collection, remote, "retired at short-job collection cutoff", 0);
+      if (ds_now() >= deadline) {
+        ds_host_finish_buffered_drain(collection, remote);
+        if (remote->link == DS_LINK_PAUSING)
+          ds_host_drop(collection, remote, short_finish ? "retired at short-job collection cutoff" :
+                       "timed out draining", 0);
         continue;
       }
       progress |= ds_host_service(collection, remote, NULL, NULL, 0, deadline);
@@ -1128,6 +1202,11 @@ static void ds_host_pause(ds_collection *collection, int short_finish) {
     }
     if (pending && !progress) ds_host_idle();
   } while (pending);
+}
+
+static void ds_host_pause(ds_collection *collection, int short_finish, double oversieve_deadline) {
+  double deadline = ds_host_start_pause(collection, short_finish, oversieve_deadline);
+  ds_host_drain(collection, short_finish, deadline);
 }
 
 static void ds_host_log_drain(const ds_host_state *state) {
@@ -1140,15 +1219,15 @@ static void ds_host_log_drain(const ds_host_state *state) {
     printf("# dmsiqs worker %s (%s) drain after PAUSE: ",
            ds_host_print_name(name, drain->report->name), remote->endpoint);
     if (drain->last_batch_at != 0)
-      printf("last relation batch +%.3fs, ", drain->last_batch_at - drain->pause_at);
+      printf("last relation batch imported +%.3fs, ", drain->last_batch_at - drain->pause_at);
     else
       printf("no relation batches, ");
     if (drain->pause_ack_at != 0)
-      printf("PAUSE acknowledged +%.3fs, ", drain->pause_ack_at - drain->pause_at);
+      printf("pause acknowledgement processed +%.3fs, ", drain->pause_ack_at - drain->pause_at);
     if (drain->paused_at != 0)
-      printf("PAUSED +%.3fs, ", drain->paused_at - drain->pause_at);
+      printf("PAUSED confirmed +%.3fs, ", drain->paused_at - drain->pause_at);
     else
-      printf("no PAUSED, ");
+      printf("PAUSED not confirmed, ");
     printf("%llu relation wire bytes, family credits %u/%u in use at PAUSE, longest full interval %.3fs\n",
            (unsigned long long)(drain->report->bytes - drain->bytes_before),
            drain->outstanding, drain->capacity, drain->report->longest_full_credit_interval);
@@ -1238,33 +1317,91 @@ static void ds_host_checkpoint_report(siqs_journal_t *journal, unsigned interval
   }
 }
 
+static void ds_host_report_collection(siqs_ctx_t *ctx, const ds_host_state *state,
+                                      const ds_collection_summary *summary) {
+  const uint64_t *us = summary->timing.us;
+  const ds_collection_resources *resources = &summary->resources;
+  if (ctx->verbose <= 0) return;
+  {
+    char startup[40], active[40], waiting[40], drain[40];
+    siqs_log_duration(startup, sizeof(startup), us[DS_PHASE_STARTUP] / 1e6);
+    siqs_log_duration(active, sizeof(active), us[DS_PHASE_COLLECTION] / 1e6);
+    siqs_log_duration(drain, sizeof(drain), us[DS_PHASE_DRAIN] / 1e6);
+    printf("# dmsiqs phases: startup %s, active %s", startup, active);
+    if (us[DS_PHASE_WAITING] != 0) {
+      siqs_log_duration(waiting, sizeof(waiting), us[DS_PHASE_WAITING] / 1e6);
+      printf(", waiting %s", waiting);
+    }
+    printf(", drain %s\n", drain);
+  }
+  if (ctx->verbose > 2) {
+    ds_host_log_drain(state);
+    printf("# dmsiqs collection resources: %llu originals received, %llu relation wire bytes, %.3f s importing relations",
+           (unsigned long long)resources->received, (unsigned long long)resources->wire_bytes,
+           resources->import_seconds);
+    if (ctx->journal != NULL) {
+      uint64_t journal_end = sj_tell(ctx->journal);
+      printf(", +%llu journal bytes (%llu total)",
+             (unsigned long long)(journal_end - summary->journal_start),
+             (unsigned long long)journal_end);
+    }
+    putchar('\n');
+  }
+  fflush(stdout);
+}
+
+static void ds_host_finish_collection(siqs_ctx_t *ctx, uint64_t *families, uint64_t *polynomials) {
+  ds_host_state *state = ctx->distributed->state;
+  if (state == NULL || state->drain_deadline == 0) return;
+  ds_collection_summary *summary = &state->deferred_collection;
+  ds_collection collection = {ctx, state, families, polynomials,
+                              ctx->verbose > 2 ? &summary->resources : NULL};
+  /* Save a successful split before waiting for any remaining frames. */
+  if (ctx->factor_found) sj_write_split(ctx);
+  double started = ds_now();
+#ifdef SIQS_TIMING
+  uint64_t cpu_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS ? siqs_timing_cpu_now() : 0;
+#endif
+  ds_host_drain(&collection, ds_host_short_drain(ctx), state->drain_deadline);
+  state->drain_deadline = 0;
+  if (ctx->verbose > 0 || ctx->journal != NULL) {
+    uint64_t drain_us = (uint64_t)((ds_now() - started) * 1e6 + 0.5);
+    summary->timing.us[DS_PHASE_DRAIN] += drain_us;
+    sj_write_collection(ctx, 0, 0, 0, drain_us);
+    ds_host_report_collection(ctx, state, summary);
+  }
+#ifdef SIQS_TIMING
+  if (cpu_start != 0) ctx->result->profile.collector_cpu_us += siqs_timing_cpu_now() - cpu_start;
+#endif
+}
+
 static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
                                 uint32_t target, uint32_t *next_matrix_check,
                                 uint64_t *family_count, uint64_t *poly_count) {
   ds_host_state *state = ds_host_get(ctx->distributed);
-  ds_collection_resources resources = {0};
+  ds_collection_summary summary = {0};
   ds_collection collection = {ctx, state, family_count, poly_count, NULL};
-  ds_collection_timing timing = {0};
   ds_buf setup = {0}, compact = {0}, family = {0};
   uint64_t max_polynomials = siqs_polynomial_limit(&ctx->params);
-  uint64_t journal_start = 0;
   uint32_t check_interval = ctx->params.fb_size / 128;
   unsigned report_interval = state->worker_report_seconds != 0
                                ? state->worker_report_seconds : DMSIQS_DEFAULT_WORKER_REPORT_SECONDS;
   double loss_deadline = 0, worker_report_at = 0;
-  double surplus_deadline = 0;
-  uint64_t surplus_target = 0;
+  int oversieve = ctx->params.max_large_primes == 3U && target >= 100000U &&
+                 ctx->matrix_last_count == 0 && target == ctx->params.target_relations;
+  double pace_at[2] = {0}, oversieve_start = 0, oversieve_deadline = 0;
+  uint32_t pace_count[2] = {0}, oversieve_count = 0;
+  uint64_t oversieve_goal = 0;
   int time_phases = ctx->verbose > 0 || ctx->journal != NULL;
   int show_worker_progress = ctx->verbose > 1 && state->worker_report_seconds != 0;
-  int short_finish = ctx->params.max_large_primes == 2U &&
-                     ctx->params.bits <= DS_SHORT_FINISH_MAX_BITS;
+  int deferred = 0;
   int exhausted = 0, complete = 0, connect_failed = 0, waiting = 0;
   size_t i;
 
   if (ctx->factor_found || siqs_relation_target_reached(ctx, target)) return 1;
   if (*poly_count >= max_polynomials) return 0;
   ds_host_select_connection(state, ctx->distributed, ctx->params.max_large_primes);
-  if (time_phases) timing.since = ds_now();
+  if (time_phases) summary.timing.since = ds_now();
   if (ctx->verbose > 1 && !state->targets_announced) {
     const ds_host *host = ctx->distributed;
     if (host->count != 0) {
@@ -1279,9 +1416,9 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
     state->targets_announced = 1;
   }
   if (ctx->verbose > 2) {
-    collection.resources = &resources;
+    collection.resources = &summary.resources;
     if (ctx->journal != NULL)
-      journal_start = ctx->journal->need_position ? ctx->journal->append_offset : sj_tell(ctx->journal);
+      summary.journal_start = ctx->journal->need_position ? ctx->journal->append_offset : sj_tell(ctx->journal);
   }
   if (ctx->journal != NULL && state->next_id < *family_count)
     state->next_id = *family_count;
@@ -1297,15 +1434,19 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
   for (;;) {
     uint64_t remaining;
     uint32_t sieve_threads = 0;
-    int progress = !complete && ds_host_poll_registry(state, ctx->verbose);
+    int progress = ds_host_poll_registry(state, ctx->verbose);
     int pending = 0, busy = 0, eligible = 0, rejected_listed = 0;
     size_t usable = 0;
     for (i = 0; i < state->count; ++i) {
+      /* A full sweep can take longer than a short oversieve budget. */
+      if (oversieve_deadline > 0.0 && (ds_now() >= oversieve_deadline ||
+                                       siqs_relation_count(ctx) >= oversieve_goal)) {
+        complete = 1;
+        break;
+      }
       ds_remote *remote = state->remotes[(state->first + i) % state->count];
-      if (complete && remote->link != DS_LINK_READY && remote->link != DS_LINK_PAUSED)
-        continue;
       progress |= ds_host_service(&collection, remote, &setup,
-                                  compact.size ? &compact : NULL, !complete && !exhausted, 0);
+                                  compact.size ? &compact : NULL, !exhausted, oversieve_deadline);
       busy |= remote->busy;
       eligible |= (remote->configured || remote->listed) && !remote->rejected;
       rejected_listed |= remote->listed && remote->rejected;
@@ -1318,10 +1459,13 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
       }
     }
     if (state->count) state->first = (state->first + 1U) % state->count;
+    if (complete) break;
+    uint32_t relation_count = siqs_relation_count(ctx);
+    int sample_pace = oversieve && relation_count >= target - target / 4U;
+    double now = time_phases || sample_pace ? ds_now() : 0.0;
     if (time_phases) {
-      double now = ds_now();
-      if (usable || timing.phase != DS_PHASE_STARTUP)
-        ds_host_change_phase(&timing, usable ? DS_PHASE_COLLECTION : DS_PHASE_WAITING, now);
+      if (usable || summary.timing.phase != DS_PHASE_STARTUP)
+        ds_host_change_phase(&summary.timing, usable ? DS_PHASE_COLLECTION : DS_PHASE_WAITING, now);
 #ifndef _WIN32
       if (ctx->journal != NULL)
         sj_check_space(ctx->journal, sj_clock_us(ctx->journal, 1),
@@ -1332,36 +1476,51 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
       complete = 1;
       break;
     }
-    if (siqs_relation_target_reached(ctx, target)) complete = 1;
-    if (!complete && siqs_relation_count(ctx) >= *next_matrix_check) {
+    if (relation_count >= target) complete = 1;
+    if (!complete && relation_count >= *next_matrix_check && oversieve_start == 0.0) {
       uint32_t rows, columns;
       complete = siqs_matrix_ready(ctx, &rows, &columns);
-      *next_matrix_check = siqs_relation_count(ctx) + check_interval;
+      relation_count = siqs_relation_count(ctx);
+      *next_matrix_check = relation_count + check_interval;
       siqs_print_matrix_readiness(ctx, rows, columns, complete);
     }
-    if (complete) {
-      if (!short_finish || !usable) break;
-      if (surplus_deadline == 0) {
-        surplus_deadline = ds_now() + DS_SHORT_FINISH_SURPLUS_SECONDS;
-        surplus_target = (uint64_t)siqs_relation_count(ctx) + target / 4U;
-        if (ctx->verbose > 1)
-          printf("# dmsiqs short finish: up to %llu LP-free relations or %.2fs more sieving, %.2fs drain limit\n",
-                 (unsigned long long)surplus_target, DS_SHORT_FINISH_SURPLUS_SECONDS,
-                 DS_SHORT_FINISH_DRAIN_SECONDS);
+    int work_exhausted = state->reserved == 0 && (exhausted || *poly_count >= max_polynomials);
+    if (oversieve_start > 0.0) {
+      complete = relation_count >= oversieve_goal || now >= oversieve_deadline ||
+                 !usable || work_exhausted;
+    } else if (sample_pace) {
+      if (!usable) {
+        pace_at[0] = pace_at[1] = 0.0;
+      } else if (pace_at[1] == 0.0 || now - pace_at[1] >= 2.0) {
+        pace_at[0] = pace_at[1];
+        pace_count[0] = pace_count[1];
+        pace_at[1] = now;
+        pace_count[1] = relation_count;
       }
-      if (siqs_relation_count(ctx) >= surplus_target || ds_now() >= surplus_deadline) break;
+      double span = now - pace_at[0];
+      if (complete && !work_exhausted && pace_at[0] > 0.0 && span <= 5.0) {
+        double rate = (relation_count - pace_count[0]) / span;
+        double wait = ds_host_oversieve_wait(target, relation_count, rate, &oversieve_goal);
+        if (wait > 0.0) {
+          oversieve_count = relation_count;
+          oversieve_start = now;
+          oversieve_deadline = now + wait;
+          complete = 0;
+        }
+      }
     }
-    if (state->reserved == 0 && (exhausted || *poly_count >= max_polynomials)) break;
+    if (complete) break;
+    if (work_exhausted) break;
     if (siqs_progress_due(ctx, target, *poly_count, 0, report_interval)) {
-      double now = ds_now();
+      double report_now = ds_now();
       siqs_print_polynomial_notice(ctx, *poly_count);
       siqs_print_relation_report(ctx, target, *poly_count);
       printf("#   %zu worker%s, %u sieve thread%s\n", usable, usable == 1 ? "" : "s",
              sieve_threads, sieve_threads == 1U ? "" : "s");
       ds_host_checkpoint_report(ctx->journal, report_interval, ctx->verbose);
-      if (show_worker_progress && now > worker_report_at) {
-        ds_host_sample_progress(state, now, now - worker_report_at, ctx->verbose);
-        worker_report_at = now;
+      if (show_worker_progress && report_now > worker_report_at) {
+        ds_host_sample_progress(state, report_now, report_now - worker_report_at, ctx->verbose);
+        worker_report_at = report_now;
       }
       fflush(stdout);
     }
@@ -1392,12 +1551,16 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
       }
     }
 
-    for (i = 0; i < state->count && !exhausted; ++i) {
+    for (i = 0; i < state->count && !exhausted && !complete; ++i) {
       ds_remote *remote = state->remotes[(state->first + i) % state->count];
       if (remote->link != DS_LINK_READY && remote->link != DS_LINK_PAUSED &&
-          !(remote->link == DS_LINK_SETUP && remote->compact_setup && !complete)) continue;
+          !(remote->link == DS_LINK_SETUP && remote->compact_setup)) continue;
       while (remote->outstanding < remote->capacity && !remote->backlog_blocked) {
         uint32_t limit;
+        if (oversieve_deadline > 0.0 && ds_now() >= oversieve_deadline) {
+          complete = 1;
+          break;
+        }
         remaining = max_polynomials - *poly_count - state->reserved;
         if (remaining == 0) break;
         if (!ds_choose_family(ctx, dispatch)) {
@@ -1411,45 +1574,35 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
         }
         limit = remaining < dispatch->b_limit ? (uint32_t)remaining : dispatch->b_limit;
         progress = 1;
-        if (!ds_host_assign(&collection, remote, dispatch, limit, &family)) break;
+        if (!ds_host_assign(&collection, remote, dispatch, limit, &family, oversieve_deadline)) break;
       }
     }
+    if (complete) break;
     if (!progress) {
       if (ctx->journal != NULL) sj_maybe_flush(ctx);
       ds_host_idle();
     }
   }
-  if (time_phases) ds_host_change_phase(&timing, DS_PHASE_DRAIN, ds_now());
-  ds_host_pause(&collection, surplus_deadline != 0 && !ctx->factor_found);
+  if (oversieve_start > 0.0 && ctx->verbose > 1) {
+    printf("# dmsiqs oversieve %.3fs, %u extra LP-free relations (budget %.3fs)\n",
+           ds_now() - oversieve_start, siqs_relation_count(ctx) - oversieve_count,
+           oversieve_deadline - oversieve_start);
+    fflush(stdout);
+  }
+  if (time_phases) ds_host_change_phase(&summary.timing, DS_PHASE_DRAIN, ds_now());
+  if (complete && !ctx->factor_found && siqs_relation_count(ctx) > ctx->matrix_last_count) {
+    /* Keep the solved relation set fixed. The peer I/O threads receive the
+     * drain while this thread builds the matrix and runs the solver. */
+    state->drain_deadline = ds_host_start_pause(&collection, ds_host_short_drain(ctx), oversieve_deadline);
+    deferred = 1;
+  } else ds_host_pause(&collection, 0, oversieve_deadline);
   if (time_phases) {
-    ds_host_change_phase(&timing, DS_PHASE_COUNT, ds_now());
-    sj_write_collection(ctx, timing.us[DS_PHASE_STARTUP], timing.us[DS_PHASE_COLLECTION],
-                        timing.us[DS_PHASE_WAITING], timing.us[DS_PHASE_DRAIN]);
-    if (ctx->verbose > 0) {
-      char startup[40], active[40], waiting_time[40], drain[40];
-      siqs_log_duration(startup, sizeof(startup), timing.us[DS_PHASE_STARTUP] / 1e6);
-      siqs_log_duration(active, sizeof(active), timing.us[DS_PHASE_COLLECTION] / 1e6);
-      siqs_log_duration(drain, sizeof(drain), timing.us[DS_PHASE_DRAIN] / 1e6);
-      printf("# dmsiqs phases: startup %s, active %s", startup, active);
-      if (timing.us[DS_PHASE_WAITING] != 0) {
-        siqs_log_duration(waiting_time, sizeof(waiting_time), timing.us[DS_PHASE_WAITING] / 1e6);
-        printf(", waiting %s", waiting_time);
-      }
-      printf(", drain %s\n", drain);
-    }
-    if (ctx->verbose > 2) {
-      ds_host_log_drain(state);
-      printf("# dmsiqs collection resources: %llu originals received, %llu relation wire bytes, %.3f s importing relations",
-             (unsigned long long)resources.received, (unsigned long long)resources.wire_bytes,
-             resources.import_seconds);
-      if (ctx->journal != NULL) {
-        uint64_t journal_end = sj_tell(ctx->journal);
-        printf(", +%llu journal bytes (%llu total)", (unsigned long long)(journal_end - journal_start),
-               (unsigned long long)journal_end);
-      }
-      putchar('\n');
-    }
-    if (ctx->verbose > 0) fflush(stdout);
+    const uint64_t *us = summary.timing.us;
+    ds_host_change_phase(&summary.timing, DS_PHASE_COUNT, ds_now());
+    sj_write_collection(ctx, us[DS_PHASE_STARTUP], us[DS_PHASE_COLLECTION],
+                        us[DS_PHASE_WAITING], us[DS_PHASE_DRAIN]);
+    if (deferred) state->deferred_collection = summary;
+    else ds_host_report_collection(ctx, state, &summary);
   }
   ds_buf_clear(&setup);
   ds_buf_clear(&compact);

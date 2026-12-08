@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -47,7 +48,7 @@ QUEUE_STATUS = struct.Struct("!QQQIIQ")
 JOURNAL_V2 = b"MPUSIQJ\0" + struct.pack("<II", 2, 0x01020304)
 JOURNAL_FRAME = struct.Struct("<4sIQIIQQQII")
 JOURNAL_BATCH, JOURNAL_JOB_END, JOURNAL_SOLVE, JOURNAL_COLLECTION = 3, 6, 7, 8
-JOURNAL_ACCOUNTING = 9
+JOURNAL_ACCOUNTING, JOURNAL_SPLIT = 9, 10
 # BATCH progress stores the count of retained 3LP originals at u64 index 20.
 JOURNAL_ORIGINALS_OFFSET = 20 * 8
 ROOT = Path(__file__).resolve().parents[1]
@@ -1291,18 +1292,29 @@ def recovery(executable, timeout, fault_executable=None):
                     kind, _, end = frames[-1]
                     assert kind == JOURNAL_JOB_END and end == len(completed), "resume did not seal the journal"
                     check_journal_accounting(completed, frames, output)
-                    collections = [struct.unpack("<4Q", completed[payload:end])
+                    collections = [(end, struct.unpack("<4Q", completed[payload:end]))
                                    for kind, payload, end in frames if kind == JOURNAL_COLLECTION]
-                    assert len(collections) >= 2 and "# dmsiqs phases:" in output
+                    assert len(collections) >= 3 and "# dmsiqs phases:" in output
                     journal_growth = [(int(delta), int(total)) for delta, total in re.findall(
                         r"^# dmsiqs collection resources: .*?, \+(\d+) journal bytes \((\d+) total\)$", output, re.M)]
-                    collection_ends = [end for kind, _, end in frames
-                                       if kind == JOURNAL_COLLECTION and end > len(committed)]
+                    collection_ends = []
+                    collecting_drain = False
+                    for kind, _, end in frames:
+                        if end <= len(committed):
+                            continue
+                        if kind == JOURNAL_SOLVE:
+                            collecting_drain = True
+                        elif kind == JOURNAL_COLLECTION and collecting_drain:
+                            collection_ends.append(end)
+                            collecting_drain = False
                     assert [total for _, total in journal_growth] == collection_ends
                     assert all(0 < delta <= total - len(committed) for delta, total in journal_growth)
-                    assert collections[0][1:3] == (0, 0), "initial rejection had no usable worker"
-                    startup_us, collection_us, _, drain_us = collections[1]
-                    assert startup_us >= 1_000_000 and collection_us > 0 and drain_us > 0
+                    assert collections[0][1][1:3] == (0, 0), "initial rejection had no usable worker"
+                    assert collections[1][1][0] >= 1_000_000, "resumed host waited for the replacement"
+                    pre_solve_end, (_, collection_us, _, _) = collections[-2]
+                    post_solve_end, (*phases, drain_us) = collections[-1]
+                    assert collection_us > 0
+                    assert phases == [0, 0, 0] and drain_us > 0
                     solves = [struct.unpack("<7Q6I", completed[payload:end])
                               for kind, payload, end in frames if kind == JOURNAL_SOLVE]
                     assert solves, "missing solve summary"
@@ -1311,6 +1323,28 @@ def recovery(executable, timeout, fault_executable=None):
                     assert 0 < rows < columns and entries > 0 and solver_us > 0
                     assert method in (2, 3) and iterations > 0 and 1 <= threads <= 2 and attempts > 0
                     assert 1 <= tested <= returned <= 64 and found == 1
+                    solve_end = next(end for kind, _, end in reversed(frames) if kind == JOURNAL_SOLVE)
+                    split_end, = [end for kind, _, end in frames if kind == JOURNAL_SPLIT]
+                    assert pre_solve_end < solve_end < split_end < post_solve_end
+                    split_path = Path(directory) / "split.journal"
+                    split_path.write_bytes(completed[:split_end])
+                    for path in (split_path, journal):
+                        logged = subprocess.run([sys.executable, "-B", str(ROOT / "tools" / "journal-info.py"),
+                                                 "--json", "--strict", str(path)],
+                                                capture_output=True, text=True, timeout=timeout, check=True)
+                        info = json.loads(logged.stdout)
+                        split = info["contexts"][-1]["split"]
+                        assert split["n"] == str(N) and set(split["factors"]) == {str(P), str(Q)}
+                        assert (info["job_end"] is None) == (path == split_path)
+                    split_resume = subprocess.run(
+                        [str(executable), "--worker", "127.0.0.1:1", "-vv", "--journal", str(split_path)],
+                        capture_output=True, text=True, timeout=timeout)
+                    assert split_resume.returncode == 0 and factorization in split_resume.stdout.splitlines(), \
+                        split_resume.stderr[-3000:] + split_resume.stdout[-3000:]
+                    assert "building matrix" not in split_resume.stdout, split_resume.stdout[-3000:]
+                    split_completed = split_path.read_bytes()
+                    assert split_completed.startswith(completed[:split_end])
+                    assert journal_frames(split_completed)[-1][0] == JOURNAL_JOB_END
                     replay = subprocess.run(command + ["recovery-empty"],
                                             capture_output=True, text=True, timeout=timeout)
                     assert replay.returncode == 0 and factorization in replay.stdout.splitlines(), \

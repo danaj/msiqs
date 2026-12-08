@@ -250,12 +250,21 @@ first usable worker, time with usable workers, any later wait for capacity,
 and the final drain. With `--journal`, `journal-info.py` also shows those
 timings along with the matrix, solver, and dependency-test durations.
 
-For 2-LP inputs through 330 bits, the host gives ready workers up to half a
-second to collect a relation surplus once the matrix is ready. It then gives
-workers up to 0.75 seconds to drain before starting the solve. Workers still
-draining at the cutoff are disconnected. The host keeps their accepted
-relations and last CPU checkpoints and can collect again if the solve needs
-more relations.
+At first matrix readiness in 3-LP, the host can briefly continue sieving when
+the recent LP-free arrival rate predicts a smaller matrix will repay the
+wait. The budget is at most 250 ms for targets below 250,000 LP-free relations
+and one second for targets of 250,000 or more. With `-vv`, the host reports the
+time and extra LP-free relations when it uses this budget.
+
+The host pauses workers and starts building the matrix with the relations
+it already has. Final batches are buffered during the solve. Afterward,
+the host processes the buffered frames and can use
+their relations toward a retry. With journaling, it saves a successful split
+or the next retry target before processing those frames. It waits for the
+remaining drain until the pause deadline, 0.75 seconds for 2-LP inputs through 330
+bits and 60 seconds for other inputs. Workers still draining are disconnected
+after their queued frames are processed. The reported drain time covers the
+time the host spends servicing the drain outside the solve.
 
 With `-vv`, the host lists its configured endpoints and coordinator pool
 before dialing workers. Each worker setup line marks when the host queues
@@ -443,6 +452,10 @@ The workers were running before timing began.
 Wall time is measured from the factoring command and includes worker setup,
 collection, journaling, and linear algebra.
 Core-hours sum the user and system CPU time across the host and all workers.
+
+A follow-up RSA-100 run on 8 Dec 2026 used the same hardware configuration
+and a newer host build. It completed in 9.14 s wall time and used 0.92
+core-hours.
 
 The AMD EPYC Turin cores in our single-machine runs do more SIQS work
 per core-hour than the Axion cores used here.

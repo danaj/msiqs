@@ -1418,6 +1418,7 @@ typedef struct siqs_ctx_t {
 #ifdef DMSIQS
 static int ds_collect_relations(siqs_ctx_t *, siqs_poly_t *, uint32_t,
                                 uint32_t *, uint64_t *, uint64_t *);
+static void ds_host_finish_collection(siqs_ctx_t *, uint64_t *, uint64_t *);
 static void ds_host_end_attempt(ds_host *);
 static void ds_host_checkpoint(siqs_ctx_t *);
 #endif
@@ -7131,7 +7132,7 @@ static int siqs_run(siqs_ctx_t *ctx) {
       next_matrix_check = ctx->matrix_next_target;
     while (!ctx->factor_found && ctx->matrix_next_target <= target_limit) {
       uint32_t target = ctx->matrix_next_target, collected_count;
-      int collected;
+      int collected, can_solve;
 #ifdef SIQS_TIMING
       uint64_t collector_cpu_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS
                                   ? siqs_timing_cpu_now() : 0;
@@ -7161,27 +7162,27 @@ static int siqs_run(siqs_ctx_t *ctx) {
       if (collector_cpu_start)
         ctx->result->profile.collector_cpu_us += siqs_timing_cpu_now() - collector_cpu_start;
 #endif
-      if (!collected)
-        break;
-      if (ctx->factor_found)
-        break;
       /* Exhaustion can leave an already-ready matrix after a failed solve.
        * LP basis replacements preserve old cycle roots, so a retry needs at
        * least one newly completed combination. */
-      if (siqs_relation_count(ctx) <= ctx->matrix_last_count)
-        break;
-      ctx->matrix_last_count = siqs_relation_count(ctx);
-      if (siqs_solve(ctx))
-        break;
-      /* Readiness may stop below target, while one polynomial may overshoot
-       * it.  Anchor the retry to the relations actually present so it adds
-       * new work. */
-      collected_count = siqs_relation_count(ctx);
-      if (collected_count > target_limit - retry_batch) {
-        ctx->matrix_next_target = target_limit + 1U;
-        break;
+      can_solve = collected && !ctx->factor_found && siqs_relation_count(ctx) > ctx->matrix_last_count;
+      if (can_solve && !siqs_solve(ctx)) {
+        /* Anchor the retry to the matrix we just tried. A deferred drain
+         * can contribute to the new target, including after journal replay. */
+        collected_count = ctx->matrix_last_count;
+        ctx->matrix_next_target = collected_count > target_limit - retry_batch
+                                ? target_limit + 1U : collected_count + retry_batch;
+#ifdef DMSIQS
+        /* A retry can start from saved relations without another drain. */
+        if (ctx->distributed != NULL) sj_flush(ctx);
+#endif
       }
-      ctx->matrix_next_target = collected_count + retry_batch;
+#ifdef DMSIQS
+      if (ctx->distributed != NULL)
+        ds_host_finish_collection(ctx, &family_count, &poly_count);
+#endif
+      if (!can_solve || ctx->factor_found || ctx->matrix_next_target > target_limit)
+        break;
       next_matrix_check = ctx->matrix_next_target;
       if (verbose > 0)
         printf("# siqs collecting more relations for a retry (target %u)\n",

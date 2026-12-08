@@ -143,7 +143,7 @@ header and then its payload:
 | Offset | Type | Meaning |
 | ---: | --- | --- |
 | 0 | u32 | magic `0x4b4c424a` (bytes `JBLK`) |
-| 4 | u32 | frame type, 1 through 9 |
+| 4 | u32 | frame type, 1 through 10 |
 | 8 | u64 | sequence number, starting at zero |
 | 16 | u32 | payload byte length, at most 64 MiB |
 | 20 | u32 | item/event count |
@@ -474,13 +474,14 @@ before its addition need an update to open journals containing it.
 
 ### 8: COLLECTION
 
-A distributed host writes one summary when it ends a collection round,
-after flushing pending relation records. The item count is one. The 32-byte
+A distributed host records the phase durations at the end of collection,
+after flushing pending progress. The item count is one. The 32-byte
 payload contains four `u64` wall-clock durations in microseconds, in order:
 startup to the first usable worker, collection with usable workers, waiting
-for capacity after startup, and drain before solving or returning.
-Startup includes any initial wait for a worker. The four durations are
-disjoint.
+for capacity after startup, and time spent servicing the drain. Startup
+includes any initial wait for a worker. When the solver overlaps the drain,
+the host records a second frame with just the additional drain time after
+the solve. The durations can be summed across both frames.
 
 The inspector displays the timings and includes them in the JSON
 `collections` list. Replay validates the frame and continues from the
@@ -505,6 +506,16 @@ measurement. Missing snapshots or final reports are reflected in the
 coverage counts. Statistics from an interrupted run extend through its last
 saved snapshot. The inspector includes the summary in JSON as `accounting`.
 This optional version 2 frame requires an updated reader.
+
+### 10: SPLIT
+
+A distributed host saves a successful split before processing the rest of
+the drain. The item count is one. The payload is the API-call input
+magnitude, partition count (`u32`), and the partition magnitudes in order.
+A restart can recover those factors without running the solver again. The
+attempt remains open for drain progress until ATTEMPT\_END. A divisor
+reported during drain can refine the saved partition in the usual factor
+order. Version 2 journals with this frame require an updated reader.
 
 ## Interrupted writes and durability
 

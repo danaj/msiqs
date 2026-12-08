@@ -26,7 +26,7 @@
 #define SJ_VERSION 2U
 enum {
   SJ_INPUT = 1, SJ_CONTEXT, SJ_BATCH, SJ_ATTEMPT_END,
-  SJ_RETURN, SJ_JOB_END, SJ_SOLVE, SJ_COLLECTION, SJ_ACCOUNTING
+  SJ_RETURN, SJ_JOB_END, SJ_SOLVE, SJ_COLLECTION, SJ_ACCOUNTING, SJ_SPLIT
 };
 #define SJ_SOLVE_BYTES (7U * 8U + 6U * 4U)
 #define SJ_COLLECTION_BYTES (4U * 8U)
@@ -63,6 +63,8 @@ struct siqs_journal_t {
   int have_run, writing_run, clock_started;
 #ifdef DMSIQS
   uint64_t checkpoint_time;
+  uint64_t saved_polynomials;
+  uint32_t saved_target;
   int checkpoint_clock, defer_flush;
   sj_accounting_totals accounting;
   sj_accounting latest_accounting;
@@ -387,7 +389,7 @@ static int sj_read_frame(siqs_journal_t *j) {
   if ((sj_crc(UINT32_MAX, header, 48) ^ UINT32_MAX) != header_crc)
     sj_error(j, "frame header checksum mismatch");
   if (magic != SJ_MAGIC || sequence != j->sequence ||
-      j->frame_size > SJ_MAX_FRAME || j->frame_type < SJ_INPUT || j->frame_type > SJ_ACCOUNTING)
+      j->frame_size > SJ_MAX_FRAME || j->frame_type < SJ_INPUT || j->frame_type > SJ_SPLIT)
     sj_error(j, "invalid frame header, version, or sequence");
   j->frame = (unsigned char *)siqs_malloc(j->frame_size ? j->frame_size : 1U);
   got = fread(j->frame, 1, j->frame_size, j->file);
@@ -693,7 +695,16 @@ static void sj_context(siqs_ctx_t *ctx, sj_buffer *b) {
 }
 static void sj_flush(siqs_ctx_t *ctx) {
   siqs_journal_t *j = ctx->journal; sj_buffer b = {NULL, 0, 0};
-  if (j == NULL || j->replaying || j->batch.size == 0) return;
+  if (j == NULL || j->replaying) return;
+  if (j->batch.size == 0) {
+#ifdef DMSIQS
+    if (ctx->distributed == NULL ||
+        (*ctx->journal_poly_count == j->saved_polynomials &&
+         ctx->matrix_next_target == j->saved_target)) return;
+#else
+    return;
+#endif
+  }
   /* The coordinator owns this accepted graph. Residual jobs have private
    * state and need not finish to checkpoint it. Unpublished work is omitted
    * and abandoned on restart, as are unfinished sieve worker buffers. */
@@ -719,6 +730,8 @@ static void sj_flush(siqs_ctx_t *ctx) {
   if (ctx->params.max_large_primes == 3)
     j->last_checkpoint = sj_clock_us(j, 1);
 #ifdef DMSIQS
+  j->saved_polynomials = *ctx->journal_poly_count;
+  j->saved_target = ctx->matrix_next_target;
   j->checkpoint_time = ctx->params.max_large_primes == 3
                      ? j->last_checkpoint : sj_clock_us(j, 1);
   j->checkpoint_clock = SJ_CHECKPOINT_MONOTONIC;
@@ -861,12 +874,35 @@ static mpz_t *sj_get_partition(siqs_journal_t *j, sj_reader *r, const mpz_t expe
   if (mpz_cmp(product, expected) != 0) sj_error(j, "partition product mismatch");
   mpz_clear(n); mpz_clear(product); return values;
 }
-static void sj_apply_end(siqs_ctx_t *ctx) {
+#ifdef DMSIQS
+/* Save the split while the attempt can still receive drain checkpoints. */
+static void sj_write_split(siqs_ctx_t *ctx) {
+  siqs_journal_t *j = ctx->journal;
+  sj_buffer b = {NULL, 0, 0};
+  if (j == NULL) return;
+  sj_partition(&b, ctx->original_n, ctx->result->values, ctx->result->count);
+  sj_write(j, SJ_SPLIT, 1, &b);
+  free(b.data);
+}
+#endif
+static void sj_apply_attempt_partition(siqs_ctx_t *ctx, int saved_split) {
   siqs_journal_t *j = ctx->journal; sj_reader r = sj_frame_reader(j);
-  uint32_t found = sj_get32(&r), count;
+  int split = j->frame_type == SJ_SPLIT;
+  uint32_t found = split ? 1U : sj_get32(&r), count;
   mpz_t *values = sj_get_partition(j, &r, ctx->original_n, &count);
-  if (found > 1 || j->frame_count != 1) sj_error(j, "invalid attempt status");
+  if (found > 1 || j->frame_count != 1 || (split && (saved_split || count < 2)))
+    sj_error(j, "invalid attempt status");
   sj_done(&r);
+  if (saved_split) {
+    uint32_t i;
+    /* A worker can report a further divisor while draining. The existing
+     * factor slots retain their order as the partition is refined. */
+    if (!found || count < ctx->result->count)
+      sj_error(j, "attempt end differs from saved split");
+    for (i = 0; i < ctx->result->count; i++)
+      if (!mpz_divisible_p(ctx->result->values[i], values[i]))
+        sj_error(j, "attempt end does not refine saved split");
+  }
   /* Preserve the recorded partition order as well as its product. The front
    * end's pending-cofactor stack must make the same subsequent calls. */
   gmp_siqs_free(ctx->result->values, ctx->result->count);
@@ -981,6 +1017,15 @@ static void sj_replay_batch(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *famili
     if (total != useful) sj_error(j, "cycle histogram does not match relation count");
     memcpy(ctx->journal_cycles, cycles, sizeof(cycles));
   }
+#ifdef DMSIQS
+  /* A distributed retry target is relative to the last solved matrix.
+   * Restore that frontier even if all workers are gone at restart. */
+  if (ctx->distributed != NULL && target != ctx->matrix_next_target &&
+      target <= ctx->matrix_target_limit && target >= ctx->matrix_retry_batch)
+    ctx->matrix_last_count = (uint32_t)target - ctx->matrix_retry_batch;
+  j->saved_polynomials = polys;
+  j->saved_target = (uint32_t)target;
+#endif
   ctx->matrix_next_target = (uint32_t)target;
   if (j->families != expected_families) sj_error(j, "family progress does not match events");
   *families = j->families; *polynomials = polys; k = 0;
@@ -1179,7 +1224,7 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
 static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
                       uint64_t *polynomials) {
   siqs_journal_t *j = ctx->journal; sj_buffer b = {NULL, 0, 0};
-  int ended = 0, existing; uint64_t relations_before;
+  int ended = 0, saved_split = 0, existing; uint64_t relations_before;
   if (j == NULL) return 0;
   j->lp_bytes = 1;
   {
@@ -1188,6 +1233,10 @@ static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
   }
   existing = j->reading;
   ctx->journal_poly_count = polynomials; j->families = 0;
+#ifdef DMSIQS
+  j->saved_polynomials = *polynomials;
+  j->saved_target = ctx->matrix_next_target;
+#endif
   sj_context(ctx, &b);
   if (sj_peek(j)) {
     sj_reader rng;
@@ -1211,8 +1260,12 @@ static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
       if (j->frame_count != 1 || j->frame_size != SJ_COLLECTION_BYTES)
         sj_error(j, "invalid collection summary size or count");
       sj_consume(j);
-    } else if (j->frame_type == SJ_ATTEMPT_END) { sj_apply_end(ctx); ended = 1; break; }
-    else sj_error(j, "unexpected frame inside collection attempt");
+    } else if (j->frame_type == SJ_SPLIT || j->frame_type == SJ_ATTEMPT_END) {
+      ended = j->frame_type == SJ_ATTEMPT_END;
+      sj_apply_attempt_partition(ctx, saved_split);
+      if (ended) break;
+      saved_split = 1;
+    } else sj_error(j, "unexpected frame inside collection attempt");
   }
   j->replaying = 0;
   if (ctx->verbose > 0 && existing) {
