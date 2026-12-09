@@ -5,7 +5,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import fcntl
 from functools import partial
 import getpass
@@ -35,7 +35,26 @@ COORDINATOR_PORT = 8013
 REGISTRY_HEADER = struct.Struct("!4sHHI")
 ERROR, REGISTER, REGISTERED = 14, 17, 18
 REGISTER_MANAGED, STALLED, REPAIRED = 23, 24, 25
+WORKER_STATUS, DELETE_READY, WORKER_ACTIVE, WITHDRAW_MANAGED = 37, 38, 39, 40
 LOG = logging.getLogger("n4a-manager")
+
+
+@dataclass(frozen=True)
+class ReleasedWorker:
+    name: str
+    zone: str
+    address: str
+    slot: int
+    generation: str | None
+
+    def __post_init__(self):
+        name_field(self.name)
+        if self.zone not in ZONES or not isinstance(self.address, str) or not self.address:
+            raise ValueError("invalid released worker identity")
+        if type(self.slot) is not int or self.slot not in range(1, MAX_WORKERS + 1):
+            raise ValueError("invalid released worker slot")
+        if self.generation is not None:
+            CreateAttempt(self.zone, self.generation)
 
 
 @dataclass(frozen=True)
@@ -47,6 +66,9 @@ class Config:
     count: int
     coordinator: str
     pool: str
+    down_after_release: bool = False
+    retiring: bool = False
+    released_workers: tuple[ReleasedWorker, ...] = ()
 
 
 def worker_count(value):
@@ -79,26 +101,34 @@ def endpoint_for(address):
     return f"[{address}]:{WORKER_PORT}" if ":" in address else f"{address}:{WORKER_PORT}"
 
 
-def registry_request(address, kind, body):
-    with socket.create_connection(coordinator_socket(address), timeout=2) as connection:
+def frame_request(address, kind, body):
+    with socket.create_connection(address, timeout=2) as connection:
         connection.sendall(REGISTRY_HEADER.pack(b"DMSQ", 1, kind, len(body)) + body)
         with connection.makefile("rb") as reply:
             header = reply.read(REGISTRY_HEADER.size)
             if len(header) != REGISTRY_HEADER.size:
-                raise OSError("incomplete coordinator reply")
+                raise OSError("incomplete reply")
             magic, version, response, length = REGISTRY_HEADER.unpack(header)
             if magic != b"DMSQ" or version != 1 or length > 2048:
-                raise OSError("invalid coordinator reply")
+                raise OSError("invalid reply")
             payload = reply.read(length)
             if len(payload) != length:
-                raise OSError("incomplete coordinator reply payload")
+                raise OSError("incomplete reply payload")
             return response, payload
 
 
-def renew(address, pool, name, endpoint):
+def registry_request(address, kind, body):
+    return frame_request(coordinator_socket(address), kind, body)
+
+
+def registration_body(pool, name, endpoint):
     pool_bytes, name_bytes, endpoint_bytes = (text.encode("ascii") for text in (pool, name, endpoint))
     body = bytes((len(pool_bytes),)) + pool_bytes + bytes((len(name_bytes),)) + name_bytes
-    body += struct.pack("!I", len(endpoint_bytes)) + endpoint_bytes
+    return body + struct.pack("!I", len(endpoint_bytes)) + endpoint_bytes
+
+
+def renew(address, pool, name, endpoint):
+    body = registration_body(pool, name, endpoint)
     response = registry_request(address, REGISTER_MANAGED, body)
     if response == (STALLED, b""):
         return True
@@ -117,13 +147,38 @@ def confirm_repaired(config, address):
         raise OSError("coordinator rejected repair confirmation")
 
 
-def probe_and_renew(instance, config):
+def withdraw(config, worker):
+    body = registration_body(config.pool, worker.name, endpoint_for(worker.address))
     try:
-        with socket.create_connection((instance.address, WORKER_PORT), timeout=2):
-            pass
+        if registry_request(config.coordinator, WITHDRAW_MANAGED, body) != (REGISTERED, b""):
+            raise OSError("coordinator rejected withdrawal")
+    except OSError as error:
+        LOG.warning("Could not withdraw %s from the directory: %s", worker.name, error)
+        return False
+    return True
+
+
+def probe_and_renew(instance, config, stop_renewing=None):
+    if not instance.address:
+        return False, None
+    name = instance.name if config.down_after_release else f"axion-{config.run_id}-{instance.slot}"
+    address = (instance.address, WORKER_PORT)
+    try:
+        if config.down_after_release:
+            identity = name.encode("ascii")
+            status = frame_request(address, WORKER_STATUS, b"")
+            if status == (DELETE_READY, identity):
+                return True, DELETE_READY
+            if status != (WORKER_ACTIVE, identity):
+                LOG.warning("Worker %s returned unexpected release status", name)
+                return False, None
+        else:
+            with socket.create_connection(address, timeout=2):
+                pass
     except OSError:
         return False, None
-    name = f"axion-{config.run_id}-{instance.slot}"
+    if stop_renewing is not None and stop_renewing():
+        return True, None
     try:
         return True, renew(config.coordinator, config.pool, name, endpoint_for(instance.address))
     except OSError as error:
@@ -192,6 +247,12 @@ def resolve_creates(gce, slots, pending, save, stopped):
 def launch_missing(gce, missing, slots, zones, skip_zones, pending_creates, save_creates, publish, stopped):
     if not missing:
         return
+
+    def create_if_running(slot, attempt):
+        if not stopped():
+            return gce.create(slot, attempt)
+        return None
+
     errors = []
     with ThreadPoolExecutor(max_workers=len(missing)) as launches:
         while missing and not stopped():
@@ -208,16 +269,19 @@ def launch_missing(gce, missing, slots, zones, skip_zones, pending_creates, save
                 attempt = CreateAttempt(zone, secrets.token_hex(6))
                 # Persist the VM identity before submitting anything to GCE.
                 update_create(pending_creates, slot, attempt, save_creates)
+                if stopped():
+                    update_create(pending_creates, slot, None, save_creates)
+                    break
                 reserved.add(zone)
                 zones.rotate(-zones.index(zone) - 1)
                 LOG.info("Launching slot %d in %s", slot, zone)
-                tasks[launches.submit(gce.create, slot, attempt)] = (slot, zone)
+                tasks[launches.submit(create_if_running, slot, attempt)] = (slot, zone)
 
             missing = []
             for task in as_completed(tasks):
                 slot, zone = tasks[task]
                 try:
-                    slots[slot] = task.result()
+                    instance = task.result()
                 except GceError as error:
                     LOG.warning("Launch in %s failed: %s", zone, error)
                     if not error.uncertain:
@@ -228,7 +292,11 @@ def launch_missing(gce, missing, slots, zones, skip_zones, pending_creates, save
                     else:
                         errors.append(error)
                 else:
-                    publish(slots.copy())
+                    if instance is None:
+                        update_create(pending_creates, slot, None, save_creates)
+                    else:
+                        slots[slot] = instance
+                        publish(slots.copy())
             missing.sort()
     if errors:
         raise errors[0]
@@ -290,38 +358,96 @@ def reconcile(gce, count, unhealthy, publish, stopped, known=None, pending_creat
     launch_missing(gce, missing, slots, zones, skip_zones, pending_creates, save_creates, publish, stopped)
 
 
-def watch(gce, config, known=None, pending_creates=None, save_creates=None):
+def same_worker(instance, registration):
+    return (instance.slot == registration.slot and instance.name == registration.name
+            and instance.zone == registration.zone and instance.generation == registration.generation
+            and (not instance.address or instance.address == registration.address))
+
+
+def retire_released(gce, count, released, pending_creates, save_creates, publish, stopped):
+    slots = inventory(gce, count)
+    publish(slots.copy())
+    if pending_creates:
+        _, confirmed = resolve_creates(gce, slots, pending_creates, save_creates, stopped)
+        for instance in confirmed:
+            update_create(pending_creates, instance.slot, None, save_creates)
+        publish(slots.copy())
+    failed = False
+    with ThreadPoolExecutor(max_workers=count) as deletions:
+        tasks = {}
+        for slot, worker in released.items():
+            if stopped():
+                return False
+            instance = slots.get(slot)
+            if instance is None or slot in pending_creates or not same_worker(instance, worker):
+                continue
+            LOG.info("Deleting released worker %s in %s", instance.name, instance.zone)
+            task = deletions.submit(gce.delete, instance, released_address=worker.address)
+            tasks[task] = instance
+        for task in as_completed(tasks):
+            try:
+                task.result()
+            except GceError as error:
+                LOG.warning("Deletion of %s failed: %s", tasks[task].name, error)
+                failed = True
+    if tasks:
+        slots = inventory(gce, count)
+        publish(slots.copy())
+    return not slots and not pending_creates and not failed
+
+
+def watch(gce, config, known=None, pending_creates=None, save_creates=None, save_releases=None):
     slots = {} if known is None else known
     misses, retry_after = {}, {}
     pending_creates = {} if pending_creates is None else pending_creates
     # A stalled slot stays pending until the directory confirms its repair.
     # True means the same VM was restarted and only its acknowledgement is due.
     stalled = {}
+    released = {worker.slot: worker for worker in config.released_workers}
+    withdrawn = set()
     have_inventory = known is not None
     updates = SimpleQueue()
     repair_updates = SimpleQueue()
     stopping = threading.Event()
+    maintenance_done = threading.Event()
+    if config.retiring:
+        maintenance_done.set()
     zones = deque()
-    next_probe = next_incomplete = time.monotonic()
+    next_probe = next_incomplete = next_retirement = time.monotonic()
     pending = None
+
+    def save_if_changed(previous):
+        if save_releases is not None and released != previous:
+            save_releases(tuple(released[slot] for slot in sorted(released)))
+
     with ThreadPoolExecutor(max_workers=1) as cloud, ThreadPoolExecutor(max_workers=config.count) as network:
         try:
             while True:
+                previous = released.copy()
                 while True:
                     try:
                         current = updates.get_nowait()
                     except Empty:
                         break
-                    have_inventory = True
                     for slot in slots.keys() | current.keys():
+                        vm = current.get(slot)
+                        saved = released.get(slot)
+                        if saved is not None and vm is not None and not same_worker(vm, saved):
+                            LOG.warning("Slot %d changed since release. Waiting for %s to report release",
+                                        slot, vm.name)
+                            del released[slot]
+                            withdrawn.discard(saved)
                         if slots.get(slot) != current.get(slot):
                             misses.pop(slot, None)
                             retry_after.pop(slot, None)
                             stalled.pop(slot, None)
-                            if slot in current:
-                                vm = current[slot]
+                            if vm is not None:
                                 LOG.info("Slot %d: %s %s %s", slot, vm.name, vm.status, vm.address or "")
+                    if not have_inventory and released:
+                        next_probe = time.monotonic()
+                    have_inventory = True
                     slots = current
+                save_if_changed(previous)
                 while True:
                     try:
                         vm, confirmed = repair_updates.get_nowait()
@@ -334,21 +460,34 @@ def watch(gce, config, known=None, pending_creates=None, save_creates=None):
                             stalled[vm.slot] = True
                 if pending is not None and pending.done():
                     try:
-                        pending.result()
+                        if pending.result():
+                            LOG.info("Fleet %s retired", config.run_id)
+                            return True
                     except GceError as error:
                         LOG.warning("GCE reconciliation failed: %s", error)
                     pending = None
 
                 now = time.monotonic()
-                if now >= next_probe:
+                probing = have_inventory and now >= next_probe
+                if probing:
                     next_probe = now + PROBE_SECONDS
-                    ready = {slot: network.submit(probe_and_renew, vm, config) for slot, vm in slots.items()
-                             if vm.address}
-                    for slot in slots:
-                        listening, reported_stall = ready[slot].result() if slot in ready else (False, None)
-                        if reported_stall is True:
+                    previous = released.copy()
+                    ready = {slot: network.submit(probe_and_renew, vm, config, maintenance_done.is_set)
+                             for slot, vm in slots.items() if slot not in released}
+                    for slot, probe in ready.items():
+                        listening, status = probe.result()
+                        if status == DELETE_READY:
+                            vm = slots[slot]
+                            released[slot] = ReleasedWorker(vm.name, vm.zone, vm.address, slot, vm.generation)
+                            LOG.info("Slot %d released by the factoring host", slot)
+                            if not maintenance_done.is_set():
+                                maintenance_done.set()
+                                LOG.info("Retiring the fleet in pool %s", config.pool)
+                            next_retirement = now
+                            continue
+                        if status is True:
                             stalled.setdefault(slot, False)
-                        elif reported_stall is False:
+                        elif status is False:
                             stalled.pop(slot, None)
                         if listening:
                             misses.pop(slot, None)
@@ -356,17 +495,34 @@ def watch(gce, config, known=None, pending_creates=None, save_creates=None):
                                 retry_after.pop(slot, None)
                         else:
                             misses[slot] = misses.get(slot, 0) + 1
-
+                    save_if_changed(previous)
+                if maintenance_done.is_set():
+                    can_retire = (pending is None and now >= next_retirement and
+                                  (not have_inventory or not slots or pending_creates or
+                                   slots.keys() & released.keys() or
+                                   any(count >= REPAIR_MISSES for count in misses.values())))
+                    if probing or can_retire:
+                        withdrawals = {worker: network.submit(withdraw, config, worker)
+                                       for worker in released.values() if worker not in withdrawn}
+                        for worker, request in withdrawals.items():
+                            if request.result():
+                                withdrawn.add(worker)
+                    if can_retire:
+                        pending = cloud.submit(retire_released, gce, config.count, released.copy(),
+                                               pending_creates, save_creates, updates.put, stopping.is_set)
+                        next_retirement = now + RETRY_SECONDS
+                    time.sleep(0.25)
+                    continue
                 unhealthy = {slot: vm.address for slot, vm in slots.items()
                              if (slot in stalled or misses.get(slot, 0) >= REPAIR_MISSES)
                              and now >= retry_after.get(slot, 0)}
-                incomplete = len(slots) < config.count or pending_creates
+                incomplete = not have_inventory or len(slots) < config.count or pending_creates
                 if pending is None and (unhealthy or (incomplete and now >= next_incomplete)):
                     repairs = {slot: stalled[slot] and misses.get(slot, 0) < REPAIR_MISSES
                                for slot in unhealthy if slot in stalled}
                     repair = partial(repair_service, gce, config, repairs, repair_updates.put)
                     pending = cloud.submit(reconcile, gce, config.count, unhealthy,
-                                           updates.put, stopping.is_set,
+                                           updates.put, maintenance_done.is_set,
                                            slots if have_inventory else None, pending_creates, zones, repair,
                                            save_creates)
                     next_incomplete = now + RETRY_SECONDS
@@ -376,6 +532,7 @@ def watch(gce, config, known=None, pending_creates=None, save_creates=None):
             LOG.info("Stopping the watcher. Resume with watch or clean up with down.")
         finally:
             stopping.set()
+            maintenance_done.set()
 
 
 @contextmanager
@@ -416,10 +573,23 @@ def read_state(path):
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
         pending_data = data.pop("pending_creates", {})
-        config = Config(**data)
+        releases_data = data.pop("released_workers", [])
+        if not isinstance(releases_data, list):
+            raise ValueError("invalid released workers")
+        releases = tuple(ReleasedWorker(**value) for value in releases_data)
+        config = Config(**data, released_workers=releases)
+        if (type(config.down_after_release) is not bool or type(config.retiring) is not bool
+                or (config.retiring and not config.down_after_release)):
+            raise ValueError("invalid fleet release state")
         worker_count(str(config.count))
         name_field(config.pool)
         coordinator_socket(config.coordinator)
+        if releases:
+            slots = {worker.slot for worker in releases}
+            if (not config.retiring or len(slots) != len(releases)
+                    or not slots <= set(range(1, config.count + 1))
+                    or len({worker.name for worker in releases}) != len(releases)):
+                raise ValueError("invalid saved worker identities")
         pending = {}
         if not isinstance(pending_data, dict):
             raise ValueError("invalid create reservations")
@@ -482,6 +652,8 @@ def main():
     up.add_argument("-n", "--count", type=worker_count, default=6, help="worker count from 1 to 12 (default 6)")
     up.add_argument("--coord", default="127.0.0.1:8013", help="coordinator configured with --ttl 120")
     up.add_argument("--pool", type=name_field, default="axion")
+    up.add_argument("--down-after-release", action="store_true",
+                    help="start workers with eager release and retire each one after it reports release")
     commands.add_parser("watch", help="resume an existing fleet")
     commands.add_parser("down", help="delete the fleet after stopping its watcher")
     args = parser.parse_args()
@@ -492,22 +664,42 @@ def main():
                 if state.exists():
                     raise ValueError(f"fleet state already exists at {state}. Use watch to resume it")
                 coordinator_socket(args.coord)
-                config = Config(args.project, args.snapshot, args.vm_user, secrets.token_hex(6),
-                                args.count, args.coord, args.pool)
-                gce = Gce(config.project, config.snapshot, config.vm_user, config.run_id, WORKER_PORT)
+                run_id = secrets.token_hex(6)
+                config = Config(args.project, args.snapshot, args.vm_user, run_id,
+                                args.count, args.coord, args.pool, down_after_release=args.down_after_release)
                 pending_creates = {}
-                write_state(state, config, pending_creates)
-                LOG.info("Fleet %s: %d workers in %s", config.run_id, config.count, config.project)
             else:
                 config, pending_creates = read_state(state)
-                gce = Gce(config.project, config.snapshot, config.vm_user, config.run_id, WORKER_PORT)
-            save_creates = partial(write_state, state, config)
+            gce = Gce(config.project, config.snapshot, config.vm_user, config.run_id, WORKER_PORT,
+                      down_after_release=config.down_after_release)
+            if args.command == "up":
+                write_state(state, config, pending_creates)
+                LOG.info("Fleet %s: %d workers in %s", config.run_id, config.count, config.project)
+                if config.down_after_release:
+                    LOG.info("Use --pool %s on the factoring host. This fleet will retire after release.", config.pool)
+            saves = threading.Lock()
+            saved_creates = pending_creates.copy()
+
+            def save_creates(creates):
+                nonlocal saved_creates
+                with saves:
+                    write_state(state, config, creates)
+                    saved_creates = creates.copy()
+
+            def save_releases(releases):
+                nonlocal config
+                with saves:
+                    updated = replace(config, retiring=True, released_workers=releases)
+                    write_state(state, updated, saved_creates)
+                    config = updated
+
             if args.command == "down":
                 down(gce, state, pending_creates, save_creates)
-            elif args.command == "up":
-                watch(gce, config, known={}, pending_creates=pending_creates, save_creates=save_creates)
-            else:
-                watch(gce, config, pending_creates=pending_creates, save_creates=save_creates)
+                return 0
+            if watch(gce, config, known={} if args.command == "up" else None,
+                     pending_creates=pending_creates, save_creates=save_creates,
+                     save_releases=save_releases):
+                state.unlink()
     except (OSError, ValueError, GceError) as error:
         LOG.error("%s", error)
         return 1

@@ -264,7 +264,8 @@ or the next retry target before processing those frames. It waits for the
 remaining drain until the pause deadline, 0.75 seconds for 2-LP inputs through 330
 bits and 60 seconds for other inputs. Workers still draining are disconnected
 after their queued frames are processed. The reported drain time covers the
-time the host spends servicing the drain outside the solve.
+time the host spends servicing the drain. When a worker requests eager release,
+its drain can overlap Lanczos wall time.
 
 With `-vv`, the host lists its configured endpoints and coordinator pool
 before dialing workers. Each worker setup line marks when the host queues
@@ -407,6 +408,49 @@ Existing fleet state still loads. If the previous manager was interrupted
 during a launch, check that operation in GCE before restarting `watch` or
 running `down`. The previous manager did not save pending creates.
 
+### Release workers during Lanczos
+
+A worker started with `--eager-release` asks for its lease to end once the
+host is ready to solve. The host drains final batches, checkpoints results
+and CPU accounting if journaling, then releases the lease. A reusable worker
+can accept a new job immediately. The host may reclaim it if the solve
+needs more relations. An existing `--local` worker or other available workers
+can also collect more relations. If the fleet has been retired, add a worker
+to the coordinator pool while the host waits, or resume the journal with an
+available worker.
+
+To retire a one-job GCE fleet automatically, start the coordinator normally
+and add `--down-after-release` to the manager command.
+
+```sh
+python3 tools/dmsiqs-coordinator.py --ttl 120
+```
+
+```sh
+python3 tools/n4a-manager.py up --project "$GCE_PROJECT" --count 6 --pool axion --down-after-release
+```
+
+Then use the ordinary factoring command with the same pool.
+
+```sh
+./dmsiqs --coord 127.0.0.1 --pool axion -t 16 -vv --journal job.journal "$N"
+```
+
+Use the pool for one job at a time in this mode. The manager starts
+workers that request eager release and remain available for status probes
+after release. The first confirmed release switches the manager from
+maintaining capacity to retiring the fleet. The manager stops launching
+replacements, scheduling service repairs, and renewing worker registrations.
+It saves each confirmed VM generation, withdraws its registration, and
+deletes it independently as the other workers finish. The worker service
+user needs write access to its working directory, where the worker saves
+deletion readiness across service restarts. The host, coordinator, manager,
+and eager workers need builds with this feature.
+
+`watch` resumes retirement from the saved fleet state. Use `down` after
+finishing with the fleet to remove any worker whose release remains
+unconfirmed or whose identity changed before deletion.
+
 ### SSH integration for a managed fleet
 
 The current manager probes and registers each VM's external IPv4 address
@@ -470,3 +514,6 @@ second worker build.
 
 Run `python3 tests/n4a-manager-check.py` for the fleet-manager and coordinator
 checks. They use offline test doubles for GCE and SSH.
+
+`make check-early-release` also checks eager leases, coordinator withdrawal, final
+worker CPU accounting, and journal recovery using loopback workers and mocked GCE.

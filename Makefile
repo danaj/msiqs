@@ -29,10 +29,10 @@ WORKER_TAR_FILES = LICENSE Makefile DMSIQS.md docs/JOURNAL.md \
 	$(DMSIQS_SOURCES) $(DMSIQS_HEADERS) $(BUILD_DEPS) \
 	tools/package-dmsiqs.py tools/dmsiqs-coordinator.py tools/n4a-manager.py tools/n4a_gce.py \
 	tools/journal-info.py tools/journal-plot-growth.py tests/dmsiqs-check.py tests/dmsiqs-collector-check.c \
-	tests/journal/journal-write-fault.c tests/n4a-manager-check.py
+	tests/journal/journal-write-fault.c tests/n4a-manager-check.py tests/dmsiqs-early-release-check.py
 
 .PHONY: all siqs serial tuned tuned8 check test check-pr32 check-journal check-3lp check-3lp-integration check-distributed \
-	check-autotune check-embedded check-lp worker-tar clean
+	check-autotune check-embedded check-lp check-early-release worker-tar clean
 
 all: msiqs
 siqs: msiqs
@@ -53,6 +53,10 @@ check-distributed: dmsiqs
 	./check-dmsiqs-collector --solve-retry && \
 	$(BUILD) --cppflags "$(CPPFLAGS) -DDMSIQS" --output check-dmsiqs-write-fault tests/journal/journal-write-fault.c dmsiqs_wire.c dmsiqs_registry.c lanczos.c pr32_iter.c tinyecm64.c && \
 	$(PYTHON) tests/dmsiqs-check.py --executable ./dmsiqs --write-fault-executable ./check-dmsiqs-write-fault
+
+check-early-release: dmsiqs
+	$(PYTHON) -B tests/n4a-manager-check.py
+	$(PYTHON) -B tests/dmsiqs-early-release-check.py --executable ./dmsiqs
 
 # Explicit overrides rebuild even an otherwise up-to-date executable.
 serial: $(SOURCES) $(HEADERS) $(BUILD_DEPS)

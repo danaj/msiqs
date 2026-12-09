@@ -10,7 +10,7 @@ from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -49,9 +49,11 @@ class FakeGce:
     def restart_worker(self, worker):
         self.actions.append(("restart", worker.name))
 
-    def delete(self, worker, *, stopped_only=False):
+    def delete(self, worker, *, stopped_only=False, released_address=None):
         if stopped_only:
             assert self.workers[worker.slot].status == "TERMINATED"
+        if released_address is not None:
+            assert self.workers[worker.slot].address in (None, released_address)
         self.actions.append(("delete", worker.name, stopped_only))
         del self.workers[worker.slot]
 
@@ -63,10 +65,10 @@ class ImmediateExecutor:
     def __exit__(self, *args):
         return False
 
-    def submit(self, function, *args):
+    def submit(self, function, *args, **kwargs):
         future = Future()
         try:
-            future.set_result(function(*args))
+            future.set_result(function(*args, **kwargs))
         except Exception as error:
             future.set_exception(error)
         return future
@@ -168,6 +170,33 @@ class FleetCheck(unittest.TestCase):
         gce = FakeGce()
         manager.reconcile(gce, 6, {}, lambda workers: None, lambda: True)
         self.assertEqual(gce.actions, [])
+
+    def test_retirement_clears_unsent_create_reservations(self):
+        for during_save in (True, False):
+            with self.subTest(during_save=during_save):
+                gce = FakeGce()
+                stopping = Event()
+                pending = {}
+                saved = []
+
+                def save(reservations):
+                    saved.append(reservations.copy())
+                    if during_save:
+                        stopping.set()
+
+                class StopBeforeStartingCreate(ImmediateExecutor):
+                    def submit(self, function, *args, **kwargs):
+                        if during_save:
+                            raise AssertionError("should recheck the stop event after saving")
+                        stopping.set()
+                        return super().submit(function, *args, **kwargs)
+
+                with patch.object(manager, "ThreadPoolExecutor", return_value=StopBeforeStartingCreate()):
+                    manager.reconcile(gce, 1, {}, lambda _: None, stopping.is_set,
+                                      pending_creates=pending, save_creates=save)
+                self.assertEqual([set(reservations) for reservations in saved], [{1}, set()])
+                self.assertFalse(pending)
+                self.assertEqual(gce.actions, [])
 
 
 class LifecycleCheck(unittest.TestCase):
@@ -288,18 +317,23 @@ class LifecycleCheck(unittest.TestCase):
         with TemporaryDirectory() as folder:
             state = Path(folder) / "fleet.json"
             args = ["n4a-manager", "--state", str(state)]
-            with patch.object(manager, "Gce", return_value=gce), patch.object(manager, "watch") as watch:
+            with patch.object(manager, "Gce", return_value=gce), \
+                    patch.object(manager, "watch", return_value=None) as watch:
                 with patch.object(sys, "argv", args + ["up", "--project", "fake-project"]):
                     self.assertEqual(manager.main(), 0)
                 config, pending = manager.read_state(state)
                 self.assertEqual(config.count, 6)
+                self.assertEqual(config.pool, "axion")
                 self.assertEqual(pending, {})
                 self.assertEqual(watch.call_args.args, (gce, config))
                 self.assertEqual(watch.call_args.kwargs["known"], {})
                 self.assertEqual(watch.call_args.kwargs["pending_creates"], {})
-                # Legacy state without the create reservation field still loads.
+                # Legacy state without reservations or release fields still loads.
                 legacy = json.loads(state.read_text())
                 del legacy["pending_creates"]
+                del legacy["down_after_release"]
+                del legacy["retiring"]
+                del legacy["released_workers"]
                 state.write_text(json.dumps(legacy))
                 with patch.object(sys, "argv", args + ["watch"]):
                     self.assertEqual(manager.main(), 0)
@@ -310,6 +344,101 @@ class LifecycleCheck(unittest.TestCase):
                     self.assertEqual(manager.main(), 0)
             self.assertEqual(gce.actions, [("delete", original.name, False)])
             self.assertFalse(state.exists())
+
+    def test_eager_release_is_persisted_before_retirement_and_resumed_after_error(self):
+        original = Instance("example", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        release = manager.ReleasedWorker(original.name, original.zone, original.address, 1, None)
+        gce = FakeGce([original])
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "fleet.json"
+            args = ["n4a-manager", "--state", str(state)]
+            now = 0
+            interrupted = False
+
+            def advance(seconds):
+                nonlocal now, interrupted
+                now += seconds
+                if interrupted:
+                    interrupted = False
+                    raise KeyboardInterrupt
+                self.assertLess(now, manager.RETRY_SECONDS)
+
+            def discover(_gce, _count, _unhealthy, publish, *_args):
+                publish({1: original})
+
+            def first_delete(instance, *, released_address):
+                nonlocal interrupted
+                config, pending = manager.read_state(state)
+                self.assertTrue(config.down_after_release)
+                self.assertTrue(config.retiring)
+                self.assertEqual(config.released_workers, (release,))
+                self.assertEqual(pending, {})
+                self.assertEqual(instance, original)
+                self.assertEqual(released_address, release.address)
+                interrupted = True
+                raise GceError("simulated delete interruption")
+
+            clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+            with patch.object(manager, "Gce", return_value=gce) as create_gce, \
+                    patch.object(manager, "time", clock), \
+                    patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                    patch.object(manager, "reconcile", side_effect=discover) as maintain, \
+                    patch.object(manager, "probe_and_renew", return_value=(True, manager.DELETE_READY)) as probe, \
+                    patch.object(manager, "withdraw", return_value=True) as withdraw:
+                with patch.object(gce, "delete", side_effect=first_delete), \
+                        patch.object(sys, "argv", args + ["up", "--project", "fake", "-n", "1",
+                                                          "--down-after-release", "--pool", "example"]):
+                    with self.assertLogs(manager.LOG, "INFO") as logs:
+                        self.assertEqual(manager.main(), 0)
+                config, _ = manager.read_state(state)
+                self.assertEqual(config.pool, "example")
+                self.assertIn(f"Use --pool {config.pool} on the factoring host.", "\n".join(logs.output))
+                self.assertTrue(create_gce.call_args.kwargs["down_after_release"])
+                with patch.object(sys, "argv", args + ["watch"]):
+                    self.assertEqual(manager.main(), 0)
+                maintain.assert_called_once()
+                probe.assert_called_once()
+                self.assertEqual([call.args[1] for call in withdraw.call_args_list], [release, release])
+            self.assertEqual(gce.actions, [("delete", original.name, False)])
+            self.assertFalse(state.exists())
+
+    def test_eager_release_uses_the_requested_pool_name(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "fleet.json"
+            args = ["n4a-manager", "--state", str(state), "up", "--project", "fake"]
+            with patch.object(manager, "Gce"), patch.object(manager, "watch", return_value=None), \
+                    patch.object(sys, "argv", args + ["--pool", "a" * 127, "--down-after-release"]):
+                self.assertEqual(manager.main(), 0)
+                config, _ = manager.read_state(state)
+                self.assertEqual(config.pool, "a" * 127)
+
+    def test_automatic_retirement_never_deletes_a_generation_appearing_after_approval(self):
+        original = Instance("old", ZONES[0], "RUNNING", "192.0.2.1", 1, "aa" * 6)
+        replacement = Instance("new", ZONES[0], "RUNNING", original.address, 1, "bb" * 6)
+        release = manager.ReleasedWorker(original.name, original.zone, original.address, 1,
+                                             original.generation)
+        gce = FakeGce([replacement])
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "fleet.json"
+            state.touch()
+            args = (gce, 1, {1: release}, {}, None, lambda _: None, lambda: False)
+            with patch.object(gce, "instances", return_value=[original, replacement]), \
+                    self.assertRaisesRegex(GceError, "unexpected VM ownership"):
+                manager.retire_released(*args)
+            self.assertFalse(manager.retire_released(*args))
+            self.assertEqual(gce.actions, [])
+            manager.down(gce, state)
+            self.assertEqual(gce.actions, [("delete", replacement.name, False)])
+            self.assertFalse(state.exists())
+
+    def test_autodelete_rechecks_the_released_address_at_describe(self):
+        gce = Gce("fake", "snap", "worker", "check")
+        old = Instance("worker", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        moved = Instance(old.name, old.zone, old.status, "192.0.2.2", old.slot)
+        with patch.object(gce, "_ensure_owned", return_value=moved), \
+                patch.object(gce, "_gcloud") as cloud, self.assertRaisesRegex(GceError, "changed address"):
+            gce.delete(old, released_address=old.address)
+        cloud.assert_not_called()
 
     def test_down_attempts_all_deletes_concurrently_and_checks_remaining_vms(self):
         workers = [Instance(f"vm-{slot}", zone, "RUNNING", f"192.0.2.{slot}", slot)
@@ -350,13 +479,13 @@ class LifecycleCheck(unittest.TestCase):
     def test_watch_lists_only_after_three_consecutive_probe_failures(self):
         vm = Instance("existing", ZONES[0], "RUNNING", "192.0.2.1", 1)
         gce = FakeGce([vm])
-        config = SimpleNamespace(count=1, coordinator="127.0.0.1:8013", pool="axion", run_id="check")
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013", "axion")
         misses = []
         inventory_misses = []
         now = 0
         brief_drop = False
 
-        def probe(instance, settings):
+        def probe(instance, settings, _stop_renewing):
             nonlocal brief_drop
             if now < 600:
                 if now < 180 or brief_drop:
@@ -383,6 +512,199 @@ class LifecycleCheck(unittest.TestCase):
         self.assertEqual(inventory_misses, [0, 4])
         self.assertEqual(gce.actions, [("restart", vm.name)])
 
+    def test_eager_watch_retires_a_confirmed_worker_while_another_is_active(self):
+        workers = {slot: Instance(f"vm-{slot}", ZONES[0], "RUNNING", f"192.0.2.{slot}", slot)
+                   for slot in (1, 2)}
+        gce = FakeGce(workers.values())
+        config = manager.Config("fake", "snap", "worker", "check", 2, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        probes = []
+        now = 0
+
+        def probe(instance, settings, stop_renewing):
+            probes.append((now, instance.slot, stop_renewing()))
+            if instance.slot == 2 and now >= manager.PROBE_SECONDS:
+                self.assertNotIn(1, gce.workers)
+            return True, manager.DELETE_READY if instance.slot == 1 or now >= manager.PROBE_SECONDS else False
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now, 2 * manager.PROBE_SECONDS)
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+        saved = []
+        withdrawn = []
+
+        def withdraw(settings, worker):
+            self.assertIn(worker, saved[-1])
+            withdrawn.append(worker)
+            return len(withdrawn) > 1
+
+        with patch.object(manager, "time", clock), \
+                patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                patch.object(manager, "probe_and_renew", probe), patch.object(manager, "withdraw", withdraw):
+            complete = manager.watch(gce, config, known=workers, save_releases=saved.append)
+        self.assertEqual([len(state) for state in saved], [1, 2])
+        self.assertTrue(complete)
+        self.assertEqual(tuple(withdrawn), (saved[0][0], *saved[-1]))
+        self.assertEqual(probes, [(0, 1, False), (0, 2, False), (manager.PROBE_SECONDS, 2, True)])
+        self.assertEqual(gce.actions, [("delete", "vm-1", False), ("delete", "vm-2", False)])
+
+    def test_first_release_stops_capacity_repairs_and_waits_for_pending_reconciliation(self):
+        first = Instance("first", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        second = Instance("second", ZONES[1], "RUNNING", "192.0.2.2", 2)
+        gce = FakeGce([first, second])
+        config = manager.Config("fake", "snap", "worker", "check", 3, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        now = 0
+        saved = []
+        pending = Future()
+        cancellations = []
+
+        class DelayedCapacityRepair(ImmediateExecutor):
+            def submit(self, function, *args, **kwargs):
+                if function is manager.reconcile:
+                    if cancellations:
+                        raise AssertionError("should stop submitting capacity work after release")
+                    cancellations.append(args[4])
+                    return pending
+                return super().submit(function, *args, **kwargs)
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            if saved and not pending.done():
+                self.assertTrue(cancellations[0]())
+                self.assertEqual(gce.actions, [])
+                pending.set_result(None)
+            if now > manager.RETRY_SECONDS:
+                raise KeyboardInterrupt
+
+        def probe(instance, _settings, _stop_renewing):
+            if instance.slot == 1 and now >= manager.PROBE_SECONDS:
+                return True, manager.DELETE_READY
+            return True, True  # A coordinator stall normally schedules repair.
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+        with patch.object(manager, "time", clock), \
+                patch.object(manager, "ThreadPoolExecutor", return_value=DelayedCapacityRepair()), \
+                patch.object(manager, "probe_and_renew", probe), \
+                patch.object(manager, "withdraw", return_value=True):
+            self.assertIsNone(manager.watch(gce, config, known=gce.workers.copy(),
+                                            save_releases=saved.append))
+        self.assertEqual([worker.name for worker in saved[0]], [first.name])
+        self.assertEqual(gce.actions, [("delete", first.name, False)])
+        self.assertEqual(gce.workers, {2: second})
+
+    def test_retirement_survives_invalidation_of_its_last_approval(self):
+        active = Instance("active", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        old = manager.ReleasedWorker("old", active.zone, active.address, active.slot, "aa" * 6)
+        gce = FakeGce([active])
+        config = manager.Config("fake", "snap", "worker", "check", 2, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True, retiring=True, released_workers=(old,))
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            if now > 2 * manager.RETRY_SECONDS:
+                raise KeyboardInterrupt
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "fleet.json"
+            manager.write_state(state, config, {})
+            args = ["n4a-manager", "--state", str(state), "watch"]
+            with patch.object(sys, "argv", args), patch.object(manager, "Gce", return_value=gce), \
+                    patch.object(manager, "time", clock), \
+                    patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                    patch.object(manager, "withdraw", return_value=True), \
+                    patch.object(manager, "probe_and_renew", return_value=(True, False)), \
+                    patch.object(gce, "instances", wraps=gce.instances) as inventory:
+                self.assertEqual(manager.main(), 0)
+            recovered, _ = manager.read_state(state)
+            self.assertTrue(recovered.retiring)
+            self.assertEqual(recovered.released_workers, ())
+        self.assertEqual(gce.actions, [])
+        inventory.assert_called_once()
+
+    def test_retirement_keeps_state_for_pending_create_after_final_delete(self):
+        worker = Instance("worker", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        released = manager.ReleasedWorker(worker.name, worker.zone, worker.address, 1, None)
+        pending_create = CreateAttempt(ZONES[1], "aa" * 6)
+        config = manager.Config("fake", "snap", "worker", "check", 2, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True, retiring=True,
+                                released_workers=(released,))
+        gce = FakeGce([worker])
+        clock = SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None)
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "fleet.json"
+            manager.write_state(state, config, {2: pending_create})
+            args = ["n4a-manager", "--state", str(state), "watch"]
+            with patch.object(sys, "argv", args), patch.object(manager, "Gce", return_value=gce), \
+                    patch.object(manager, "time", clock), \
+                    patch.object(clock, "sleep", side_effect=KeyboardInterrupt), \
+                    patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                    patch.object(manager, "withdraw", return_value=True):
+                self.assertEqual(manager.main(), 0)
+            self.assertEqual(manager.read_state(state), (config, {2: pending_create}))
+        self.assertEqual(gce.actions, [("delete", worker.name, False)])
+
+    def test_eager_watch_invalidates_release_if_inventory_has_a_replacement(self):
+        old = Instance("old", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        replacement = Instance("replacement", ZONES[0], "RUNNING", old.address, 1)
+        gce = FakeGce([replacement])
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            if now > 2 * manager.PROBE_SECONDS:
+                raise KeyboardInterrupt
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+        with patch.object(manager, "time", clock), \
+                patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                patch.object(manager, "withdraw", return_value=True), \
+                patch.object(manager, "probe_and_renew", side_effect=lambda vm, cfg, stopped: (True, (
+                    manager.DELETE_READY if vm == old else False))) as probe:
+            self.assertIsNone(manager.watch(gce, config, known={1: old}))
+        self.assertEqual([call.args[0].name for call in probe.call_args_list],
+                         [old.name, replacement.name, replacement.name])
+        self.assertEqual(gce.actions, [])
+
+    def test_eager_watch_recovers_observed_release_after_restart_without_vm_endpoint(self):
+        released = manager.ReleasedWorker("slot-1", ZONES[0], "192.0.2.1", 1, "aa" * 6)
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013", "axion-check",
+                                down_after_release=True, retiring=True, released_workers=(released,))
+        stopped = Instance(released.name, released.zone, "TERMINATED", None, released.slot, released.generation)
+        for workers in ([], [stopped]):
+            with self.subTest(workers=workers), TemporaryDirectory() as folder:
+                state = Path(folder) / "fleet.json"
+                manager.write_state(state, config, {})
+                recovered, _ = manager.read_state(state)
+                gce = FakeGce(workers)
+                now = 0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+                    self.assertLess(now, 2 * manager.PROBE_SECONDS)
+
+                clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+                with patch.object(manager, "time", clock), \
+                        patch.object(manager, "ThreadPoolExecutor", return_value=ImmediateExecutor()), \
+                        patch.object(manager, "withdraw", return_value=True) as withdraw, \
+                        patch.object(manager, "probe_and_renew") as renew:
+                    complete = manager.watch(gce, recovered)
+                self.assertTrue(complete)
+                withdraw.assert_called_once_with(recovered, released)
+                renew.assert_not_called()
+                self.assertEqual(gce.actions, [("delete", released.name, False)] if workers else [])
+
     def test_watch_repairs_first_stall_and_retries_failed_steps(self):
         for failure, restart_times, clear_times in (
                 (None, [0], [0]),
@@ -391,7 +713,7 @@ class LifecycleCheck(unittest.TestCase):
             with self.subTest(failure=failure):
                 vm = Instance("existing", ZONES[0], "RUNNING", "192.0.2.1", 1)
                 gce = FakeGce([vm])
-                config = SimpleNamespace(count=1, coordinator="127.0.0.1:8013", pool="axion", run_id="check")
+                config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013", "axion")
                 now = 0
                 restarts, clears, inventories = [], [], []
                 confirmed = False
@@ -402,7 +724,7 @@ class LifecycleCheck(unittest.TestCase):
                         raise KeyboardInterrupt
                     now += seconds
 
-                def probe(instance, settings):
+                def probe(instance, settings, _stop_renewing):
                     # The port stays open. A directory outage must not erase a known stall.
                     return True, True if now == 0 else None
 
@@ -441,7 +763,7 @@ class LifecycleCheck(unittest.TestCase):
         old = Instance("existing", ZONES[0], "RUNNING", "192.0.2.1", 1)
         current = Instance(old.name, old.zone, old.status, "192.0.2.2", old.slot)
         gce = FakeGce([old])
-        config = SimpleNamespace(count=1, coordinator="127.0.0.1:8013", pool="axion", run_id="check")
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013", "axion")
         now = 0
         inventories, clears = [], []
 
@@ -459,7 +781,7 @@ class LifecycleCheck(unittest.TestCase):
             clears.append(address)
             raise OSError("coordinator unavailable")
 
-        def probe(instance, settings):
+        def probe(instance, settings, _stop_renewing):
             return True, instance.address == old.address
 
         clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
@@ -482,6 +804,11 @@ class GceCreateCheck(unittest.TestCase):
         self.insert = dict(name="operation-create", operationType="insert", targetLink=self.target,
                            targetId="123456789", status="PENDING")
         self.vm = Instance(self.name, self.attempt.zone, "RUNNING", "192.0.2.1", 12, self.attempt.generation)
+
+    def test_managed_eager_release_is_configured_in_worker_startup(self):
+        managed = Gce("test-project", "snap", "worker", "managed", down_after_release=True)
+        self.assertNotIn("--eager-release", self.gce._startup_script())
+        self.assertIn('-t "$THREADS" --eager-release-managed\n', managed._startup_script())
 
     def test_gcloud_disables_partial_inventories_and_create_batching(self):
         result = SimpleNamespace(returncode=0, stdout="[]")
@@ -576,11 +903,56 @@ class CoordinatorCheck(unittest.TestCase):
         worker = self.FakeConnection()
         registry = self.FakeConnection(self.frame(24))
         vm = Instance("existing", ZONES[0], "RUNNING", "192.0.2.1", 1)
-        config = SimpleNamespace(coordinator="127.0.0.1:8013", pool="axion", run_id="check")
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013", "axion")
         with patch.object(manager.socket, "create_connection", side_effect=[worker, registry]) as connect:
             self.assertEqual(manager.probe_and_renew(vm, config), (True, True))
         self.assertEqual(connect.call_args_list[0].args[0], ("192.0.2.1", 8012))
         self.assertEqual(connect.call_args_list[1].args[0], ("127.0.0.1", 8013))
+
+    def test_eager_status_requires_exact_worker_identity(self):
+        vm = Instance("exact-generation", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        for kind, payload, expected in (
+                (manager.DELETE_READY, b"exact-generation", (True, manager.DELETE_READY)),
+                (manager.DELETE_READY, b"replaced-generation", (False, None)),
+                (manager.WORKER_ACTIVE, b"replaced-generation", (False, None)),
+                (manager.WORKER_ACTIVE, b"", (False, None))):
+            with self.subTest(kind=kind, payload=payload):
+                worker = self.FakeConnection(self.frame(kind, payload))
+                with patch.object(manager.socket, "create_connection", return_value=worker) as connect:
+                    self.assertEqual(manager.probe_and_renew(vm, config), expected)
+                connect.assert_called_once_with(("192.0.2.1", 8012), timeout=2)
+                self.assertEqual(worker.request, self.frame(manager.WORKER_STATUS))
+        with patch.object(manager.socket, "create_connection", side_effect=OSError("worker is offline")):
+            self.assertEqual(manager.probe_and_renew(vm, config), (False, None))
+
+    def test_active_eager_worker_uses_normal_managed_registration_and_withdrawal(self):
+        vm = Instance("exact-generation", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        worker = self.FakeConnection(self.frame(manager.WORKER_ACTIVE, b"exact-generation"))
+        registration = self.FakeConnection(self.frame(18))
+        withdrawal = self.FakeConnection(self.frame(18))
+        approved = manager.ReleasedWorker(vm.name, vm.zone, vm.address, vm.slot, None)
+        with patch.object(manager.socket, "create_connection", side_effect=[worker, registration, withdrawal]):
+            self.assertEqual(manager.probe_and_renew(vm, config), (True, False))
+            self.assertTrue(manager.withdraw(config, approved))
+        endpoint = b"192.0.2.1:8012"
+        body = b"\x0baxion-check\x10exact-generation" + struct.pack("!I", len(endpoint)) + endpoint
+        self.assertEqual(registration.request, self.frame(23, body))
+        self.assertEqual(withdrawal.request, self.frame(40, body))
+
+    def test_retiring_probe_checks_status_without_renewing(self):
+        vm = Instance("exact-generation", ZONES[0], "RUNNING", "192.0.2.1", 1)
+        config = manager.Config("fake", "snap", "worker", "check", 1, "127.0.0.1:8013",
+                                "axion-check", down_after_release=True)
+        for status, expected in ((manager.WORKER_ACTIVE, None), (manager.DELETE_READY, manager.DELETE_READY)):
+            worker = self.FakeConnection(self.frame(status, b"exact-generation"))
+            with patch.object(manager.socket, "create_connection", return_value=worker) as connect:
+                self.assertEqual(manager.probe_and_renew(vm, config, lambda: True), (True, expected))
+            connect.assert_called_once_with(("192.0.2.1", 8012), timeout=2)
+            self.assertEqual(worker.request, self.frame(manager.WORKER_STATUS))
 
     def test_renew_falls_back_on_legacy_error(self):
         old = self.FakeConnection(self.frame(14, b"invalid registry request"))

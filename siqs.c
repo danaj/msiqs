@@ -1419,8 +1419,12 @@ typedef struct siqs_ctx_t {
 static int ds_collect_relations(siqs_ctx_t *, siqs_poly_t *, uint32_t,
                                 uint32_t *, uint64_t *, uint64_t *);
 static void ds_host_finish_collection(siqs_ctx_t *, uint64_t *, uint64_t *);
+static int ds_host_eager_drain(const siqs_ctx_t *);
 static void ds_host_end_attempt(ds_host *);
 static void ds_host_checkpoint(siqs_ctx_t *);
+static uint64_t *ds_host_lanczos(siqs_ctx_t *, unsigned long, unsigned long,
+                                 const la_col_t *, uint64_t, uint64_t *, int,
+                                 la_lanczos_stats_t *, uint64_t *);
 #endif
 
 static void siqs_tlp_flush(siqs_ctx_t *);
@@ -6149,6 +6153,9 @@ static int siqs_solve(siqs_ctx_t *ctx) {
   int dense_selected, dense_result = 0, dense_tested = 0;
   int journal_solve = 0;
   int report_solve;
+#ifdef DMSIQS
+  int release_workers = ds_host_eager_drain(ctx);
+#endif
   siqs_solve_report_t report = {0};
   uint64_t started;
 #ifdef SIQS_TIMING
@@ -6284,13 +6291,25 @@ static int siqs_solve(siqs_ctx_t *ctx) {
 #ifdef SIQS_TIMING
       timing_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS ? siqs_timing_now() : 0;
 #endif
-      if (report_solve) {
+      if (report_solve
+#ifdef DMSIQS
+          || release_workers
+#endif
+          ) {
         la_lanczos_stats_t stats;
-        started = siqs_solve_clock(ctx, journal_solve);
-        nullrows = la_block_lanczos_report(nrows, 0, ncols, columns, seed, &mask,
-                                           block_attempt != 0, ctx->verbose,
-                                           ctx->nthreads, &stats);
-        report.solver_us = siqs_solve_elapsed(ctx, journal_solve, started);
+#ifdef DMSIQS
+        if (release_workers)
+          nullrows = ds_host_lanczos(ctx, nrows, ncols, columns, seed, &mask,
+                                     block_attempt != 0, &stats, &report.solver_us);
+        else
+#endif
+        {
+          started = siqs_solve_clock(ctx, journal_solve);
+          nullrows = la_block_lanczos_report(nrows, 0, ncols, columns, seed, &mask,
+                                             block_attempt != 0, ctx->verbose,
+                                             ctx->nthreads, &stats);
+          report.solver_us = siqs_solve_elapsed(ctx, journal_solve, started);
+        }
         report.method = block_attempt == 0 ? SIQS_SOLVE_LANCZOS : SIQS_SOLVE_LANCZOS_WIDE;
         report.threads = stats.threads;
         report.attempts = stats.attempts;

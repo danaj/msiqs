@@ -2,7 +2,7 @@
 """Exercise dmsiqs leases, framing, 3LP factorization, and journal recovery."""
 
 import argparse
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 import errno
 import json
 import os
@@ -36,6 +36,7 @@ RELATIONS_CPU = 21
 REPORT_STALL, REGISTER_MANAGED, STALLED, REPAIRED = 22, 23, 24, 25
 CLAIM_SETUP, NEED_FACTOR_BASE = 26, 27
 BULK_ATTACH = 28
+WITHDRAW_MANAGED = 40
 CHECKPOINT_CLAIM = b"\x01"
 CHECKPOINT_RSS_CLAIM = b"\x03"
 SPLIT_CLAIM = b"\x27"
@@ -103,13 +104,16 @@ def stop(process):
 
 @contextmanager
 def worker(executable, name, threads, *, log=None, registry=None, pool="default",
-           bind=None, external=None, verbose=False):
+           bind=None, external=None, verbose=False, args=(), cwd=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     endpoint = ("127.0.0.1", port)
-    with nullcontext(log) if log is not None else tempfile.TemporaryFile(mode="w+t") as errors:
-        command = [str(executable), "--mode", "worker", "--name", name, "-t", str(threads)]
+    with ExitStack() as stack:
+        if cwd is None and "--eager-release-managed" in args:
+            cwd = stack.enter_context(tempfile.TemporaryDirectory(prefix="dmsiqs-managed-worker-"))
+        errors = log if log is not None else stack.enter_context(tempfile.TemporaryFile(mode="w+t"))
+        command = [str(Path(executable).resolve()), "--mode", "worker", "--name", name, "-t", str(threads), *args]
         if verbose:
             command.append("-vvv")
         command.extend(("--port", str(port)) if bind is None else ("--bind", f"{bind}:{port}"))
@@ -121,7 +125,7 @@ def worker(executable, name, threads, *, log=None, registry=None, pool="default"
                 command.extend(("--coord", registry))
                 if external is not None:
                     command.extend(("--external", external))
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors)
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, cwd=cwd)
         try:
             yield endpoint, process
         except Exception:
@@ -542,6 +546,42 @@ def registry_request(registry, kind, pool, *, name=None, endpoint=None):
     with socket.create_connection((host.strip("[]"), int(port)), timeout=5) as sock:
         send(sock, kind, body)
         return receive(sock)
+
+
+def registry_listing(*endpoints):
+    return (LISTED, struct.pack("!I", len(endpoints)) + b"".join(
+        struct.pack("!I", len(endpoint)) + endpoint.encode("ascii") for endpoint in sorted(endpoints)))
+
+
+def check_managed_withdrawal():
+    first, moved = "127.0.0.1:5001", "127.0.0.1:5002"
+    with coordinator() as (registry, _):
+        def request(kind, name=None, endpoint=None, pool="fleet"):
+            return registry_request(registry, kind, pool, name=name, endpoint=endpoint)
+
+        accepted = (REGISTERED, b"")
+        assert request(REGISTER_MANAGED, "worker", first) == accepted
+        assert request(REGISTER_MANAGED, "worker", moved) == accepted
+        assert request(WITHDRAW_MANAGED, "worker", first)[0] == ERROR
+        assert request(WITHDRAW_MANAGED, "worker", "invalid")[0] == ERROR
+        host, port = registry.rsplit(":", 1)
+        identity = b"\x05fleet\x06worker" + struct.pack("!I", len(moved)) + moved.encode("ascii")
+        for malformed in (identity[:-1], identity + b"extra"):
+            with socket.create_connection((host, int(port)), timeout=5) as peer:
+                send(peer, WITHDRAW_MANAGED, malformed)
+                assert receive(peer)[0] == ERROR
+        assert request(LIST) == registry_listing(moved)
+        assert request(REGISTER, "ordinary", first) == accepted
+        assert request(WITHDRAW_MANAGED, "ordinary", first)[0] == ERROR
+        assert request(REGISTER_MANAGED, "replacement", moved) == accepted
+        assert request(REGISTER_MANAGED, "worker", moved, "other") == accepted
+        assert request(WITHDRAW_MANAGED, "worker", moved) == accepted
+        assert request(WITHDRAW_MANAGED, "worker", moved) == accepted
+        assert request(LIST) == registry_listing(first, moved)
+        assert request(LIST, pool="other") == registry_listing(moved)
+        assert request(WITHDRAW_MANAGED, "replacement", moved) == accepted
+        assert request(LIST) == registry_listing(first)
+    print("PASS coordinator: idempotent exact withdrawal preserves moved, ordinary and unrelated workers")
 
 
 def wait_for_listing(registry, pool, listing):
@@ -1474,6 +1514,7 @@ def main():
     check_compact_setup(executable)
     check_coordinator_bind()
     check_registration(executable)
+    check_managed_withdrawal()
     check_registry_lifecycle()
     check_discovery(executable)
     check_reconnect(executable)

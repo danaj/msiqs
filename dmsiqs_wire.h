@@ -28,8 +28,17 @@ enum ds_type {
   DS_REG_REGISTER, DS_REG_REGISTERED, DS_REG_LIST, DS_REG_LISTED,
   DS_RELATIONS_CPU, DS_REG_REPORT_STALL, DS_REG_REGISTER_MANAGED,
   DS_REG_STALLED, DS_REG_REPAIRED, DS_CLAIM_SETUP, DS_NEED_FACTOR_BASE,
-  DS_BULK_ATTACH
+  DS_BULK_ATTACH,
+  DS_RELEASE = 35, DS_RELEASED, DS_WORKER_STATUS, DS_DELETE_READY, DS_WORKER_ACTIVE,
+  DS_REG_WITHDRAW_MANAGED
 };
+enum ds_eager_release {
+  DS_EAGER_RELEASE_NONE, DS_EAGER_RELEASE_REUSABLE, DS_EAGER_RELEASE_MANAGED
+};
+/* An eager worker appends a one-byte request (value 1) to DS_GRANTED.
+ * After a drained job and its DS_ENDED, the host may send DS_RELEASE.
+ * An unclaimed status request reports DS_WORKER_ACTIVE or DS_DELETE_READY
+ * with the exact managed worker name. Unmanaged DS_WORKER_ACTIVE is empty. */
 /* DS_CLAIM_SETUP combines a one-byte claim with compact setup.
  * Its DS_READY adds the live thread count after the assignment credit.
  * DS_NEED_FACTOR_BASE requests the original DS_SETUP on the same lease. */

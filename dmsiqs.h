@@ -35,7 +35,7 @@ mpz_t *dmsiqs_factor(ds_host *, const mpz_t, uint32_t *, uint32_t,
                      int, uint32_t, uint32_t, siqs_journal_t *);
 void dmsiqs_close(ds_host *, siqs_journal_t *, int);
 int dmsiqs_worker(const char *, const char *, uint32_t, const char *,
-                  const char *, const char *, const char *, int);
+                  const char *, const char *, const char *, int, unsigned);
 int dmsiqs_local_start(ds_local_worker *, uint32_t, int);
 void dmsiqs_local_stop(ds_local_worker *);
 

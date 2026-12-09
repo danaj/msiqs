@@ -343,14 +343,14 @@ void dmsiqs_close(ds_host *host, siqs_journal_t *journal, int verbose) {
 
 int dmsiqs_worker(const char *address, const char *port, uint32_t threads,
                   const char *name, const char *coordinator, const char *pool,
-                  const char *advertise, int verbose) {
+                  const char *advertise, int verbose, unsigned eager_release) {
   int listener = ds_listen(address, port);
   if (listener < 0) {
     fprintf(stderr, "dmsiqs: could not listen on %s:%s\n", address, port);
     return 1;
   }
   return ds_worker_server(listener, -1, address, port, threads, name, coordinator,
-                          pool, advertise, verbose);
+                          pool, advertise, verbose, eager_release);
 }
 
 void dmsiqs_local_stop(ds_local_worker *worker) {
@@ -403,7 +403,7 @@ int dmsiqs_local_start(ds_local_worker *worker, uint32_t threads, int verbose) {
     /* On Ctrl-C, exit when the host closes its control socket. */
     if (signal(SIGINT, SIG_IGN) == SIG_ERR) _exit(1);
     _exit(ds_worker_server(listener, control[1], address, port, threads, "local",
-                           NULL, NULL, NULL, verbose));
+                           NULL, NULL, NULL, verbose, DS_EAGER_RELEASE_NONE));
   }
   close(control[1]);
   close(listener);

@@ -50,7 +50,7 @@ static void print_usage(FILE *stream, const char *program) {
           "           [--worker-stall SECONDS] [--worker-report SECONDS]\n"
           "           [--single-connection|--split-connection] [INTEGER]\n"
           "       %s --mode worker [--bind ADDRESS[:PORT]] [--name NAME] [-t N]\n"
-          "           [--coord ADDRESS[:PORT] [--external ADDRESS[:PORT]] [--pool NAME]]\n"
+          "           [--coord ADDRESS[:PORT] [--external ADDRESS[:PORT]] [--pool NAME]] [--eager-release]\n"
           "Host mode requires --worker, --coord, or --local. Worker addresses default to port " DS_WORKER_PORT ".\n"
           "Coordinator addresses default to port " DS_COORDINATOR_PORT ".\n"
           "Host -t sets solver threads. Worker -t sets sieve threads. Both default to 1.\n"

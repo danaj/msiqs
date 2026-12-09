@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../dmsiqs_registry.h"
 #include "../dmsiqs_wire.h"
 #include "../lanczos.h"
 
@@ -33,6 +34,28 @@ typedef struct {
 static _Thread_local retry_fixture *retry_test;
 static _Thread_local const ds_worker_report *deadline_report;
 
+typedef struct {
+  pthread_mutex_t mutex;
+  int solver_started, release_sent;
+  ds_worker_report *report;
+  ds_peer *control, *bulk;
+  ds_buf tail;
+} release_fixture;
+
+static release_fixture *release_test;
+
+static void wait_for_release_flag(release_fixture *fixture, const int *flag) {
+  double deadline = ds_now() + 5.0;
+  for (;;) {
+    pthread_mutex_lock(&fixture->mutex);
+    int ready = *flag;
+    pthread_mutex_unlock(&fixture->mutex);
+    if (ready) return;
+    assert(ds_now() < deadline);
+    ds_host_idle();
+  }
+}
+
 static double test_ds_now(void) {
   /* Let one frame be imported before the deadline expires. */
   if (deadline_report != NULL) return deadline_report->received == 0 ? 1.0 : 3.0;
@@ -43,6 +66,16 @@ static uint64_t *retry_lanczos(unsigned long rows, unsigned long dense_rows,
                                unsigned long cols, const la_col_t *entries,
                                uint64_t seed, uint64_t *mask, int retain_all_rows,
                                int verbose, uint32_t threads, la_lanczos_stats_t *stats) {
+  if (release_test != NULL) {
+    release_fixture *fixture = release_test;
+    pthread_mutex_lock(&fixture->mutex);
+    fixture->solver_started = 1;
+    pthread_mutex_unlock(&fixture->mutex);
+    wait_for_release_flag(fixture, &fixture->release_sent);
+    *mask = 0;
+    *stats = (la_lanczos_stats_t){.threads = threads, .attempts = 1};
+    return NULL;
+  }
   if (retry_test != NULL) {
     ds_host_state *host = retry_test->host;
     size_t i;
@@ -388,6 +421,100 @@ static void check_partial_batch_storage(ds_collection *collection, ds_remote *re
   mpz_clear(y);
 }
 
+static void *release_worker_main(void *argument) {
+  release_fixture *fixture = argument;
+  ds_frame frame = {0};
+  ds_buf body = {0};
+  assert(ds_peer_recv(fixture->control, &frame, 5000) == 1 && frame.type == DS_PAUSE);
+  ds_frame_clear(&frame);
+  wait_for_release_flag(fixture, &fixture->solver_started);
+  ds_put_u64(&body, 1);
+  ds_put_u32(&body, 5);
+  assert(ds_peer_send(fixture->control, DS_DONE, &body));
+  body.size = 0;
+  ds_put_u64(&body, 1);
+  assert(ds_peer_send(fixture->control, DS_PAUSED, &body));
+  assert(ds_peer_send(fixture->bulk, DS_RELATIONS_CPU, &fixture->tail));
+  assert(ds_peer_recv(fixture->control, &frame, 5000) == 1 && frame.type == DS_END);
+  ds_frame_clear(&frame);
+  body.size = 0;
+  ds_put_u64(&body, 20);
+  ds_put_u64(&body, 6);
+  ds_put_u64(&body, 3U * 1024U * 1024U);
+  assert(ds_peer_send(fixture->control, DS_ENDED, &body));
+  assert(ds_peer_flush(fixture->control, 5000));
+  assert(ds_peer_recv(fixture->control, &frame, 5000) == 1 && frame.type == DS_RELEASE && frame.size == 0);
+  ds_frame_clear(&frame);
+  pthread_mutex_lock(&fixture->mutex);
+  assert(fixture->solver_started && !fixture->release_sent);
+  fixture->release_sent = 1;
+  pthread_mutex_unlock(&fixture->mutex);
+  assert(ds_peer_send(fixture->control, DS_RELEASED, NULL));
+  assert(ds_peer_flush(fixture->control, 5000));
+  ds_buf_clear(&body);
+  return NULL;
+}
+
+static void check_release_during_solve(siqs_ctx_t *ctx, const la_col_t *columns,
+                                       unsigned long rows, unsigned long cols, unsigned long root) {
+  ds_host host = {0};
+  ds_host_state *state = ds_host_get(&host);
+  ds_remote *remote = ds_host_add_remote(state, "fixture:8012");
+  uint64_t families = 0, polynomials = 0, mask = 0, elapsed_us = 0;
+  uint32_t before = siqs_relation_count(ctx);
+  ds_collection collection = {ctx, state, &families, &polynomials, NULL};
+  release_fixture fixture = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+  la_lanczos_stats_t stats = {0};
+  pthread_t worker;
+  int control[2], bulk[2];
+
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, bulk) == 0);
+  remote->peer = ds_peer_open(control[0]);
+  remote->bulk = ds_peer_open(bulk[0]);
+  fixture.control = ds_peer_open(control[1]);
+  fixture.bulk = ds_peer_open(bulk[1]);
+  assert(remote->peer != NULL && remote->bulk != NULL && fixture.control != NULL && fixture.bulk != NULL);
+  remote->link = DS_LINK_READY;
+  remote->eager_release = 1;
+  remote->claim_features = DS_CLAIM_SPLIT_TCP | DS_CLAIM_CPU_CHECKPOINTS | DS_CLAIM_PEAK_RSS;
+  remote->capacity = remote->outstanding = 1;
+  remote->tickets = siqs_malloc(sizeof(*remote->tickets));
+  remote->tickets[0] = (ds_ticket){1, 10};
+  fixture.report = remote->report = remote->reports = siqs_calloc(1, sizeof(*remote->report));
+  strcpy(fixture.report->name, "fixture-worker");
+  fixture.report->jobs = 1;
+  state->reserved = 10;
+  state->drain_families = &families;
+  state->drain_polynomials = &polynomials;
+  ctx->distributed = &host;
+  encode_triple(ctx, &fixture.tail, &root, 1);
+  ds_put_u64(&fixture.tail, 16);
+  ds_put_u64(&fixture.tail, 4);
+  release_test = &fixture;
+  assert(pthread_create(&worker, NULL, release_worker_main, &fixture) == 0);
+  state->drain_deadline = ds_host_start_pause(&collection, 0, 0);
+  assert(ds_host_lanczos(ctx, rows, cols, columns, 1, &mask, 0, &stats, &elapsed_us) == NULL);
+  assert(fixture.release_sent && state->reserved == 0);
+  assert(!ctx->factor_found && families == 1 && polynomials == 5);
+  assert(siqs_relation_count(ctx) == before + 1);
+  assert(fixture.report->peak_rss_bytes == 3U * 1024U * 1024U);
+  ds_host_finish_collection(ctx, &families, &polynomials);
+  assert(pthread_join(worker, NULL) == 0);
+  assert(remote->link == DS_LINK_DOWN && remote->peer == NULL && remote->bulk == NULL);
+  assert(fixture.report->accepted == 1 && fixture.report->polynomials == 5);
+  assert(fixture.report->timed_jobs == 1 && fixture.report->checkpointed_jobs == 0);
+  assert(fixture.report->cpu.user_us == 20 && fixture.report->cpu.system_us == 6);
+  ds_peer_close(fixture.control);
+  ds_peer_close(fixture.bulk);
+  dmsiqs_close(&host, NULL, 0);
+  release_test = NULL;
+  ctx->distributed = NULL;
+  pthread_mutex_destroy(&fixture.mutex);
+  ds_buf_clear(&fixture.tail);
+  puts("PASS early release: END and final CPU arrive during Lanczos, leaving a late relation for retry");
+}
+
 static void check_cross_worker_combination(void) {
   static const uint32_t primes[] = {2, 3, 5, 7, 11};
   const unsigned long a = 991, b = 2948, invalid[] = {991, 1};
@@ -462,6 +589,7 @@ static void check_cross_worker_combination(void) {
 
   columns = siqs_lp_combiner_matrix(&ctx, &rows, &cols);
   assert(rows == 6 && cols == 1 && columns[0].weight == 0);
+  check_release_during_solve(&ctx, columns, rows, cols, 10403 - a);
   dependencies = la_dense_nullspace(rows, cols, columns, &mask);
   assert(dependencies != NULL && mask != 0);
   assert(siqs_test_dependencies(&ctx, columns, cols, dependencies, mask));

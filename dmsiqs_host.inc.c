@@ -9,10 +9,11 @@
 #define DS_SETUP_MAX_BACKOFF_EXPONENT 4U
 #define DS_RELATION_BACKLOG_HIGH 24000U
 #define DS_RELATION_BACKLOG_LOW 12000U
+#define DS_RELEASE_ACK_SECONDS 2.0
 
 enum ds_host_link {
   DS_LINK_DOWN, DS_LINK_CLAIM, DS_LINK_LEASE, DS_LINK_SETUP,
-  DS_LINK_READY, DS_LINK_PAUSING, DS_LINK_PAUSED, DS_LINK_ENDING
+  DS_LINK_READY, DS_LINK_PAUSING, DS_LINK_PAUSED, DS_LINK_ENDING, DS_LINK_RELEASING
 };
 
 typedef struct {
@@ -50,6 +51,7 @@ typedef struct {
 
 typedef struct {
   char *endpoint;
+  int eager_release;
   ds_peer *peer, *bulk;
   enum ds_host_link link;
   double retry, deadline, progress_deadline, stall_retry;
@@ -117,6 +119,9 @@ typedef struct {
   ds_host_registry registry;
   ds_collection_summary deferred_collection;
   double drain_deadline;
+  uint64_t *drain_families, *drain_polynomials;
+  uint64_t drain_overlap_us;
+  int split_saved;
   uint64_t next_id, reserved, uncertain;
   uint32_t worker_stall_seconds, worker_report_seconds;
   unsigned char requested_features;
@@ -155,7 +160,7 @@ static ds_remote *ds_host_add_remote(ds_host_state *state, const char *endpoint)
     state->capacity = capacity;
   }
   remote = siqs_calloc(1, sizeof(*remote));
-  size = strlen(endpoint) + 1;
+  size = strlen(endpoint) + 1U;
   remote->endpoint = siqs_malloc(size);
   memcpy(remote->endpoint, endpoint, size);
   remote->connected_fd = -1;
@@ -324,6 +329,7 @@ static void ds_host_finish_credit_interval(ds_remote *remote) {
 }
 
 static void ds_host_close_peer(ds_remote *remote) {
+  remote->eager_release = 0;
   ds_host_finish_credit_interval(remote);
   if (remote->connecting) {
     /* A compact setup may have work reserved while its second socket is
@@ -498,6 +504,10 @@ static int ds_host_identify(ds_remote *remote, ds_reader *r, int verbose) {
     const unsigned char *token = ds_get_bytes(r, sizeof(remote->bulk_token));
     if (token == NULL) return 0;
     memcpy(remote->bulk_token, token, sizeof(remote->bulk_token));
+  }
+  if (r->left != 0) {
+    if (r->left != 1 || ds_get_u8(r) != 1) return 0;
+    remote->eager_release = 1;
   }
   if (!ds_reader_done(r) || identity.threads == 0 || identity.threads > PSIQS_MAX_THREADS) return 0;
   for (report = remote->reports; report != NULL; report = report->next) {
@@ -1180,28 +1190,102 @@ static void ds_host_finish_buffered_drain(ds_collection *collection, ds_remote *
     if (!ds_host_receive_bulk(collection, remote, 0)) break;
 }
 
-static void ds_host_drain(ds_collection *collection, int short_finish, double deadline) {
+static int ds_host_record_ended(ds_remote *, const ds_frame *);
+
+static void ds_host_save_split(siqs_ctx_t *ctx, ds_host_state *state) {
+  if (ctx->factor_found && !state->split_saved) {
+    sj_write_split(ctx);
+    state->split_saved = 1;
+  }
+}
+
+static int ds_host_release_step(ds_collection *collection, ds_remote *remote) {
+  if (!remote->eager_release) return 0;
+  if (remote->link == DS_LINK_PAUSED) {
+    if (!ds_peer_send(remote->peer, DS_END, NULL)) {
+      ds_host_close_peer(remote);
+      return 1;
+    }
+    remote->link = DS_LINK_ENDING;
+    remote->deadline = ds_now() + 10.0;
+    return 1;
+  }
+  if (remote->link == DS_LINK_ENDING) {
+    ds_frame frame = {0};
+    int received = ds_peer_recv(remote->peer, &frame, 0);
+    if (received == 1 && frame.size != 0 && ds_host_record_ended(remote, &frame)) {
+      /* Record final relations and CPU accounting before giving up the lease. */
+      sj_flush_checkpoint(collection->ctx, 1);
+      ds_host_save_split(collection->ctx, collection->state);
+      if (ds_peer_send(remote->peer, DS_RELEASE, NULL)) {
+        remote->link = DS_LINK_RELEASING;
+        remote->deadline = ds_now() + DS_RELEASE_ACK_SECONDS;
+      } else ds_host_close_peer(remote);
+    } else if (received != 0 || ds_now() >= remote->deadline) {
+      ds_host_close_peer(remote);
+      received = -1;
+    }
+    ds_frame_clear(&frame);
+    return received != 0;
+  }
+  if (remote->link == DS_LINK_RELEASING) {
+    ds_frame frame = {0};
+    int received = ds_peer_recv(remote->peer, &frame, 0);
+    int done = received != 0 || ds_now() >= remote->deadline;
+    if (done) {
+      if (received == 1 && frame.type == DS_RELEASED && frame.size == 0 && collection->ctx->verbose > 2) {
+        printf("# dmsiqs released worker %s (%s)\n", remote->report->name, remote->endpoint);
+        fflush(stdout);
+      }
+      ds_host_close_peer(remote);
+    }
+    ds_frame_clear(&frame);
+    return done;
+  }
+  return 0;
+}
+
+static int ds_host_has_eager_worker(const ds_host_state *state) {
+  for (size_t i = 0; i < state->count; ++i) {
+    const ds_remote *remote = state->remotes[i];
+    if (remote->eager_release && remote->link >= DS_LINK_READY) return 1;
+  }
+  return 0;
+}
+
+static int ds_host_eager_drain(const siqs_ctx_t *ctx) {
+  const ds_host_state *state = ctx->distributed != NULL ? ctx->distributed->state : NULL;
+  return state != NULL && state->drain_deadline != 0 && ds_host_has_eager_worker(state);
+}
+
+static int ds_host_drain_step(ds_collection *collection, int short_finish, double deadline,
+                              int release_workers) {
   ds_host_state *state = collection->state;
   size_t i;
-  int pending;
-  do {
-    int progress = 0;
-    pending = 0;
-    for (i = 0; i < state->count; ++i) {
-      ds_remote *remote = state->remotes[i];
-      if (remote->link != DS_LINK_PAUSING) continue;
+  int pending = 0, progress = 0;
+  for (i = 0; i < state->count; ++i) {
+    ds_remote *remote = state->remotes[i];
+    if (remote->link == DS_LINK_PAUSING) {
       if (ds_now() >= deadline) {
         ds_host_finish_buffered_drain(collection, remote);
         if (remote->link == DS_LINK_PAUSING)
           ds_host_drop(collection, remote, short_finish ? "retired at short-job collection cutoff" :
                        "timed out draining", 0);
-        continue;
+        progress = 1;
+      } else {
+        progress |= ds_host_service(collection, remote, NULL, NULL, 0, deadline);
       }
-      progress |= ds_host_service(collection, remote, NULL, NULL, 0, deadline);
-      pending |= remote->link == DS_LINK_PAUSING;
     }
-    if (pending && !progress) ds_host_idle();
-  } while (pending);
+    if (release_workers) progress |= ds_host_release_step(collection, remote);
+    pending |= remote->link == DS_LINK_PAUSING || (release_workers &&
+               (remote->link == DS_LINK_ENDING || remote->link == DS_LINK_RELEASING));
+  }
+  if (pending && !progress) ds_host_idle();
+  return pending;
+}
+
+static void ds_host_drain(ds_collection *collection, int short_finish, double deadline) {
+  while (ds_host_drain_step(collection, short_finish, deadline, 0)) {}
 }
 
 static void ds_host_pause(ds_collection *collection, int short_finish, double oversieve_deadline) {
@@ -1246,6 +1330,7 @@ static const char *ds_host_progress_state(const ds_remote *remote, double now) {
     case DS_LINK_PAUSING: return "draining";
     case DS_LINK_PAUSED:  return "paused";
     case DS_LINK_ENDING:  return "finishing";
+    case DS_LINK_RELEASING: return "releasing";
     case DS_LINK_DOWN:    break;
   }
   if (remote->stall_pending || now < remote->stall_retry) return "stalled";
@@ -1357,15 +1442,16 @@ static void ds_host_finish_collection(siqs_ctx_t *ctx, uint64_t *families, uint6
   ds_collection collection = {ctx, state, families, polynomials,
                               ctx->verbose > 2 ? &summary->resources : NULL};
   /* Save a successful split before waiting for any remaining frames. */
-  if (ctx->factor_found) sj_write_split(ctx);
+  ds_host_save_split(ctx, state);
   double started = ds_now();
 #ifdef SIQS_TIMING
   uint64_t cpu_start = ctx->params.bits >= SIQS_TIMING_MIN_BITS ? siqs_timing_cpu_now() : 0;
 #endif
-  ds_host_drain(&collection, ds_host_short_drain(ctx), state->drain_deadline);
+  while (ds_host_drain_step(&collection, ds_host_short_drain(ctx), state->drain_deadline, 1)) {}
   state->drain_deadline = 0;
+  state->drain_families = state->drain_polynomials = NULL;
   if (ctx->verbose > 0 || ctx->journal != NULL) {
-    uint64_t drain_us = (uint64_t)((ds_now() - started) * 1e6 + 0.5);
+    uint64_t drain_us = state->drain_overlap_us + (uint64_t)((ds_now() - started) * 1e6 + 0.5);
     summary->timing.us[DS_PHASE_DRAIN] += drain_us;
     sj_write_collection(ctx, 0, 0, 0, drain_us);
     ds_host_report_collection(ctx, state, summary);
@@ -1373,6 +1459,66 @@ static void ds_host_finish_collection(siqs_ctx_t *ctx, uint64_t *families, uint6
 #ifdef SIQS_TIMING
   if (cpu_start != 0) ctx->result->profile.collector_cpu_us += siqs_timing_cpu_now() - cpu_start;
 #endif
+  state->drain_overlap_us = 0;
+  state->split_saved = 0;
+}
+
+typedef struct {
+  unsigned long rows, cols;
+  const la_col_t *columns;
+  uint64_t seed, mask, elapsed_us, *answer;
+  int all_rows, verbose;
+  uint32_t threads;
+  la_lanczos_stats_t *stats;
+  pthread_mutex_t mutex;
+  int done;
+} ds_lanczos_task;
+
+static void *ds_lanczos_main(void *argument) {
+  ds_lanczos_task *task = argument;
+  double started = ds_now();
+  task->answer = la_block_lanczos_report(task->rows, 0, task->cols, task->columns,
+                                          task->seed, &task->mask, task->all_rows,
+                                          task->verbose, task->threads, task->stats);
+  task->elapsed_us = (uint64_t)((ds_now() - started) * 1e6 + 0.5);
+  pthread_mutex_lock(&task->mutex);
+  task->done = 1;
+  pthread_mutex_unlock(&task->mutex);
+  return NULL;
+}
+
+static uint64_t *ds_host_lanczos(siqs_ctx_t *ctx, unsigned long rows, unsigned long cols,
+                                 const la_col_t *columns, uint64_t seed, uint64_t *mask,
+                                 int all_rows, la_lanczos_stats_t *stats, uint64_t *elapsed_us) {
+  ds_host_state *state = ctx->distributed->state;
+  ds_lanczos_task task = {.rows = rows, .cols = cols, .columns = columns, .seed = seed,
+                         .all_rows = all_rows, .verbose = ctx->verbose, .threads = ctx->nthreads,
+                         .stats = stats, .mutex = PTHREAD_MUTEX_INITIALIZER};
+  pthread_t solver;
+  int pending_release = ds_host_eager_drain(ctx);
+  if (ctx->lp_combiner != NULL && pending_release &&
+      pthread_create(&solver, NULL, ds_lanczos_main, &task) == 0) {
+    ds_collection_summary *summary = &state->deferred_collection;
+    ds_collection collection = {ctx, state, state->drain_families, state->drain_polynomials,
+                                ctx->verbose > 2 ? &summary->resources : NULL};
+    double started = ds_now();
+    for (;;) {
+      int done;
+      pthread_mutex_lock(&task.mutex);
+      done = task.done;
+      pthread_mutex_unlock(&task.mutex);
+      if (done || !ds_host_drain_step(&collection, ds_host_short_drain(ctx), state->drain_deadline, 1))
+        break;
+    }
+    state->drain_overlap_us += (uint64_t)((ds_now() - started) * 1e6 + 0.5);
+    pthread_join(solver, NULL);
+  } else {
+    ds_lanczos_main(&task);
+  }
+  pthread_mutex_destroy(&task.mutex);
+  *mask = task.mask;
+  *elapsed_us = task.elapsed_us;
+  return task.answer;
 }
 
 static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
@@ -1590,10 +1736,13 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
     fflush(stdout);
   }
   if (time_phases) ds_host_change_phase(&summary.timing, DS_PHASE_DRAIN, ds_now());
-  if (complete && !ctx->factor_found && siqs_relation_count(ctx) > ctx->matrix_last_count) {
-    /* Keep the solved relation set fixed. The peer I/O threads receive the
-     * drain while this thread builds the matrix and runs the solver. */
+  if (complete && (ctx->factor_found ? ds_host_has_eager_worker(state) :
+                   siqs_relation_count(ctx) > ctx->matrix_last_count)) {
+    /* Defer importing the drain to keep the matrix snapshot fixed. A divisor
+     * found during collection also uses the deferred release finalizer. */
     state->drain_deadline = ds_host_start_pause(&collection, ds_host_short_drain(ctx), oversieve_deadline);
+    state->drain_families = family_count;
+    state->drain_polynomials = poly_count;
     deferred = 1;
   } else ds_host_pause(&collection, 0, oversieve_deadline);
   if (time_phases) {

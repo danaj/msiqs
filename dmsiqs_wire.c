@@ -298,8 +298,10 @@ int ds_connect(const char *endpoint, unsigned timeout_ms) {
 
 static size_t frame_limit(unsigned type) {
   if (type == DS_PING || type == DS_PONG || type == DS_REG_REGISTERED ||
-      type == DS_REG_STALLED) return 0;
-  if (type == DS_REG_REGISTER) return 2048U;
+      type == DS_REG_STALLED || type == DS_RELEASE || type == DS_RELEASED ||
+      type == DS_WORKER_STATUS) return 0;
+  if (type == DS_REG_REGISTER || type == DS_REG_WITHDRAW_MANAGED) return 2048U;
+  if (type == DS_WORKER_ACTIVE || type == DS_DELETE_READY) return 127U;
   if (type == DS_REG_LIST) return 128U;
   if (type == DS_REG_LISTED) return 4U + DS_REG_MAX_WORKERS * (4U + DS_REG_MAX_ENDPOINT);
   return type == DS_SETUP ? DS_SETUP_MAX : DS_FRAME_MAX;
@@ -307,7 +309,8 @@ static size_t frame_limit(unsigned type) {
 
 static int valid_frame(unsigned type, size_t size) {
   if (type == DS_BULK_ATTACH) return size == DS_BULK_TOKEN_BYTES;
-  return type >= DS_CLAIM && type <= DS_NEED_FACTOR_BASE && size <= frame_limit(type);
+  return ((type >= DS_CLAIM && type <= DS_NEED_FACTOR_BASE) ||
+          (type >= DS_RELEASE && type <= DS_REG_WITHDRAW_MANAGED)) && size <= frame_limit(type);
 }
 
 static void enqueue(ds_queue *q, ds_node *node) {

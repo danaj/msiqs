@@ -77,7 +77,7 @@ def capacity_error(detail):
 
 
 class Gce:
-    def __init__(self, project, snapshot, vm_user, run_id, worker_port=8012):
+    def __init__(self, project, snapshot, vm_user, run_id, worker_port=8012, *, down_after_release=False):
         if not re.fullmatch(r"[a-z0-9]{1,24}", run_id):
             raise ValueError("invalid Axion run ID")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", vm_user):
@@ -89,6 +89,7 @@ class Gce:
         self.vm_user = vm_user
         self.run_id = run_id
         self.worker_port = worker_port
+        self.down_after_release = down_after_release
 
     def _gcloud(self, *args, timeout=30, mutating=False):
         command = ["gcloud", "compute", *args, f"--project={self.project}", "--quiet"]
@@ -179,6 +180,7 @@ class Gce:
     def _startup_script(self):
         directory = shlex.quote(f"/home/{self.vm_user}/src/dmsiqs-worker")
         user = shlex.quote(self.vm_user)
+        eager_release = " --eager-release-managed" if self.down_after_release else ""
         return f"""#!/usr/bin/env bash
 set -euo pipefail
 META="http://169.254.169.254/computeMetadata/v1/instance"
@@ -195,7 +197,7 @@ fi
 THREADS=$(nproc)
 
 exec systemd-run --unit={SERVICE} --uid={user} --working-directory={directory} \\
-  {directory}/dmsiqs --mode worker --bind "$LOCAL_IP" --port {self.worker_port} --name "$VM_NAME" -t "$THREADS"
+  {directory}/dmsiqs --mode worker --bind "$LOCAL_IP" --port {self.worker_port} --name "$VM_NAME" -t "$THREADS"{eager_release}
 """
 
     @staticmethod
@@ -315,10 +317,12 @@ exec systemd-run --unit={SERVICE} --uid={user} --working-directory={directory} \
             f"--command={command}", timeout=45,
         )
 
-    def delete(self, instance, *, stopped_only=False):
+    def delete(self, instance, *, stopped_only=False, released_address=None):
         current = self._ensure_owned(instance)
         if stopped_only and current.status != "TERMINATED":
             raise GceError(f"{current.name} is now {current.status}. Recheck the worker before replacing it")
+        if released_address is not None and current.address not in (None, released_address):
+            raise GceError(f"{current.name} changed address after release. Recheck the worker before deleting it")
         self._gcloud(
             "instances", "delete", current.name, f"--zone={current.zone}", "--format=none",
             timeout=OPERATION_TIMEOUT, mutating=True,

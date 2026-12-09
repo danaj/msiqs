@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -14,6 +15,11 @@
 #define DS_RELATION_BATCH_TIME 0.050
 #define DS_SPLIT_2LP_PUBLICATION_POLYNOMIALS 256U
 #define DS_BULK_SEND_TIMEOUT_SECONDS 5.0
+#define DS_RELEASE_MARKER_PREFIX ".dmsiqs-release-"
+
+enum ds_worker_release_state {
+  DS_WORKER_RUNNING, DS_WORKER_RETIRED, DS_WORKER_RETIRE_FAILED
+};
 
 typedef struct {
   uint64_t id;
@@ -58,6 +64,8 @@ typedef struct {
   pthread_cond_t bulk_changed;
   int busy, stopping, verbose;
   int bulk_waiting;
+  unsigned eager_release;
+  enum ds_worker_release_state release_state;
   unsigned char bulk_token[DS_BULK_TOKEN_BYTES];
   ds_peer *bulk_pending;
   uint32_t threads;
@@ -598,6 +606,82 @@ static int ds_worker_claim_valid(const ds_frame *frame) {
   return (flags & DS_CLAIM_CPU_CHECKPOINTS) && !(flags & ~known);
 }
 
+static int ds_worker_managed_name(const char *name) {
+  return ds_registry_name_valid(name) &&
+      name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")] == '\0';
+}
+
+/* The managed name includes the VM generation. Keep the empty marker in
+ * the service working directory, and sync both it and the directory before
+ * reporting deletion readiness. No marker on startup means a fresh worker. */
+static int ds_worker_release_marker(const char *name, int create) {
+  char marker[sizeof(DS_RELEASE_MARKER_PREFIX) + 127U];
+  struct stat entry, opened;
+  int fd = -1, result = -1, error, dir = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  int flags = O_RDWR | (create ? O_CREAT | O_EXCL : O_NONBLOCK);
+  if (dir < 0) return -1;
+  snprintf(marker, sizeof(marker), DS_RELEASE_MARKER_PREFIX "%s", name);
+  if (!create) {
+    if (fstatat(dir, marker, &entry, AT_SYMLINK_NOFOLLOW) < 0) {
+      if (errno == ENOENT) result = 0;
+      goto done;
+    }
+    if (!S_ISREG(entry.st_mode)) { errno = EINVAL; goto done; }
+  }
+  fd = openat(dir, marker, flags | O_CLOEXEC, 0600);
+  if (fd < 0 || fstat(fd, &opened) < 0) goto done;
+  if (!S_ISREG(opened.st_mode) || opened.st_size != 0 ||
+      (!create && (opened.st_dev != entry.st_dev || opened.st_ino != entry.st_ino))) {
+    errno = EINVAL;
+    goto done;
+  }
+  if (fsync(fd) == 0 && fsync(dir) == 0) result = 1;
+done:
+  error = errno;
+  if (fd >= 0) close(fd);
+  close(dir);
+  errno = error;
+  return result;
+}
+
+static int ds_worker_status(ds_worker_listener *server, ds_peer *peer,
+                            const ds_frame *frame) {
+  static const char failed[] = "could not save managed release state";
+  ds_buf body = {0};
+  enum ds_worker_release_state state;
+  unsigned reply = DS_WORKER_ACTIVE;
+  if (frame->type != DS_WORKER_STATUS || frame->size != 0) return 0;
+  pthread_mutex_lock(&server->mutex);
+  state = server->release_state;
+  pthread_mutex_unlock(&server->mutex);
+  if (state == DS_WORKER_RETIRE_FAILED) {
+    reply = DS_ERROR;
+    ds_put_bytes(&body, failed, sizeof(failed) - 1U);
+  } else if (server->eager_release == DS_EAGER_RELEASE_MANAGED) {
+    if (state == DS_WORKER_RETIRED) reply = DS_DELETE_READY;
+    ds_put_bytes(&body, server->name, strlen(server->name));
+  }
+  if (ds_peer_send(peer, reply, &body)) (void)ds_peer_flush(peer, 250);
+  ds_buf_clear(&body);
+  return 1;
+}
+
+static const char *ds_worker_release(ds_worker_listener *server, ds_peer *peer) {
+  if (server->eager_release == DS_EAGER_RELEASE_MANAGED) {
+    int ready = ds_worker_release_marker(server->name, 1);
+    pthread_mutex_lock(&server->mutex);
+    server->release_state = ready > 0 ? DS_WORKER_RETIRED : DS_WORKER_RETIRE_FAILED;
+    pthread_mutex_unlock(&server->mutex);
+    if (ready <= 0) {
+      fprintf(stderr, "dmsiqs: could not save managed release state for %s: %s\n",
+              server->name, strerror(errno));
+      return "could not save managed release state";
+    }
+  }
+  if (ds_peer_send(peer, DS_RELEASED, NULL)) (void)ds_peer_flush(peer, 250);
+  return NULL;
+}
+
 static int ds_worker_bulk_token(unsigned char token[DS_BULK_TOKEN_BYTES]) {
   int fd = open("/dev/urandom", O_RDONLY);
   size_t used = 0;
@@ -659,7 +743,9 @@ static int ds_worker_claim(ds_peer *peer, ds_worker_listener *server,
   ds_buf identity = {0};
   unsigned char token[DS_BULK_TOKEN_BYTES];
   int okay, split;
-  if (ds_peer_recv(peer, frame, 5000) != 1 || !ds_worker_claim_valid(frame)) {
+  int received = ds_peer_recv(peer, frame, 5000);
+  if (received == 1 && ds_worker_status(server, peer, frame)) return 0;
+  if (received != 1 || !ds_worker_claim_valid(frame)) {
     *error = "expected worker claim";
     return 0;
   }
@@ -681,6 +767,7 @@ static int ds_worker_claim(ds_peer *peer, ds_worker_listener *server,
   ds_worker_identity_field(&identity, server->system.machine);
   ds_put_u32(&identity, server->threads);
   if (split) ds_put_bytes(&identity, token, sizeof(token));
+  if (server->eager_release != DS_EAGER_RELEASE_NONE) ds_put_u8(&identity, 1);
   okay = ds_worker_send(peer, DS_GRANTED, &identity);
   ds_buf_clear(&identity);
   if (split) {
@@ -701,6 +788,7 @@ static void *ds_worker_session_run(void *arg) {
   ds_worker_job *job = NULL;
   ds_frame claim = {0};
   uint8_t capabilities;
+  int release_ready = 0;
   const char *error = NULL;
   const char *name = server->name ? server->name : server->system.nodename;
   if (!*name) name = "unknown";
@@ -727,14 +815,21 @@ static void *ds_worker_session_run(void *arg) {
         status = ds_peer_recv(peer, &frame, ready ? 0 : job ? 2 : 1000);
         if (status < 0) break;
         if (status == 0) continue;
-        if (frame.type == DS_SETUP && job == NULL)
+        if (frame.type == DS_RELEASE && frame.size == 0 && release_ready) {
+          ds_frame_clear(&frame);
+          error = ds_worker_release(server, peer);
+          break;
+        }
+        if (frame.type == DS_SETUP && job == NULL) {
+          release_ready = 0;
           job = ds_worker_start_job(server, peer, bulk, &frame, capabilities, name, &error);
-        else
+        } else
           error = job != NULL ? ds_worker_control(job, &frame) : "unexpected worker command";
         ds_frame_clear(&frame);
       }
       if (job != NULL && job->ending) {
         ds_buf body = {0};
+        release_ready = server->eager_release != DS_EAGER_RELEASE_NONE && job->paused && !close_after_end;
         ds_worker_job_finish(job, name, &body);
         job = NULL;
         if (!ds_worker_send(peer, DS_ENDED, &body)) error = "could not confirm attempt end";
@@ -828,10 +923,26 @@ static int ds_worker_start_registration(ds_worker_listener *server,
 static int ds_worker_server(int listener, int parent, const char *bind_address,
                             const char *port, uint32_t threads, const char *name,
                             const char *coordinator, const char *pool,
-                            const char *advertise, int verbose) {
-  ds_worker_listener *server = calloc(1, sizeof(*server));
+                            const char *advertise, int verbose, unsigned eager_release) {
+  ds_worker_listener *server;
   pthread_attr_t detached;
   int status = 1, attributes_ready, bulk_ready, mutex_ready;
+  int retired = 0;
+  if (eager_release == DS_EAGER_RELEASE_MANAGED) {
+    if (!ds_worker_managed_name(name) || coordinator != NULL) {
+      fprintf(stderr, "dmsiqs: managed release requires a safe worker name and launcher registration\n");
+      close(listener);
+      return 1;
+    }
+    retired = ds_worker_release_marker(name, 0);
+    if (retired < 0) {
+      fprintf(stderr, "dmsiqs: could not load managed release state for %s: %s\n",
+              name, strerror(errno));
+      close(listener);
+      return 1;
+    }
+  }
+  server = calloc(1, sizeof(*server));
   if (server == NULL) {
     close(listener);
     return 1;
@@ -839,6 +950,8 @@ static int ds_worker_server(int listener, int parent, const char *bind_address,
   server->threads = threads;
   server->name = name;
   server->verbose = verbose;
+  server->eager_release = eager_release;
+  if (retired) server->release_state = DS_WORKER_RETIRED;
   if (uname(&server->system) != 0) memset(&server->system, 0, sizeof(server->system));
   mutex_ready = pthread_mutex_init(&server->mutex, NULL) == 0;
   bulk_ready = mutex_ready && pthread_cond_init(&server->bulk_changed, NULL) == 0;
@@ -902,16 +1015,18 @@ static int ds_worker_server(int listener, int parent, const char *bind_address,
     peer = ds_peer_open(client);
     if (peer == NULL) continue;
     pthread_mutex_lock(&server->mutex);
-    busy = server->busy;
+    busy = server->busy || server->release_state != DS_WORKER_RUNNING;
     if (!busy) server->busy = 1;
     pthread_mutex_unlock(&server->mutex);
     if (busy) {
       ds_frame claim = {0};
       int attached = 0;
       if (ds_peer_recv(peer, &claim, 1000) == 1) {
-        attached = ds_worker_attach_bulk(server, peer, &claim);
-        if (!attached && ds_worker_claim_valid(&claim) && ds_peer_send(peer, DS_BUSY, NULL))
-          (void)ds_peer_flush(peer, 250);
+        if (!ds_worker_status(server, peer, &claim)) {
+          attached = ds_worker_attach_bulk(server, peer, &claim);
+          if (!attached && ds_worker_claim_valid(&claim) && ds_peer_send(peer, DS_BUSY, NULL))
+            (void)ds_peer_flush(peer, 250);
+        }
       }
       ds_frame_clear(&claim);
       if (!attached) ds_peer_close(peer);

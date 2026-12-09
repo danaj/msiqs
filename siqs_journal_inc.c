@@ -693,10 +693,10 @@ static void sj_context(siqs_ctx_t *ctx, sj_buffer *b) {
   sj_u64(b, ctx->la_rng.state); sj_u64(b, ctx->cofactor_rng.state);
   sj_u64(b, ctx->poly_rng.state);
 }
-static void sj_flush(siqs_ctx_t *ctx) {
+static void sj_flush_checkpoint(siqs_ctx_t *ctx, int force) {
   siqs_journal_t *j = ctx->journal; sj_buffer b = {NULL, 0, 0};
   if (j == NULL || j->replaying) return;
-  if (j->batch.size == 0) {
+  if (j->batch.size == 0 && !force) {
 #ifdef DMSIQS
     if (ctx->distributed == NULL ||
         (*ctx->journal_poly_count == j->saved_polynomials &&
@@ -737,6 +737,10 @@ static void sj_flush(siqs_ctx_t *ctx) {
   j->checkpoint_clock = SJ_CHECKPOINT_MONOTONIC;
   if (ctx->distributed != NULL) ds_host_checkpoint(ctx);
 #endif
+}
+
+static void sj_flush(siqs_ctx_t *ctx) {
+  sj_flush_checkpoint(ctx, 0);
 }
 
 #ifdef DMSIQS

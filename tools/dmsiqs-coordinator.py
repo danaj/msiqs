@@ -21,6 +21,7 @@ HEADER = struct.Struct("!4sHHI")
 U32 = struct.Struct("!I")
 ERROR, REGISTER, REGISTERED, LIST, LISTED = 14, 17, 18, 19, 20
 REPORT_STALL, REGISTER_MANAGED, STALLED, REPAIRED = 22, 23, 24, 25
+WITHDRAW_MANAGED = 40
 MAX_REQUEST = 2048
 MAX_WORKERS = 1024
 REQUEST_SECONDS = 3.0
@@ -116,6 +117,21 @@ class Registry:
                          display(name), display(pool), display(previous.endpoint), display(endpoint))
             return stalled
 
+    def withdraw_managed(self, pool, name, endpoint):
+        with self.lock:
+            self._expire(time.monotonic())
+            workers = self.pools.get(pool)
+            if workers is None or name not in workers:
+                return
+            lease = workers[name]
+            if not lease.managed or endpoint != lease.endpoint:
+                raise ValueError("managed worker lease does not match")
+            del workers[name]
+            if not workers:
+                del self.pools[pool]
+            LOG.info("%s withdrew from pool %s at %s",
+                     display(name), display(pool), display(endpoint))
+
     def set_stalled(self, pool, endpoint, stalled):
         with self.lock:
             now = time.monotonic()
@@ -175,7 +191,7 @@ class RequestHandler(socketserver.BaseRequestHandler):
             return LISTED, b"".join(fields)
 
         registration = kind in (REGISTER, REGISTER_MANAGED)
-        if registration:
+        if registration or kind == WITHDRAW_MANAGED:
             name, offset = read_name(body, offset)
         endpoint, offset = read_field(body, offset, 4, 1024)
         if offset != len(body):
@@ -186,6 +202,8 @@ class RequestHandler(socketserver.BaseRequestHandler):
         if registration:
             if self.server.registry.register(pool, name, endpoint, managed=kind == REGISTER_MANAGED):
                 return STALLED, b""
+        elif kind == WITHDRAW_MANAGED:
+            self.server.registry.withdraw_managed(pool, name, endpoint)
         else:
             self.server.registry.set_stalled(pool, endpoint, stalled=kind == REPORT_STALL)
         return REGISTERED, b""
@@ -197,7 +215,7 @@ class RequestHandler(socketserver.BaseRequestHandler):
             magic, version, kind, length = HEADER.unpack(header)
             if magic != MAGIC or version != VERSION:
                 return
-            if kind not in (REGISTER, LIST, REPORT_STALL, REGISTER_MANAGED, REPAIRED) or length > MAX_REQUEST:
+            if kind not in (REGISTER, LIST, REPORT_STALL, REGISTER_MANAGED, REPAIRED, WITHDRAW_MANAGED) or length > MAX_REQUEST:
                 raise ValueError("invalid registry request")
             body = read_exact(self.request, length, deadline)
             response, payload = self.reply(kind, body)

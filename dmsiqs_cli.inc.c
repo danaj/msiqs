@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
   const char **workers = calloc((size_t)argc, sizeof(*workers));
   ds_local_worker local = {0};
   uint32_t threads = 1, local_threads = 0, flags = 0;
+  unsigned eager_release = DS_EAGER_RELEASE_NONE;
   int worker_mode = 0, mode_seen = 0, worker_stall_seen = 0, worker_report_seen = 0;
   int positional = 0, i, status = 2;
   mpz_t n;
@@ -65,6 +66,9 @@ int main(int argc, char **argv) {
       if (distributed_host.connection_mode != DS_CONNECTION_DEFAULT &&
           distributed_host.connection_mode != selected) goto usage;
       distributed_host.connection_mode = selected;
+    } else if (!strcmp(arg, "--eager-release") || !strcmp(arg, "--eager-release-managed")) {
+      if (eager_release != DS_EAGER_RELEASE_NONE) goto usage;
+      eager_release = !strcmp(arg, "--eager-release") ? DS_EAGER_RELEASE_REUSABLE : DS_EAGER_RELEASE_MANAGED;
     } else if (!strcmp(arg, "--verbose")) {
       ++verbose_level;
     } else if (arg[1] == 'v' && arg[1 + strspn(arg + 1, "v")] == '\0') {
@@ -140,11 +144,12 @@ int main(int argc, char **argv) {
       fputs("dmsiqs: --external is required with a wildcard bind and a coordinator\n", stderr);
       goto usage;
     }
-    status = dmsiqs_worker(bind_address, port, threads, name, coordinator, pool, external, verbose_level);
+    status = dmsiqs_worker(bind_address, port, threads, name, coordinator, pool, external,
+                            verbose_level, eager_release);
   } else {
     if ((input == NULL && journal_path == NULL) ||
         (distributed_host.count == 0 && coordinator == NULL && local_threads == 0) ||
-        bind_address || port || name || external_arg)
+        bind_address || port || name || external_arg || eager_release != DS_EAGER_RELEASE_NONE)
       goto usage;
     distributed_host.coordinator = coordinator;
     distributed_host.pool = pool;
