@@ -137,6 +137,9 @@ both d modes, and effective LP/R bounds against GMP products. P values are
 synthetic (including nonprime cap-boundary values), not actual factor-base
 maxima. No factor base, worker workspace, sieve or factoring job is created.
 The current coverage is 9,040 setup classes and 72,320 synthetic-P bounds.
+The 513-596-bit 3LP sweep covers the same bit-range edges and odd residues,
+checks the policy coefficients against the 512-bit endpoint, and verifies
+the capped R2, exact R3 and prime cutoff for a large synthetic P.
 
 Cold-path arithmetic checks cover allocation products/padding, checked
 capacity doubling, and cached 70% hash thresholds through 2^31 slots. Small
@@ -145,7 +148,7 @@ limits check fractional FB/M conversion and P < 2^31 before narrowing.
 POSIX children verify 38 fatal conversion/allocation/growth/cutoff paths without
 making huge allocations. These are boundary tests, not 512-bit factoring.
 
-Aggregate polynomial budgets are checked through 512 bits against the sieve
+Aggregate polynomial budgets are checked through 596 bits against the sieve
 span and uint64 statistics bound. Small real worker/BIDS fixtures seed counts
 at or above 2^32, exercise family rollover, shortened final assignments, backlog
 drainage and serial fallback, and retain 32-bit worker-local counts.
@@ -255,11 +258,11 @@ arithmetic limits; they do not claim such an overflow occurred on a real input.
 The packed-factor checks cover the 22-bit row and 10-bit exponent layout.
 They round-trip the field endpoints and the combined UINT32_MAX word, and
 check that row 4194304 and exponent 1024 are rejected.
-Exact arithmetic verifies the conservative raw-exponent bound of 590
-over 1-512-bit input bounds, q=1..16, both d modes and multipliers through 4095.
-The default maximum multiplier 2047 makes a 512-bit kN at most 523 bits.
+Exact arithmetic verifies the conservative raw-exponent bound of 624
+over 1-596-bit input bounds, q=1..16, both d modes and multipliers through 4095.
+The default maximum multiplier 2047 makes kN at most 607 bits.
 
-Separate 512-bit fixtures use tiny real-prime factor bases, not large sieve
+Separate 596-bit fixtures use tiny real-prime factor bases, not large sieve
 allocations. They run the actual H/B/C and Gray-code root-update helpers, check
 signed-sum and polynomial identities, and spot-check ordinary/special roots.
 --debug adds production root checks on every step. --extended covers every

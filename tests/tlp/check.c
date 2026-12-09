@@ -91,16 +91,19 @@ static void journal_checkpoint_policy(void) {
  * and alternate modes to catch retained selection. */
 static void policy_table_kernels(void) {
   uint32_t bits, i;
-  assert(MPU_SIQS_MAX_BITS == 512U);
+  assert(MPU_SIQS_MAX_BITS == 596U);
+  assert(MPU_SIQS_MAX_2LP_BITS == 512U);
   assert(SIQS_DEFAULT_TLP_MIN_BITS == 361U);
   for (bits = MPU_SIQS_MIN_BITS; bits <= MPU_SIQS_MAX_BITS; ++bits) {
     siqs_policy_t ordinary, selected, again;
     const siqs_policy_band_t *tlp = siqs_tlp_policy_band(bits);
     uint32_t matches = 0;
-    siqs_resolve_policy(&ordinary, bits, NULL);
-    assert(ordinary.max_large_primes >= 1 && ordinary.max_large_primes <= 2);
-    assert(ordinary.fb_scale == (bits >= 331U && bits <= 360U ? 1.10 : 1.0));
-    assert(ordinary.lp_scale == 1.0 && ordinary.r2_scale == 1.0);
+    if (bits <= MPU_SIQS_MAX_2LP_BITS) {
+      siqs_resolve_policy(&ordinary, bits, NULL);
+      assert(ordinary.max_large_primes >= 1 && ordinary.max_large_primes <= 2);
+      assert(ordinary.fb_scale == (bits >= 331U && bits <= 360U ? 1.10 : 1.0));
+      assert(ordinary.lp_scale == 1.0 && ordinary.r2_scale == 1.0);
+    }
     for (i = 0; i < SIQS_TLP_POLICY_BAND_COUNT; ++i) {
       const siqs_policy_band_t *row = &siqs_tlp_policy_bands[i];
       assert(row->first_bits <= row->last_bits);
@@ -122,8 +125,10 @@ static void policy_table_kernels(void) {
       if (bits >= 361U)
         assert(selected.fb_scale == (bits <= 430U ? 1.0 : 1.20));
     } else assert(memcmp(&ordinary, &selected, sizeof(ordinary)) == 0);
-    siqs_resolve_policy(&again, bits, NULL);
-    assert(memcmp(&ordinary, &again, sizeof(ordinary)) == 0);
+    if (bits <= MPU_SIQS_MAX_2LP_BITS) {
+      siqs_resolve_policy(&again, bits, NULL);
+      assert(memcmp(&ordinary, &again, sizeof(ordinary)) == 0);
+    }
   }
   puts("{\"ordinary_policy_coverage\":true,\"sparse_tlp_policies\":true,\"automatic_tlp_boundary\":true,\"forced_lp_modes\":true,\"policy_selection_isolation\":true}");
 }

@@ -109,7 +109,7 @@ static void encode_triple(siqs_ctx_t *ctx, ds_buf *batch,
     siqs_raw_relation_t *relation;
     mpz_set_ui(root, roots[i]);
     relation = siqs_raw_relation_new3(ctx, root, NULL, 0, 13, 17, 19);
-    assert(ds_encode_relation(batch, relation));
+    assert(ds_encode_relation(batch, relation, ctx->params.fb_size));
     siqs_raw_relation_free(ctx, relation);
   }
   mpz_clear(root);
@@ -118,6 +118,45 @@ static void encode_triple(siqs_ctx_t *ctx, ds_buf *batch,
 static int admit(ds_collection *collection, ds_remote *remote, ds_buf *batch) {
   const ds_frame frame = {DS_RELATIONS, batch->data, batch->size};
   return ds_host_frame(collection, remote, &frame);
+}
+
+static void check_relation_row_width(void) {
+  static const struct { uint32_t row, wire_word; } cases[] = {
+    { (1U << 21) - 1U, 0x005fffffU },
+    { 1U << 21, 0x00a00000U },
+  };
+  siqs_ctx_t ctx = {0};
+  mpz_t y;
+  size_t i;
+  mpz_init_set_ui(ctx.n, 10403);
+  mpz_init_set_ui(y, 540);
+  ctx.params.max_large_primes = 1;
+  ctx.params.large_prime_bound = 100;
+  ctx.largest_fb_prime = 73;
+  for (i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+    siqs_factor_t factor = {cases[i].row, 2};
+    ds_buf batch = {0};
+    ds_reader encoded, reader;
+    siqs_raw_relation_t *raw, *decoded;
+    ctx.params.fb_size = factor.row;
+    raw = siqs_raw_relation_new(&ctx, y, &factor, 1, 1, 79);
+    assert(ds_encode_relation(&batch, raw, ctx.params.fb_size));
+    encoded = (ds_reader){batch.data + batch.size - 4, 4, 0};
+    assert(ds_get_u32(&encoded) == cases[i].wire_word);
+    reader = (ds_reader){batch.data, batch.size, 0};
+    decoded = ds_decode_relation(&ctx, &reader, y);
+    assert(decoded != NULL && ds_reader_done(&reader));
+    assert(decoded->nfactors == 1 && decoded->lp2 == 79);
+    assert(siqs_raw_factor_row(decoded, 0) == factor.row);
+    assert(siqs_raw_factor_exponent(decoded, 0) == factor.exponent);
+    siqs_raw_relation_free(&ctx, decoded);
+    siqs_raw_relation_free(&ctx, raw);
+    ds_buf_clear(&batch);
+  }
+  siqs_raw_arena_clear(&ctx.raw_arena);
+  mpz_clear(y);
+  mpz_clear(ctx.n);
+  puts("PASS relation codec: legacy 21-bit rows and wide 22-bit rows");
 }
 
 static int admit_cpu(ds_collection *collection, ds_remote *remote, ds_buf *batch,
@@ -409,7 +448,7 @@ static void check_partial_batch_storage(ds_collection *collection, ds_remote *re
     siqs_raw_relation_t *raw;
     mpz_set_ui(y, roots[i % 2]);
     raw = siqs_raw_relation_new(ctx, y, &factor, 1, 1, labels[i % 2]);
-    assert(ds_encode_relation(&batch, raw));
+    assert(ds_encode_relation(&batch, raw, ctx->params.fb_size));
     siqs_raw_relation_free(ctx, raw);
   }
   for (i = 0; i < 3; ++i) {
@@ -1016,6 +1055,7 @@ static void check_oversieve_plan(void) {
 }
 
 int main(int argc, char **argv) {
+  check_relation_row_width();
   check_cross_worker_combination();
   check_split_relation_loss();
   check_split_backpressure();

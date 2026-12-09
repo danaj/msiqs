@@ -45,8 +45,11 @@ the worker's private interface and point the host at that address.
 A manually started worker listens on `127.0.0.1:8012` by default. A host
 holds each worker exclusively while connected and can continue with its
 other workers after a disconnect. Each host run accepts one integer.
-LP policy selection works as in `msiqs`, and cofactors below 270 bits use
-the local path.
+LP policy selection works as in `msiqs` through 596-bit cofactors.
+Cofactors below 270 bits use the local path. The 513–596-bit band uses
+3-LP and requires a host and workers with wide-cofactor support. Jobs
+with a factor base of at most 2,097,151 entries use 21-bit wire rows.
+Larger factor bases use 22-bit wire rows.
 
 Use `--local THREADS` in host mode to start a local sieve worker.
 It can run by itself or alongside workers selected by `--worker` or
@@ -509,8 +512,8 @@ per core-hour than the Axion cores used here.
 `make check-distributed` exercises the protocol, live discovery, solve retries,
 host crash recovery, and complete forced-3LP factorizations with loopback
 workers. The Python runner `tests/dmsiqs-check.py` also supports `--large` for
-bounded RSA-110 and 499-bit collection checks and `--other-worker` for testing a
-second worker build.
+bounded collection through 596 bits and `--other-worker` for testing a second
+worker build.
 
 Run `python3 tests/n4a-manager-check.py` for the fleet-manager and coordinator
 checks. They use offline test doubles for GCE and SSH.

@@ -6,8 +6,8 @@
 
 #define DS_VERSION 1U
 #define DS_FRAME_MAX (1024U * 1024U)
-#define DS_SETUP_MAX (16U * DS_FRAME_MAX)
-#define DS_QUEUE_MAX (2U * DS_SETUP_MAX)
+#define DS_SETUP_MAX (40U * DS_FRAME_MAX)
+#define DS_QUEUE_MAX (32U * DS_FRAME_MAX)
 #define DS_REG_MAX_ENDPOINT 1024U
 #define DS_REG_MAX_WORKERS 1024U
 #define DS_CLAIM_CPU_CHECKPOINTS 1U
@@ -42,6 +42,9 @@ enum ds_eager_release {
 /* DS_CLAIM_SETUP combines a one-byte claim with compact setup.
  * Its DS_READY adds the live thread count after the assignment credit.
  * DS_NEED_FACTOR_BASE requests the original DS_SETUP on the same lease. */
+/* Relation factors use one u32 each. The low bits hold the row, using
+ * 21 bits through a factor-base size of 2^21-1 and 22 bits above it.
+ * The remaining bits hold the exponent. Both peers use the setup size. */
 /* DS_RELATIONS_CPU appends two cumulative u64 process CPU deltas in
  * microseconds to DS_RELATIONS. Nonempty DS_ENDED carries the final pair,
  * followed by u64 peak process RSS in bytes if the claim requested it. */

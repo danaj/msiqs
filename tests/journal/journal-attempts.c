@@ -255,6 +255,56 @@ static int record_recovery(const char *path, int setup_split) {
   return 0;
 }
 
+/* Exercise journal geometry at the upper 3LP limit with a small real factor
+ * base. Check the stock context's frame budget before reducing the geometry. */
+static int check_extended_context(const char *path) {
+  const uint32_t bits = MPU_SIQS_MAX_BITS;
+  const siqs_policy_band_t *band = siqs_initial_policy_band(bits, 0);
+  siqs_factor_array_t result;
+  siqs_ctx_t ctx;
+  siqs_poly_t poly;
+  uint64_t families = 0, polys = 0;
+  mpz_t n, q;
+  mpz_inits(n, q, NULL);
+  mpz_ui_pow_ui(n, 2, bits / 2U - 2U);
+  mpz_mul_ui(n, n, 3);
+  mpz_nextprime(n, n);
+  mpz_add_ui(q, n, 1000);
+  mpz_nextprime(q, q);
+  mpz_mul(n, n, q);
+  if (mpz_sizeinbase(n, 2) != bits || band == NULL) return 3;
+  siqs_factor_array_init(&result, n);
+  result.journal = gmp_siqs_journal_open(path, n);
+  if (result.journal->reading) {
+    siqs_ctx_init_base(&ctx, n, n, &result, 0);
+    if (!sj_peek(result.journal) || result.journal->frame_type != SJ_CONTEXT) return 4;
+    sj_restore_context(&ctx, 0);
+  } else {
+    siqs_policy_band_t policy = *band;
+    siqs_parameters_t stock;
+    siqs_select_parameters(&stock, n, band);
+    if (stock.fb_size < (1U << SJ_LEGACY_FACTOR_ROW_BITS) ||
+        stock.fb_size > (SJ_MAX_FRAME - 1024U) / 12U) return 5;
+    policy.fb_coefficient = (siqs_policy_curve_t){0.0, 0.0, bits, UINT16_MAX};
+    policy.fb_floor = 512;
+    policy.fixed_half_interval = 4096;
+    siqs_ctx_init(&ctx, n, n, &result, &policy, 0);
+  }
+  if (ctx.params.bits != bits || ctx.params.max_large_primes != 3 ||
+      strcmp(ctx.params.policy_name, band->name) != 0 || ctx.params.fb_size != 512 ||
+      !siqs_ctx_allocate(&ctx)) return 6;
+  siqs_poly_init(&ctx, &poly);
+  ctx.matrix_next_target = ctx.params.target_relations;
+  if (sj_attach(&ctx, &poly, &families, &polys)) return 7;
+  gmp_siqs_journal_close(result.journal);
+  siqs_poly_clear(&ctx, &poly);
+  siqs_ctx_clear(&ctx);
+  gmp_siqs_free(result.values, result.count);
+  free(result.primality);
+  mpz_clears(n, q, NULL);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   siqs_journal_t *journal;
   siqs_factor_array_t result;
@@ -274,6 +324,8 @@ int main(int argc, char **argv) {
     return record_recovery(argv[2], 0);
   if (argc == 3 && strcmp(argv[1], "--setup-recovery") == 0)
     return record_recovery(argv[2], 1);
+  if (argc == 3 && strcmp(argv[1], "--extended-context") == 0)
+    return check_extended_context(argv[2]);
   if (argc != 2 && (argc != 3 || strcmp(argv[2], "--wide") != 0)) return 2;
   wide = argc == 3;
   mpz_init_set_str(n, "1000000016000000063", 10);

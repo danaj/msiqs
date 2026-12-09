@@ -1180,6 +1180,7 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
 
   if (p->bits != bits || p->policy_first_bits > bits || p->policy_last_bits < bits ||
       p->max_large_primes < 1 || p->max_large_primes > 3 ||
+      (bits > MPU_SIQS_MAX_2LP_BITS && p->max_large_primes != 3) ||
       p->q_count == 0 || p->q_count > SIQS_MAX_A_PRIMES ||
       p->fb_size <= p->q_count || p->fb_size >= (1U << factor_row_bits) ||
       p->poly_d != (mpz_fdiv_ui(ctx->kn, 8) == 1 ? 2U : 1U) ||

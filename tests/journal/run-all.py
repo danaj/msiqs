@@ -166,6 +166,28 @@ data=path.read_bytes()
 step('wide-header-replay',[str(RESULTS/'journal-attempts'),str(path),'--wide'])
 assert path.read_bytes()==data
 step('wide-header-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+
+path = RESULTS/'extended-context.journal'
+if path.exists():path.unlink()
+extended_context = [str(RESULTS/'journal-attempts'), '--extended-context', str(path)]
+step('extended-context-record', extended_context)
+data = path.read_bytes()
+step('extended-context-replay', extended_context)
+assert path.read_bytes() == data
+step('extended-context-info',[sys.executable,str(BUILD/'tools/journal-info.py'),'--json',str(path)])
+extended = json.loads((RESULTS/'extended-context-info.log').read_text())
+context, = extended['contexts']
+assert context['bits'] == 596 and context['parameters']['max_large_primes'] == 3
+assert context['factor_row_bits'] == 21 and extended['job_end'] is None
+for args in ([extended['n']], ['--journal', str(path)]):
+    rejected = subprocess.run([str(EXE), '--2lp', *args], capture_output=True, text=True, timeout=10)
+    assert rejected.returncode != 0 and '--2lp supports cofactors through 512 bits' in rejected.stderr, rejected.stderr
+assert path.read_bytes() == data
+batch = subprocess.run([str(EXE), '--2lp'], input=extended['n'] + '\n15\n',
+                       capture_output=True, text=True, timeout=10)
+assert batch.returncode != 0 and '15: 3 5' in batch.stdout.splitlines(), batch.stderr
+print('PASS --2lp rejects 596-bit cofactors, preserves an active journal, and continues stdin batches', flush=True)
+
 for mode in ('2lp', '3lp'):
     name = f'legacy-{mode}-fb'
     path = RESULTS/f'{name}.journal'

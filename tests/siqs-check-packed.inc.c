@@ -1,11 +1,12 @@
 /* Packed-factor checks, included by the relation suite.
  *
  * The envelope is deliberately independent of tuning:
- *   N < 2^512, k < 2^12, q <= 16, p_i < 2^32, |x| <= M <= 2^30.
+ *   N < 2^596, k <= 4095, q <= 16, p_i < 2^32, |x| <= M <= 2^30.
  *   A < 2^512; H_i <= A/2; |B| <= (q/2+1)A <= 9A.
- *   |C| <= 81A+kN and |Q| <= 2AM^2+18AM+81A+kN < 2^574.
- * For nonzero Q, v_p(Q) <= 573. Even assigning all q+1 A/d extras to
- * one prime gives <=590. This is a bound on one raw entry, not cycle sums.
+ *   |C| <= 81A+kN and |Q| <= 2AM^2+18AM+81A+kN < 2^608.
+ * The A-dependent terms are below 2^574 and kN < 2^608 - 2^596.
+ * For nonzero Q, v_p(Q) <= 607. Even assigning all q+1 A/d extras to
+ * one prime gives <=624. This is a bound on one raw entry, not cycle sums.
  *
  * Large-N fixtures below construct genuine integral polynomials and check
  * their identities/roots, but use tiny factor bases and do no collection.
@@ -16,27 +17,27 @@ static void relation_packed_envelope(void) {
   static const uint32_t multipliers[] = {1U, 2U, 2047U, 4095U};
   mpz_t n, kn, a, bound, term, limit;
   uint32_t bits, q, k, d, cases = 0, maximum = 0;
-  case_name = "512-bit-raw-exponent-envelope";
+  case_name = "596-bit-raw-exponent-envelope";
   CHECK(SIQS_PACKED_FACTOR_ROW_BITS == 22U);
   CHECK(SIQS_PACKED_FACTOR_ROW_MASK == 4194303U);
   CHECK(SIQS_PACKED_FACTOR_EXP_MAX == 1023U);
   CHECK(SIQS_MAX_A_PRIMES == 16U);
   CHECK(SIQS_EVAL_MAX_EXTRA_FACTORS == SIQS_MAX_A_PRIMES + 2U);
   CHECK(SIQS_HALF_INTERVAL_MAX <= (UINT32_C(1) << 30));
-  CHECK(MPU_SIQS_MAX_BITS <= 512U);
+  CHECK(MPU_SIQS_MAX_BITS == 596U);
   CHECK(SIQS_MULTIPLIER_MAX <= 4095U && SIQS_MULTIPLIER_EVEN_MAX <= 4094U);
   mpz_inits(n, kn, a, bound, term, limit, NULL);
-  mpz_set_ui(limit, 1); mpz_mul_2exp(limit, limit, 574);
-  for (bits = 1; bits <= 512; bits++) {
+  mpz_set_ui(limit, 1); mpz_mul_2exp(limit, limit, 608);
+  for (bits = 1; bits <= MPU_SIQS_MAX_BITS; bits++) {
     mpz_set_ui(n, 1); mpz_mul_2exp(n, n, bits); mpz_sub_ui(n, n, 1);
     for (q = 1; q <= SIQS_MAX_A_PRIMES; q++) {
       mpz_set_ui(a, UINT32_MAX); mpz_pow_ui(a, a, q);
       for (k = 0; k < sizeof(multipliers) / sizeof(*multipliers); k++) {
         mpz_mul_ui(kn, n, multipliers[k]);
-        if (bits == 512 && multipliers[k] == 2047U)
-          CHECK(mpz_sizeinbase(kn, 2) == 523U);
-        if (bits == 512 && multipliers[k] == 4095U)
-          CHECK(mpz_sizeinbase(kn, 2) == 524U);
+        if (bits == MPU_SIQS_MAX_BITS && multipliers[k] == 2047U)
+          CHECK(mpz_sizeinbase(kn, 2) == 607U);
+        if (bits == MPU_SIQS_MAX_BITS && multipliers[k] == 4095U)
+          CHECK(mpz_sizeinbase(kn, 2) == 608U);
         for (d = 1; d <= 2; d++) {
           uint32_t exponent;
           mpz_mul_ui(bound, a, d);
@@ -49,22 +50,22 @@ static void relation_packed_envelope(void) {
           mpz_add(bound, bound, term); mpz_add(bound, bound, kn);
           CHECK(mpz_cmp(bound, limit) < 0);
           exponent = (uint32_t)mpz_sizeinbase(bound, 2) - 1U + q + 1U;
-          CHECK(exponent <= 590U && exponent <= SIQS_PACKED_FACTOR_EXP_MAX);
+          CHECK(exponent <= 624U && exponent <= SIQS_PACKED_FACTOR_EXP_MAX);
           if (exponent > maximum) maximum = exponent;
           cases++;
         }
       }
     }
   }
-  CHECK(maximum == 590U);
+  CHECK(maximum == 624U);
   mpz_clears(n, kn, a, bound, term, limit, NULL);
-  printf("PASS relations: %u exact 1-512-bit envelope cases; raw exponent <=%u <1024\n",
-         cases, maximum);
+  printf("PASS relations: %u exact 1-%u-bit envelope cases; raw exponent <=%u <1024\n",
+         cases, MPU_SIQS_MAX_BITS, maximum);
 }
 
 static void relation_packed_boundaries(void) {
   static const uint32_t rows[] = {0U, 1U, 2097151U, 2097152U, 4194302U, 4194303U};
-  static const uint32_t exponents[] = {0U, 1U, 590U, 1022U, 1023U};
+  static const uint32_t exponents[] = {0U, 1U, 624U, 1022U, 1023U};
   siqs_raw_relation_t raw;
   mpz_t power;
   uint32_t word, i, j;
@@ -99,14 +100,14 @@ static void relation_large_polynomial(uint32_t q, uint32_t d,
   int point;
   memset(&ctx, 0, sizeof(ctx)); memset(fb, 0, sizeof(fb));
   memset(in_a, 0, sizeof(in_a));
-  ctx.params.bits = 512U; ctx.params.q_count = q; ctx.params.poly_d = d;
+  ctx.params.bits = MPU_SIQS_MAX_BITS; ctx.params.q_count = q; ctx.params.poly_d = d;
   ctx.params.fb_size = q + 2U;
   ctx.params.half_interval = SIQS_HALF_INTERVAL_MAX;
   ctx.sieve_length = 2U * ctx.params.half_interval;
   ctx.multiplier = 2047U;
   ctx.fb = fb; ctx.prime = primes; ctx.fb_in_a = in_a;
   ctx.root1 = root1; ctx.root2 = root2;
-  mpz_init_set_ui(ctx.n, 1); mpz_mul_2exp(ctx.n, ctx.n, 512U);
+  mpz_init_set_ui(ctx.n, 1); mpz_mul_2exp(ctx.n, ctx.n, MPU_SIQS_MAX_BITS);
   mpz_sub_ui(ctx.n, ctx.n, d == 2U ? 1U : 3U);
   mpz_init(ctx.kn); mpz_mul_ui(ctx.kn, ctx.n, ctx.multiplier);
   CHECK((mpz_fdiv_ui(ctx.kn, 8U) == 1U) == (d == 2U));
@@ -145,7 +146,7 @@ static void relation_large_polynomial(uint32_t q, uint32_t d,
   }
   CHECK(mpz_sgn(offset) == 0 || mpz_cmp(offset, poly.A) == 0);
   mpz_mul_ui(bound, poly.A, 9U);
-  mpz_set_ui(limit, 1U); mpz_mul_2exp(limit, limit, 574U);
+  mpz_set_ui(limit, 1U); mpz_mul_2exp(limit, limit, 608U);
   do {
     uint32_t gray = poly.b_index ^ (poly.b_index >> 1);
     mpz_set(expected_b, offset);
@@ -199,7 +200,7 @@ static void relation_large_polynomials(void) {
   static const uint32_t qs[] = {1U, 2U, 3U, 13U, 16U};
   uint64_t count = 0;
   uint32_t i, q, d, maximum = 0;
-  case_name = "512-bit-real-polynomial-helpers";
+  case_name = "596-bit-real-polynomial-helpers";
   if (extended) {
     for (q = 1; q <= SIQS_MAX_A_PRIMES; q++)
       for (d = 1; d <= 2; d++) relation_large_polynomial(q, d, &count, &maximum);
@@ -207,8 +208,8 @@ static void relation_large_polynomials(void) {
     for (i = 0; i < sizeof(qs) / sizeof(*qs); i++)
       for (d = 1; d <= 2; d++) relation_large_polynomial(qs[i], d, &count, &maximum);
   }
-  printf("PASS relations: 512-bit tiny-FB fixtures, %llu Gray polynomials, both d modes, max |Q| %u bits\n",
-         (unsigned long long)count, maximum);
+  printf("PASS relations: %u-bit tiny-FB fixtures, %llu Gray polynomials, both d modes, max |Q| %u bits\n",
+         MPU_SIQS_MAX_BITS, (unsigned long long)count, maximum);
 }
 
 static void relation_zero_polynomial(void) {

@@ -9,11 +9,13 @@
 # error "dmsiqs requires the pthread residual-first build"
 #endif
 
-#define DS_MPZ_BYTES ((MPU_SIQS_MAX_BITS + 7U) / 8U)
+#define DS_MPZ_BYTES ((DMSIQS_MAX_BITS + 7U) / 8U)
 #define DS_RELATION_FACTORS 1024U
-/* Wire v1 uses 21 row bits independently of the in-memory layout. */
+/* Both peers derive the wire layout from the factor-base size in setup. */
 #define DS_FACTOR_ROW_BITS 21U
 #define DS_FACTOR_ROW_MASK ((1U << DS_FACTOR_ROW_BITS) - 1U)
+#define DS_WIDE_FACTOR_ROW_BITS 22U
+#define DS_WIDE_FACTOR_ROW_MASK ((1U << DS_WIDE_FACTOR_ROW_BITS) - 1U)
 
 #if DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024
 # error "dmsiqs requires IEEE binary64 doubles"
@@ -30,7 +32,7 @@
 static void ds_put_mpz(ds_buf *buf, const mpz_t value) {
   unsigned char bytes[DS_MPZ_BYTES];
   size_t count = 0;
-  if (mpz_sgn(value) < 0 || mpz_sizeinbase(value, 2) > MPU_SIQS_MAX_BITS) {
+  if (mpz_sgn(value) < 0 || mpz_sizeinbase(value, 2) > DMSIQS_MAX_BITS) {
     buf->bad = 1;
     return;
   }
@@ -150,7 +152,7 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
             ctx->tlp_upper, NULL);
   if (!ds_get_mpz(r, ctx->n) || !mpz_odd_p(ctx->n)) goto invalid;
   p->bits = (uint32_t)mpz_sizeinbase(ctx->n, 2);
-  if (p->bits < DMSIQS_MIN_BITS || p->bits > MPU_SIQS_MAX_BITS) goto invalid;
+  if (p->bits < DMSIQS_MIN_BITS || p->bits > DMSIQS_MAX_BITS) goto invalid;
   ctx->multiplier = ds_get_u32(r);
   if (ctx->multiplier == 0 || ctx->multiplier > 4095U) goto invalid;
   mpz_mul_ui(ctx->kn, ctx->n, ctx->multiplier);
@@ -164,7 +166,8 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
   p->large_prime_bound = ds_get_u64(r);
   p->smooth_bound = ds_get_u64(r);
   p->log_scale = ds_get_double(r);
-  if (r->bad || p->fb_size > DS_FACTOR_ROW_MASK ||
+  if (r->bad || p->fb_size > DS_WIDE_FACTOR_ROW_MASK ||
+      p->fb_size > SIQS_PACKED_FACTOR_ROW_MASK ||
       p->fb_size <= p->q_count || p->sieve_start == 0 ||
       p->sieve_start > SIQS_POSTFILTER_MAX_SMALL ||
       p->sieve_start >= p->fb_size || p->q_count < 2 ||
@@ -174,6 +177,7 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
       p->half_interval > SIQS_HALF_INTERVAL_MAX ||
       (p->half_interval & (SIQS_SIEVE_ALIGN - 1U)) != 0 ||
       (p->max_large_primes != 2 && p->max_large_primes != 3) ||
+      (p->bits > MPU_SIQS_MAX_2LP_BITS && p->max_large_primes != 3) ||
       p->large_prime_bound > SIQS_LP_MAX || p->smooth_bound == 0 ||
       p->sieve_free_units >= SIQS_SIEVE_SCORE_TOP ||
       p->sieve_initial >= SIQS_SIEVE_SCORE_TOP ||
@@ -234,7 +238,13 @@ invalid:
   return mismatch ? -1 : 0;
 }
 
-static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw) {
+static unsigned ds_factor_row_bits(uint32_t fb_size) {
+  return fb_size <= DS_FACTOR_ROW_MASK ? DS_FACTOR_ROW_BITS : DS_WIDE_FACTOR_ROW_BITS;
+}
+
+static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw,
+                              uint32_t fb_size) {
+  unsigned row_bits = ds_factor_row_bits(fb_size);
   uint32_t i;
   uint8_t count = raw->lp3 > 1 ? 3U : raw->lp1 > 1 ? 2U : raw->lp2 > 1;
   if (raw->lp3 == 0 || raw->nfactors > DS_RELATION_FACTORS) return 0;
@@ -247,9 +257,10 @@ static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw) {
   for (i = 0; i < raw->nfactors; ++i) {
     uint32_t row = siqs_raw_factor_row(raw, i);
     uint32_t exponent = siqs_raw_factor_exponent(raw, i);
-    if (row > DS_FACTOR_ROW_MASK || exponent == 0 || exponent > SIQS_PACKED_FACTOR_EXP_MAX)
+    if (row > fb_size || row >= (1U << row_bits) || exponent == 0 ||
+        exponent > (UINT32_MAX >> row_bits) || exponent > SIQS_PACKED_FACTOR_EXP_MAX)
       return 0;
-    ds_put_u32(buf, row | (exponent << DS_FACTOR_ROW_BITS));
+    ds_put_u32(buf, row | (exponent << row_bits));
   }
   return !buf->bad;
 }
@@ -257,6 +268,8 @@ static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw) {
 static siqs_raw_relation_t *ds_decode_relation(siqs_ctx_t *ctx, ds_reader *r,
                                                mpz_t y) {
   uint64_t labels[3] = {1, 1, 1}, previous = ctx->largest_fb_prime;
+  unsigned row_bits = ds_factor_row_bits(ctx->params.fb_size);
+  uint32_t row_mask = (1U << row_bits) - 1U;
   uint32_t i, count, nfactors;
   siqs_factor_t factors[DS_RELATION_FACTORS];
   if (!ds_get_mpz(r, y) || mpz_cmp(y, ctx->n) >= 0) return NULL;
@@ -274,8 +287,8 @@ static siqs_raw_relation_t *ds_decode_relation(siqs_ctx_t *ctx, ds_reader *r,
     return NULL;
   for (i = 0; i < nfactors; ++i) {
     uint32_t packed = ds_get_u32(r);
-    uint32_t row = packed & DS_FACTOR_ROW_MASK;
-    uint32_t exponent = packed >> DS_FACTOR_ROW_BITS;
+    uint32_t row = packed & row_mask;
+    uint32_t exponent = packed >> row_bits;
     if (row > ctx->params.fb_size || exponent == 0 || exponent > SIQS_PACKED_FACTOR_EXP_MAX ||
         (i != 0 && row <= factors[i-1].row)) return NULL;
     factors[i].row = row;

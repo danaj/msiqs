@@ -28,6 +28,9 @@ Q = 42450204620755190797397639599411846697413
 LARGE_P = 1130782121458165970933310400475467850129589694000396133197827968827276669067
 LARGE_Q = 1356938545749799165119972480570561420155507632800475359837393562592732042417
 RSA_110 = 35794234179725868774991807832568455403003778024228226193532908190484670252364677411513516111204504060317568667
+RSA_160 = 2152741102718889701896015201312825429257773588845675980170497676778133145218859135673011059773491059602497907111585214302079314665202840140619946994927570407753
+# Balanced 596-bit composite with a factor base exceeding the legacy row width.
+WIDE_N = 170194974504884476813985478784207781584494864994318700976384382663093181718107560692178215394484201743463960273931585516699403276001081794459064508787260301606529625781139227492583
 
 CLAIM, GRANTED, BUSY, SETUP, FAMILY, ERROR, PING, PONG = 1, 2, 3, 4, 6, 14, 15, 16
 READY, DONE, RELATIONS, DIVISOR, PAUSE, PAUSED, END, ENDED = 5, 7, 8, 9, 10, 11, 12, 13
@@ -80,7 +83,7 @@ def receive(sock, deadline=None):
                     raise TimeoutError("waiting for worker frame")
                 sock.settimeout(remaining)
             magic, version, kind, length = HEADER.unpack(read_exact(sock, HEADER.size))
-            maximum = (16 if kind == SETUP else 1) * 1024 * 1024
+            maximum = (40 if kind == SETUP else 1) * 1024 * 1024
             assert magic == b"DMSQ" and version == 1 and length <= maximum
             body = read_exact(sock, length)
             if kind != PING:
@@ -1397,8 +1400,9 @@ def recovery(executable, timeout, fault_executable=None):
     print("PASS distributed recovery: initial worker rejection, 3LP host kill, torn-tail replay, new-address worker, and verified factors")
 
 
-def bounded_setup(executable, n, bits, *, force_3lp=False):
+def bounded_setup(executable, n, bits, *, force_3lp=False, force_fb_fallback=False):
     assert n.bit_length() == bits
+    compact = None
     # Capture a regular host's authoritative setup and one SAR assignment.
     # A raw connection to a real worker can then cap the polynomial budget
     # and exercise collection and drain without attempting a solve.
@@ -1412,11 +1416,27 @@ def bounded_setup(executable, n, bits, *, force_3lp=False):
             command.insert(1, "--3lp")
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
-            with accept_legacy_claim(listener) as capture:
-                setup, assignments = setup_mock(capture, "capture-large", timeout=120)
-                assert int.from_bytes(setup[1:1 + setup[0]], "big") == n
-                # Setup starts with N, k, then FB size, M, q, d, and LP count.
-                assert struct.unpack_from("!6I", setup, 1 + setup[0])[-1] == 3
+            if bits > 512:
+                with listener.accept()[0] as capture:
+                    capture.settimeout(120)
+                    compact, assignment = claim_compact_mock(capture, "capture-large")
+                    send(capture, NEED_FACTOR_BASE)
+                    kind, setup = receive(capture)
+                    assert kind == SETUP and setup
+            else:
+                with accept_legacy_claim(listener) as capture:
+                    setup, assignments = setup_mock(capture, "capture-large", timeout=120)
+                    assignment = assignments[0]
+            assert int.from_bytes(setup[1:1 + setup[0]], "big") == n
+            # Setup starts with N, k, then FB size, M, q, d, and LP count.
+            _, fb_size, _, _, _, lp_count = struct.unpack_from("!6I", setup, 1 + setup[0])
+            assert lp_count == 3
+            if force_fb_fallback:
+                assert fb_size >= 1 << 21 and len(setup) > 16 * 1024 * 1024
+                header_size = len(setup) - 9 * fb_size
+                mismatched = bytearray(compact)
+                mismatched[1 + header_size] ^= 1
+                compact = bytes(mismatched)
         except Exception:
             stop(process)
             log.seek(0)
@@ -1427,14 +1447,22 @@ def bounded_setup(executable, n, bits, *, force_3lp=False):
 
     with tempfile.TemporaryFile(mode="w+t") as log, worker(executable, "check-bounded", 1,
                                                            log=log, verbose=force_3lp) as (endpoint, process):
-        real, _ = claim(endpoint, process, features=CHECKPOINT_RSS_CLAIM)
+        real, _ = claim(endpoint, process, features=CHECKPOINT_RSS_CLAIM, compact_setup=compact)
         with real:
-            send(real, SETUP, setup)
-            assert receive(real, time.monotonic() + 120) == (READY, struct.pack("!I", 2))
-            family_id, limit, indices = assignments[0]
+            family_id, limit, indices = assignment
             budget = min(limit, 128)
+            family = struct.pack("!QI", family_id, budget) + indices
+            if compact is None:
+                send(real, SETUP, setup)
+                assert receive(real, time.monotonic() + 120) == (READY, struct.pack("!I", 2))
             started = time.monotonic()
-            send(real, FAMILY, struct.pack("!QI", family_id, budget) + indices)
+            send(real, FAMILY, family)
+            if compact is not None:
+                deadline = time.monotonic() + 120
+                if force_fb_fallback:
+                    assert receive(real, deadline) == (NEED_FACTOR_BASE, b"")
+                    send(real, SETUP, setup)
+                assert receive(real, deadline) == (READY, struct.pack("!II", 2, 1))
             records = 0
             checkpoints = []
             for end_kind, end_body in ((DONE, struct.pack("!QI", family_id, budget)), (PAUSED, b"")):
@@ -1484,7 +1512,23 @@ def bounded_setup(executable, n, bits, *, force_3lp=False):
         assert re.search(r"Started job on worker check-bounded .*?, setup [^)\n]+\)$", output, re.M), output[-2500:]
         assert ("Worker check-bounded sieve block" in output) == force_3lp, output[-2500:]
         assert "core-hours" in output, output[-2500:]
-    print(f"PASS {bits}-bit 3LP, {len(setup):,} setup bytes, {budget} polynomials and {records} originals in {elapsed:.2f}s with worker CPU accounting")
+    if compact is not None and not force_fb_fallback:
+        setup_summary = f"{len(compact):,} compact setup bytes"
+    else:
+        setup_kind = "fallback " if force_fb_fallback else ""
+        setup_summary = f"{len(setup):,} {setup_kind}setup bytes"
+    print(f"PASS {bits}-bit 3LP, {setup_summary}, {budget} polynomials and {records} originals in {elapsed:.2f}s with worker CPU accounting")
+
+
+def check_2lp_cofactor_size_limit(executable):
+    # Two primes with a 513-bit product, just beyond the forced 2LP limit.
+    n = (2**256 - 189) * (2**257 - 93)
+    with mock_listener() as (listener, endpoint):
+        result = subprocess.run([str(executable), "--worker", endpoint, "--2lp", str(n)],
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0 and "--2lp supports cofactors through 512 bits" in result.stderr, result.stderr
+        assert not select.select([listener], [], [], 0)[0], "host contacted a worker for an unsupported 2LP cofactor"
+    print("PASS distributed 2LP limit: 513-bit composite is rejected before contacting a worker")
 
 
 def main():
@@ -1495,7 +1539,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true", help="skip full factorizations")
     mode.add_argument("--recovery-only", action="store_true", help="run only the distributed journal recovery test")
-    parser.add_argument("--large", action="store_true", help="also check bounded RSA-110 and 499-bit worker collection")
+    parser.add_argument("--large", action="store_true", help="also check bounded worker collection through 596 bits")
     parser.add_argument("--timeout", type=int, default=600, help="timeout for the full solve in seconds")
     args = parser.parse_args()
     executable = args.executable.resolve()
@@ -1509,6 +1553,7 @@ def main():
         return
     no_worker = subprocess.run([str(executable), str(N)], text=True, capture_output=True, timeout=5)
     assert no_worker.returncode == 2 and "--worker" in no_worker.stderr
+    check_2lp_cofactor_size_limit(executable)
     check_local_worker(executable)
     protocol(executable)
     check_compact_setup(executable)
@@ -1532,6 +1577,8 @@ def main():
     if args.large:
         bounded_setup(executable, RSA_110, 364)
         bounded_setup(executable, LARGE_P * LARGE_Q, 499)
+        bounded_setup(executable, RSA_160, 530)
+        bounded_setup(executable, WIDE_N, 596, force_fb_fallback=True)
 
 
 if __name__ == "__main__":

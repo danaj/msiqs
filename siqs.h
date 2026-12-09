@@ -9,7 +9,8 @@
 #define MPU_SIQS_MIN_BITS   1U
 /* Arithmetic and policy-coverage limit, not a performance guarantee.
  * We have currently verified good performance through 400 bits. */
-#define MPU_SIQS_MAX_BITS 512U
+#define MPU_SIQS_MAX_BITS 596U
+#define MPU_SIQS_MAX_2LP_BITS 512U
 
 /* Parallel collection is optional; small/inline-solving policies stay serial. */
 #define PSIQS_MAX_THREADS 256U
@@ -31,7 +32,8 @@
  * Partition elements are not necessarily prime, and any partial splitting is
  * retained.  If no split is found, the sole element is n.  The SIQS stage is
  * attempted only when the post-trial cofactor is between MPU_SIQS_MIN_BITS
- * and MPU_SIQS_MAX_BITS, inclusive.
+ * and MPU_SIQS_MAX_BITS, inclusive. Above MPU_SIQS_MAX_2LP_BITS only
+ * the three-large-prime policies are available.
  *
  * n is not modified.  The caller owns all returned mpz_t values and the array.
  * Release both with gmp_siqs_free, without separately clearing/freeing its
@@ -56,9 +58,10 @@
  * Large-prime policy selection uses the post-trial cofactor size.
  * With flags == 0, SIQS chooses the default policy for that size.
  * The current tables select 3LP by default from 361 bits.
- * SIQS_OPTION_2LP selects the ordinary policy, which allows up to two
- * large primes. SIQS_OPTION_3LP requests 3LP wherever supported
- * (currently from 270 bits) and uses the ordinary policy elsewhere.
+ * SIQS_OPTION_2LP selects the ordinary policy through MPU_SIQS_MAX_2LP_BITS.
+ * Larger cofactors cannot be sieved in that mode. SIQS_OPTION_3LP requests
+ * 3LP wherever supported (currently from 270 bits) and uses the ordinary
+ * policy elsewhere.
  * Unknown flag bits and combining both LP flags are errors.
  *
  * Internal cofactor split always uses quiet, serial, default LP policies.

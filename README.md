@@ -61,10 +61,11 @@ The command-line options override that selection:
 ./msiqs --3lp -t 8 -vv INTEGER
 ```
 
-`--2lp` forces the ordinary policies. `--3lp` selects the separate `3lp_...`
-policy table for post-trial cofactors of 270 through 512 bits.  Uncovered
-sizes use the ordinary policies.  Recovery policies and internal
-cofactor-splitter calls retain their existing selection.
+`--2lp` forces the ordinary policies for post-trial cofactors through
+512 bits. `--3lp` selects the separate `3lp_...` policy table for cofactors
+of 270 through 596 bits. Smaller cofactors use the ordinary policies.
+Recovery policies and internal cofactor-splitter calls retain their
+existing selection.
 
 For large inputs, `--2lp` can reduce peak memory.  Factoring may take longer.
 
@@ -151,11 +152,13 @@ More comparisons can be seen in the [benchmarks document](docs/BENCHMARKS.md).
 
 ### Supported range
 
-Parameters cover inputs through 512 bits. Complete factoring runs have
-been verified through 430 bits, while the larger range has had component
-testing.  The design expectation of msiqs is to factor all composite
-inputs within its size range.  Composites with multiple factors are
-usually fully factored, but this is not guaranteed.
+The `msiqs` and `dmsiqs` policies cover post-trial cofactors through 596 bits.
+The 513–596-bit band uses 3-LP and starts from the 512-bit policy
+coefficients. Complete factorizations have been verified through 430 bits
+with `msiqs` and 463 bits (RSA-140) with `dmsiqs`. Larger inputs have had
+component testing. The design expectation of msiqs is to factor all composite
+inputs within its size range. Composites with multiple factors are usually
+fully factored, but this is not guaranteed.
 
 msiqs implements the Self-Initializing Quadratic Sieve, using small ECM
 internally to split relation cofactors.  It does not offer general-purpose

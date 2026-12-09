@@ -190,7 +190,7 @@ static int ds_worker_emit(siqs_ctx_t *ctx, const siqs_raw_relation_t *relation) 
   if (job->capabilities & DS_CLAIM_CPU_CHECKPOINTS) batch_limit -= DS_CPU_USAGE_BYTES;
   if (job->capabilities & DS_CLAIM_QUEUE_STATUS) batch_limit -= DS_QUEUE_STATUS_BYTES;
   job->record.size = 0;
-  if (!ds_encode_relation(&job->record, relation) ||
+  if (!ds_encode_relation(&job->record, relation, ctx->params.fb_size) ||
       job->record.bad || job->record.size > batch_limit - 4U)
     return 0;
   if (job->record.size > batch_limit - job->batch.size &&

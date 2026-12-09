@@ -523,10 +523,10 @@ static uint32_t siqs_resieve_model_cutoff(const siqs_resieve_model_t *m,
     SIQS_MULTIPLIER_CASCADE_FIRST_BITS
 # error "fixed multiplier cascade must not precede the relative cascade"
 #endif
-/* Packing and polynomial arithmetic have been bounded through 512 bits.
+/* Packing and polynomial arithmetic have been bounded through 596 bits.
  * The public maximum and policy coverage remain separately controlled. */
-#if MPU_SIQS_MAX_BITS > 512U
-# error "SIQS arithmetic bounds have only been validated through 512 bits"
+#if MPU_SIQS_MAX_BITS > 596U
+# error "SIQS arithmetic bounds have only been validated through 596 bits"
 #endif
 
 #define SIQS_SIEVE_SCORE_BITS 8U
@@ -557,10 +557,11 @@ static const siqs_multiplier_cascade_t siqs_multiplier_cascade = {
   ((1U << SIQS_PACKED_FACTOR_ROW_BITS) - 1U)
 #define SIQS_PACKED_FACTOR_EXP_MAX \
   (UINT32_MAX >> SIQS_PACKED_FACTOR_ROW_BITS)
-/* For N < 2^512 and k < 2^12, the validated q/M/d envelope gives
- * A < 2^512, |B| <= 9*A and |Q(x)| < 2^574.  A nonzero Q contributes
- * at most 573 copies of any prime; the A/d extras add at most 17.
- * Thus a raw exponent is <= 590, below this layout's 1023 ceiling.
+/* For N < 2^596 and k < 2^12, the validated q/M/d envelope gives
+ * A < 2^512 and |B| <= 9*A. The terms besides kN total less than
+ * 2^574, below the gap between kN and 2^608. A nonzero Q contributes
+ * at most 607 copies of any prime; the A/d extras add at most 17.
+ * Thus a raw exponent is <= 624, below this layout's 1023 ceiling.
  * Zero Q takes the divisor path instead.  Cycle sums use wide exponents.
  * The relation checker verifies the bound and packing boundaries. */
 #define SIQS_RAW_BLOCK_INITIAL (1U << 14)
@@ -960,6 +961,17 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RATIO(0.15231778066, -81, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
+    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 },
+  { "3lp_q13_extended", 513, 596,
+    3, 13, 12, 0, 0,
+    SIQS_POLICY_LINEAR(512.0, 0.0, 513),                    /* K_L     */
+    SIQS_POLICY_LINEAR(1536.0, 0.0, 513),                   /* K_R     */
+    16, 384, 160, 96, 0, 0,
+    /* Hold the 512-bit coefficients while the base and interval grow. */
+    SIQS_POLICY_LINEAR(0.299172, 0.0, 513),                 /* FB */
+    SIQS_POLICY_LINEAR(0.11410887, 0.0, 513),               /* M */
+    SIQS_POLICY_RATIO(0.15231778066, -162, 0, 50),           /* M ratio */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 }
 };
 
@@ -2071,7 +2083,11 @@ static void siqs_resolve_policy(siqs_policy_t *policy, uint32_t bits,
                                 const siqs_policy_band_t *profile) {
   const siqs_policy_band_t *band;
   memset(policy, 0, sizeof(*policy));
-  band = profile != NULL ? profile : siqs_policy_band(bits);
+  band = profile;
+  if (band == NULL && bits > MPU_SIQS_MAX_2LP_BITS)
+    band = siqs_tlp_policy_band(bits);
+  if (band == NULL)
+    band = siqs_policy_band(bits);
   if (bits < band->first_bits || bits > band->last_bits)
     croak("SIQS: policy %s does not cover %u bits", band->name, bits);
   policy->band = band;
@@ -7471,6 +7487,14 @@ static mpz_t *siqs_factor_with_journal(const mpz_t n, uint32_t *nfactors,
         siqs_verify_partition(n, &result);
         goto finish;
       }
+  }
+
+  if ((options & SIQS_OPTION_2LP) && bits > MPU_SIQS_MAX_2LP_BITS) {
+    /* Preserve an active journal for a run with a supported mode. */
+    if (journal != NULL)
+      croak("SIQS: --2lp supports cofactors through %u bits", MPU_SIQS_MAX_2LP_BITS);
+    fprintf(stderr, "SIQS: --2lp supports cofactors through %u bits\n", MPU_SIQS_MAX_2LP_BITS);
+    goto finish;
   }
 
 #ifdef SIQS_TIMING

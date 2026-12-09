@@ -68,7 +68,8 @@ void ds_put_bytes(ds_buf *b, const void *data, size_t size) {
   if (b->alloc < b->size + size) {
     size_t alloc = b->alloc ? b->alloc : 256;
     unsigned char *new_data;
-    while (alloc < b->size + size) alloc *= 2;
+    while (alloc < b->size + size)
+      alloc = alloc <= DS_SETUP_MAX / 2U ? alloc * 2U : DS_SETUP_MAX;
     new_data = realloc(b->data, alloc);
     if (new_data == NULL) {
       b->bad = 1;
@@ -349,13 +350,18 @@ static void wake_io(ds_peer *p) {
   /* A full pipe already has a pending wakeup. */
 }
 
+/* Large factor-base transfers get their own allowance in the queues. */
+static size_t queue_budget(unsigned type, size_t size) {
+  return type == DS_SETUP ? DS_QUEUE_MAX + size : DS_QUEUE_MAX;
+}
+
 /* The caller holds the peer lock. Outgoing nodes include their wire header. */
 static int queue_output(ds_peer *p, unsigned type,
                         const unsigned char *data, size_t size) {
   ds_node *node;
   unsigned char *header;
   if (!p->alive || p->stopping ||
-      p->output.bytes + sizeof(*node) + DS_HEADER_SIZE + size > DS_QUEUE_MAX)
+      p->output.bytes + sizeof(*node) + DS_HEADER_SIZE + size > queue_budget(type, size))
     return 0;
   node = malloc(sizeof(*node));
   if (node == NULL) return 0;
@@ -411,7 +417,8 @@ static int write_frame(ds_peer *p) {
 /* Called with the lock held. A partial body always has queue space reserved
  * since this I/O thread is the only producer of input. */
 static int has_input_room(const ds_peer *p) {
-  return p->input.bytes + sizeof(ds_node) + p->incoming.size <= DS_QUEUE_MAX;
+  return p->input.bytes + sizeof(ds_node) + p->incoming.size <=
+      queue_budget(p->incoming.type, p->incoming.size);
 }
 
 static int publish_input(ds_peer *p) {
@@ -577,7 +584,7 @@ int ds_peer_recv(ds_peer *p, ds_frame *frame, unsigned timeout_ms) {
   while (!p->input.head && p->alive && timeout_ms) {
     if (pthread_cond_timedwait(&p->changed, &p->lock, &deadline) != 0) break;
   }
-  backlogged = p->input.bytes > DS_QUEUE_MAX - DS_SETUP_MAX - sizeof(ds_node);
+  backlogged = p->input.bytes > DS_QUEUE_MAX / 2U - sizeof(ds_node);
   node = dequeue(&p->input);
   alive = p->alive;
   pthread_mutex_unlock(&p->lock);

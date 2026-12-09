@@ -682,7 +682,7 @@ static void check_policy_profiles(void) {
   case_name = "primary-and-recovery-K-values";
   memset(&ctx, 0, sizeof(ctx));
   ctx.largest_fb_prime = 1009;
-  for (bits = MPU_SIQS_MIN_BITS; bits <= MPU_SIQS_MAX_BITS; bits++) {
+  for (bits = MPU_SIQS_MIN_BITS; bits <= MPU_SIQS_MAX_2LP_BITS; bits++) {
     siqs_resolve_policy(&policy, bits, NULL);
     CHECK(policy.lp_multiplier >= 1.0);
     if (bits >= 246 && bits <= 269) {
@@ -835,6 +835,7 @@ static void suite_policies(void) {
   check_arithmetic_bounds();
   check_parameter_envelope();
   check_upper_policy_sweep();
+  check_extended_policy_sweep();
   check_first_sieved_bounds();
   check_allocation_errors();
 }

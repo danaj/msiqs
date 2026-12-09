@@ -117,12 +117,15 @@ that don't need them.
 
 Three-large-prime collection has its own sparse table,
 `siqs_tlp_policy_bands`, immediately after the ordinary table and before
-recovery policies. Its `3lp_...` rows currently cover 270 through 512 bits.
+recovery policies. Its `3lp_...` rows cover 270 through 596 bits.
 Selection uses the post-trial cofactor size: ordinary policies through
-360 bits, and 3LP from 361 bits. `--2lp` forces the ordinary policies;
+360 bits, and 3LP from 361 bits. `--2lp` forces the ordinary policies
+through 512 bits.
 `--3lp` selects the 3LP table wherever it covers the cofactor. Selection is
-local to one factorization call; uncovered sizes and internal cofactor
-splitters use the ordinary policies.
+local to one factorization call. Cofactors below 270 bits and internal
+cofactor splitters use the ordinary policies. The 513–596-bit 3LP
+band holds the 512-bit sizing coefficients as the factor base and sieve
+interval grow with the input.
 
 3LP routes eligible residuals through the guarded 2LP splitter up to `R2`.
 The batch GCD screens for a prime in `(P, U]`, and completion can accept

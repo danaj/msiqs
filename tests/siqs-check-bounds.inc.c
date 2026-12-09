@@ -43,7 +43,7 @@ static void check_arithmetic_bounds(void) {
         SIQS_PACKED_FACTOR_ROW_MASK * SIQS_MAX_POLYNOMIALS_PER_FB);
   parameters.bits = 401;
   CHECK(siqs_polynomial_limit(&parameters) == maximum_polynomials);
-  parameters.bits = 512;
+  parameters.bits = MPU_SIQS_MAX_BITS;
   CHECK(siqs_polynomial_limit(&parameters) == maximum_polynomials);
   parameters.fb_size = 1000;
   parameters.bits = 400;
@@ -53,7 +53,7 @@ static void check_arithmetic_bounds(void) {
       SIQS_SIEVE_ALIGN, 58368U, 963584U, 2408960U, 6535424U,
       SIQS_HALF_INTERVAL_MAX
     };
-    parameters.bits = 512;
+    parameters.bits = MPU_SIQS_MAX_BITS;
     for (i = 0; i < sizeof(intervals)/sizeof(*intervals); i++) {
       uint64_t span = 2U * (uint64_t)intervals[i], limit;
       parameters.half_interval = intervals[i];
@@ -289,6 +289,73 @@ static void check_upper_policy_sweep(void) {
   printf("PASS policies: 400-512, %u setup classes, %u synthetic-P bounds, "
          "both d modes, peak FB=%u M=%u, LP/R clips=%u/%u; no sieving\n",
          setups, bounds, maximum_fb, maximum_m, lp_clips, r_clips);
+}
+
+static void check_extended_policy_sweep(void) {
+  const uint32_t first = MPU_SIQS_MAX_2LP_BITS + 1U;
+  const siqs_policy_band_t *band = siqs_tlp_policy_band(first);
+  siqs_policy_t anchor;
+  siqs_ctx_t ctx = {0};
+  mpz_t upper;
+  uint32_t bits, edge, residue, maximum_fb = 0, maximum_m = 0;
+  case_name = "extended-3lp-policy-geometry";
+  CHECK(band != NULL && band->first_bits == first && band->last_bits == MPU_SIQS_MAX_BITS);
+  siqs_resolve_policy(&anchor, first - 1U, siqs_tlp_policy_band(first - 1U));
+  mpz_inits(ctx.n, ctx.tlp_upper, upper, NULL);
+  for (bits = first; bits <= MPU_SIQS_MAX_BITS; bits++) {
+    siqs_policy_t policy;
+    CHECK(siqs_initial_policy_band(bits, 0) == band);
+    CHECK(siqs_initial_policy_band(bits, SIQS_OPTION_3LP) == band);
+    siqs_resolve_policy(&policy, bits, band);
+    CHECK(policy.max_large_primes == 3 && policy.q_count == anchor.q_count);
+    CHECK(fabs(policy.fb_coefficient - anchor.fb_coefficient) < 1e-12);
+    CHECK(fabs(policy.interval_scale - anchor.interval_scale) < 1e-12);
+    CHECK(policy.lp_multiplier == anchor.lp_multiplier);
+    CHECK(policy.residual_multiplier == anchor.residual_multiplier);
+    CHECK(policy.fb_scale == anchor.fb_scale && policy.r2_scale == anchor.r2_scale);
+    for (edge = 0; edge < 2; edge++) {
+      for (residue = 1; residue < 8; residue += 2) {
+        mpz_set_ui(ctx.n, 1);
+        mpz_mul_2exp(ctx.n, ctx.n, edge ? bits : bits - 1U);
+        if (edge) mpz_sub_ui(ctx.n, ctx.n, 8U - residue);
+        else mpz_add_ui(ctx.n, ctx.n, residue);
+        siqs_select_parameters(&ctx.params, ctx.n, band);
+        CHECK(ctx.params.bits == bits);
+        CHECK(ctx.params.fb_size >= 1U && ctx.params.fb_size <= SIQS_PACKED_FACTOR_ROW_MASK);
+        CHECK(ctx.params.target_relations == ctx.params.fb_size + 1U + ctx.params.relation_extra);
+        CHECK(ctx.params.half_interval >= 4096 && ctx.params.half_interval <= SIQS_HALF_INTERVAL_MAX);
+        CHECK((ctx.params.half_interval & (SIQS_SIEVE_ALIGN - 1U)) == 0);
+        CHECK(siqs_polynomial_limit(&ctx.params) == UINT64_MAX / (2U * (uint64_t)ctx.params.half_interval));
+        if (ctx.params.fb_size > maximum_fb) maximum_fb = ctx.params.fb_size;
+        if (ctx.params.half_interval > maximum_m) maximum_m = ctx.params.half_interval;
+      }
+    }
+  }
+  CHECK(maximum_fb >= (UINT32_C(1) << 21));
+  CHECK(siqs_tlp_policy_band(MPU_SIQS_MAX_BITS + 1U) == NULL);
+
+  /* A large synthetic P exercises the capped R2 and the independent R3. */
+  case_name = "extended-3lp-residual-bounds";
+  ctx.largest_fb_prime = 154981283U;
+  siqs_set_large_prime_bounds(&ctx);
+  check_upper_bound_value(ctx.params.large_prime_bound, ctx.largest_fb_prime, 1,
+                          ctx.params.lp_multiplier, SIQS_LP_MAX);
+  check_upper_bound_value(ctx.params.smooth_bound, ctx.largest_fb_prime, ctx.largest_fb_prime,
+                          ctx.params.residual_multiplier * ctx.params.r2_scale, SIQS_RESIDUAL_PRODUCT_MAX);
+  siqs_mpz_set_u64(upper, ctx.params.large_prime_bound);
+  mpz_mul_ui(upper, upper, ctx.largest_fb_prime);
+  mpz_mul_ui(upper, upper, ctx.largest_fb_prime);
+  CHECK(mpz_cmp(ctx.tlp_upper, upper) == 0);
+  CHECK(mpz_sizeinbase(upper, 2) <= 128U);
+  mpz_root(upper, upper, 3);
+  mpz_mul_ui(upper, upper, 5);
+  mpz_fdiv_q_ui(upper, upper, 8);
+  CHECK(mpz_cmp_ui(upper, ctx.params.tlp_cutoff) == 0);
+  CHECK(ctx.params.sieve_hit_bound >= 2.0 * ctx.params.tlp_smooth_bound);
+  siqs_tlp_policy_clear(&ctx);
+  mpz_clears(ctx.n, ctx.tlp_upper, upper, NULL);
+  printf("PASS policies: %u-%u 3LP geometry, peak FB=%u M=%u, capped R2 and exact R3; no sieving\n",
+         first, MPU_SIQS_MAX_BITS, maximum_fb, maximum_m);
 }
 
 /* Only the cutoff arithmetic needs testing here: synthetic increasing
