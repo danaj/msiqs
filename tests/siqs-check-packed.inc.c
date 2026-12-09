@@ -17,9 +17,9 @@ static void relation_packed_envelope(void) {
   mpz_t n, kn, a, bound, term, limit;
   uint32_t bits, q, k, d, cases = 0, maximum = 0;
   case_name = "512-bit-raw-exponent-envelope";
-  CHECK(SIQS_PACKED_FACTOR_ROW_BITS == 21U);
-  CHECK(SIQS_PACKED_FACTOR_ROW_MASK == 2097151U);
-  CHECK(SIQS_PACKED_FACTOR_EXP_MAX == 2047U);
+  CHECK(SIQS_PACKED_FACTOR_ROW_BITS == 22U);
+  CHECK(SIQS_PACKED_FACTOR_ROW_MASK == 4194303U);
+  CHECK(SIQS_PACKED_FACTOR_EXP_MAX == 1023U);
   CHECK(SIQS_MAX_A_PRIMES == 16U);
   CHECK(SIQS_EVAL_MAX_EXTRA_FACTORS == SIQS_MAX_A_PRIMES + 2U);
   CHECK(SIQS_HALF_INTERVAL_MAX <= (UINT32_C(1) << 30));
@@ -58,17 +58,17 @@ static void relation_packed_envelope(void) {
   }
   CHECK(maximum == 590U);
   mpz_clears(n, kn, a, bound, term, limit, NULL);
-  printf("PASS relations: %u exact 1-512-bit envelope cases; raw exponent <=%u <2048\n",
+  printf("PASS relations: %u exact 1-512-bit envelope cases; raw exponent <=%u <1024\n",
          cases, maximum);
 }
 
 static void relation_packed_boundaries(void) {
-  static const uint32_t rows[] = {0U, 1U, 2097150U, 2097151U};
-  static const uint32_t exponents[] = {0U, 1U, 590U, 2046U, 2047U};
+  static const uint32_t rows[] = {0U, 1U, 2097151U, 2097152U, 4194302U, 4194303U};
+  static const uint32_t exponents[] = {0U, 1U, 590U, 1022U, 1023U};
   siqs_raw_relation_t raw;
   mpz_t power;
   uint32_t word, i, j;
-  case_name = "21-11-storage-boundaries";
+  case_name = "22-10-storage-boundaries";
   memset(&raw, 0, sizeof(raw));
   raw.lp2 = 71U; raw.nfactors = 1U; raw.factors.packed = &word;
   for (i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
@@ -78,12 +78,12 @@ static void relation_packed_boundaries(void) {
       CHECK(siqs_raw_factor_exponent(&raw, 0) == exponents[j]);
     }
   }
-  CHECK(siqs_pack_raw_factor(2097151U, 2047U) == UINT32_MAX);
+  CHECK(siqs_pack_raw_factor(4194303U, 1023U) == UINT32_MAX);
   /* Synthetic valuation endpoint, not a claimed polynomial relation. */
   mpz_init_set_ui(power, 1); mpz_mul_2exp(power, power, 573U);
   CHECK(siqs_remove_ui(power, 2U) == 573U && mpz_cmp_ui(power, 1U) == 0);
   mpz_clear(power);
-  puts("PASS relations: 21/11 row/exponent endpoints, combined UINT32_MAX word and v2=573");
+  puts("PASS relations: 22/10 row/exponent endpoints, combined UINT32_MAX word and v2=573");
 }
 
 static void relation_large_polynomial(uint32_t q, uint32_t d,
@@ -276,7 +276,7 @@ static void relation_packed_failures(void) {
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
   }
-  puts("PASS relations: row 2097152, exponent 2048, oversized words and invalid q/M/d rejected");
+  puts("PASS relations: row 4194304, exponent 1024, oversized words and invalid q/M/d rejected");
 #else
   puts("SKIP relations: fatal packed/envelope diagnostics require POSIX fork");
 #endif

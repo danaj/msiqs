@@ -1546,6 +1546,8 @@ static int ds_collect_relations(siqs_ctx_t *ctx, siqs_poly_t *dispatch,
 
   if (ctx->factor_found || siqs_relation_target_reached(ctx, target)) return 1;
   if (*poly_count >= max_polynomials) return 0;
+  if (ctx->params.fb_size > DS_FACTOR_ROW_MASK)
+    croak("DMSIQS: factor base exceeds the 21-bit worker protocol limit");
   ds_host_select_connection(state, ctx->distributed, ctx->params.max_large_primes);
   if (time_phases) summary.timing.since = ds_now();
   if (ctx->verbose > 1 && !state->targets_announced) {

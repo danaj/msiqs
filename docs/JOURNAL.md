@@ -209,7 +209,9 @@ This is the collection-attempt header.  Item count is one.  It contains:
 
 1. Post-trial cofactor `n`, as a magnitude.
 2. Multiplier `k`, as `u64`.
-3. Packed-factor row width, `u32(21)`.
+3. Packed-factor row width, as a `u32`. The writer uses 21 for factor bases
+   up to 2,097,151 entries and 22 for larger ones. The C reader accepts 21
+   and 22. The Python inspector also recognizes 23 and 24.
 4. Policy-name byte length (`u32`) and those bytes, without a terminator.
    For 3LP, the name ends with the ASCII compatibility tag
    `;tlp-policy-v1:r1:g1:e0:b0000000000000000`. The length includes the tag,
@@ -245,7 +247,9 @@ tlp_smooth_bound
 ```
 
 Row zero represents the sign. Factor-base entry zero supplies row one, and
-so on.  The header therefore preserves the meaning of every packed row.
+so on. The row width bounds the highest factor-base row and leaves the
+remaining bits of a 32-bit word for the exponent. Relation records encode
+the two values separately, regardless of the declared width.
 `k*n` is derived from the stored cofactor and multiplier.
 
 Replay validates the recorded cofactor, multiplier, SIQS parameters and
@@ -343,9 +347,9 @@ is implicitly 1.  An explicitly encoded exponent must be at least 2.
 
 The previous row starts at zero for each relation.  The first delta is the
 first row itself (which may be sign row zero); subsequent deltas must be
-positive.  Rows remain limited to 21 bits and exponents to 11 bits, preserving
-the existing factor-vector bounds.  ULEB128 has seven payload bits per byte,
-least significant group first, with bit 7 marking continuation.  Overlong,
+positive. The context declares the row width. Exponents are limited to the
+remaining bits of a 32-bit word. ULEB128 has seven payload bits per byte,
+least significant group first, with bit 7 marking continuation. Overlong,
 truncated and overflowing encodings are rejected.  Factor counts are checked
 before allocating vectors; decoded rows are checked against the context's
 factor base before use.

@@ -552,7 +552,7 @@ static const siqs_multiplier_cascade_t siqs_multiplier_cascade = {
 /* Retained partials dominate relation-side storage.  Pack their factor-base
  * row and exponent into one checked word, while leaving smooth relations wide
  * so their factor vectors can move directly into the full-relation array. */
-#define SIQS_PACKED_FACTOR_ROW_BITS 21U
+#define SIQS_PACKED_FACTOR_ROW_BITS 22U
 #define SIQS_PACKED_FACTOR_ROW_MASK \
   ((1U << SIQS_PACKED_FACTOR_ROW_BITS) - 1U)
 #define SIQS_PACKED_FACTOR_EXP_MAX \
@@ -560,7 +560,7 @@ static const siqs_multiplier_cascade_t siqs_multiplier_cascade = {
 /* For N < 2^512 and k < 2^12, the validated q/M/d envelope gives
  * A < 2^512, |B| <= 9*A and |Q(x)| < 2^574.  A nonzero Q contributes
  * at most 573 copies of any prime; the A/d extras add at most 17.
- * Thus a raw exponent is <= 590, below this layout's 2047 ceiling.
+ * Thus a raw exponent is <= 590, below this layout's 1023 ceiling.
  * Zero Q takes the divisor path instead.  Cycle sums use wide exponents.
  * The relation checker verifies the bound and packing boundaries. */
 #define SIQS_RAW_BLOCK_INITIAL (1U << 14)
@@ -2183,7 +2183,7 @@ static void siqs_select_parameters(siqs_parameters_t *p, const mpz_t n,
                      & ~(SIQS_SIEVE_ALIGN - 1);
   }
 
-  /* The 21-bit FB bound leaves ample room for sign/extra rows and the
+  /* The packed FB bound leaves ample room for sign/extra rows and the
    * collector's 512-relation retry limit in these u32 targets. */
   p->target_relations = p->fb_size + 1 + p->relation_extra;
 
@@ -6581,7 +6581,7 @@ static int siqs_relation_target_reached(const siqs_ctx_t *ctx, uint32_t target) 
   return siqs_relation_count(ctx) >= target;
 }
 
-/* Through 400 bits, the 512*FB guard is below 2^30 polynomials. Above it,
+/* Through 400 bits, the 512*FB guard is below 2^31 polynomials. Above it,
  * limit * (2M) <= UINT64_MAX bounds all candidate visits. Accepted/split
  * statistics count subsets of those visits, so their increments need no
  * hot checks. M >= 256 also leaves ample u64 headroom for reporting steps

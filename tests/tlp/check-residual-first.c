@@ -535,7 +535,7 @@ static void rf_recovery_reuse(void) {
         mpz_mul_ui(y[j],y[j],ctx.prime[single]);
       }
       for(i=2;i<span+2U;++i)if(j||i==single) {
-        unsigned exponent=j?2U:round==2?1024U:2U*(1U+round%3U);
+        unsigned exponent=j?2U:round==2?1020U:2U*(1U+round%3U);
         mpz_mul_ui(distinct,distinct,ctx.prime[i]);
         mpz_ui_pow_ui(power,ctx.prime[i],exponent);mpz_mul(norm[j],norm[j],power);
         mpz_ui_pow_ui(power,ctx.prime[i],exponent/2U);mpz_mul(y[j],y[j],power);

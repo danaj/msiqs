@@ -482,7 +482,8 @@ class Journal:
         require(n>0 and self.n%n==0,'context cofactor does not divide original input')
         multiplier=r.u64()
         require(1<=multiplier<=2047,'invalid multiplier')
-        require(r.u32()==21,'unsupported packed row width')
+        factor_row_bits=r.u32()
+        require(21<=factor_row_bits<=24,'invalid packed-factor row width')
         name=r.take(r.u32()).decode('ascii')
         params={name:r.u64() for name in UNSIGNED}
         for key in DOUBLES:
@@ -490,7 +491,7 @@ class Journal:
             require(math.isfinite(value),'non-finite parameter')
             params[key]=value
         fb_count=r.u32()
-        require(fb_count==params['fb_size'] and 0<fb_count<(1<<21),'invalid factor-base size')
+        require(fb_count==params['fb_size'] and 0<fb_count<(1<<factor_row_bits),'invalid factor-base size')
         require(1<=params['q_count']<=16 and params['poly_d'] in (1,2),'invalid polynomial geometry')
         require(params['max_large_primes']<=4,'unsupported large-prime mode')
         primes=[]
@@ -505,7 +506,7 @@ class Journal:
         self.bytes['factor_base']+=12*fb_count
         self.bytes['context_metadata']+=len(r.data)-12*fb_count
         self.primes=primes
-        self.active=dict(id=len(self.contexts)+1,n=str(n),bits=n.bit_length(),
+        self.active=dict(id=len(self.contexts)+1,n=str(n),bits=n.bit_length(),factor_row_bits=factor_row_bits,
                          multiplier=multiplier,policy=name,parameters=params,
                          pmax=primes[-1],initial_rng=initial_rng,relations=Counter(),families=0,raw_count=0,
                          snapshot=None,ended=False,samples=deque(maxlen=5000),sample_run=None,
@@ -515,6 +516,7 @@ class Journal:
     def batch_events(self, r, count, ctx):
         params=ctx['parameters'];width=max(1,(params['large_prime_bound'].bit_length()+7)//8)
         n=int(ctx['n']);magnitude_limit=(n.bit_length()+7)//8
+        exponent_max=(1<<(32-ctx['factor_row_bits']))-1
         for _ in range(count):
             kind,info=r.u8(),r.u8()
             if kind==2:
@@ -542,7 +544,7 @@ class Journal:
             for i in range(factors):
                 code=r.varint();delta=code>>1
                 exponent=r.varint() if code&1 else 1
-                require(1<=exponent<=2047 and (not (code&1) or exponent!=1),'invalid exponent')
+                require(1<=exponent<=exponent_max and (not (code&1) or exponent!=1),'invalid exponent')
                 require(i==0 or delta>0,'rows are not strictly increasing')
                 row+=delta
                 require(row<=params['fb_size'],'factor row outside factor base')

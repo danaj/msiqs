@@ -24,7 +24,7 @@ static void check_arithmetic_bounds(void) {
   /* Setup bounds suffice for target arithmetic and run-wide u64 statistics. */
   CHECK((uint64_t)SIQS_PACKED_FACTOR_ROW_MASK + 1U + UINT16_MAX < UINT32_MAX);
   CHECK((uint64_t)SIQS_PACKED_FACTOR_ROW_MASK * SIQS_MAX_POLYNOMIALS_PER_FB
-        < (UINT64_C(1) << 30));
+        < (UINT64_C(1) << 31));
   CHECK(maximum_polynomials < (UINT64_C(1) << 55));
   /* Even the loose upper bound of one solve retry per newly added relation
    * leaves room for a stopped, zero-polynomial family per worker per retry. */
@@ -314,7 +314,7 @@ static uint32_t check_sieve_start_fixture(double exponent, uint32_t floor) {
 
 static void check_first_sieved_bounds(void) {
   case_name = "omitted-prime-setup-bound";
-  CHECK(siqs_icbrt_u64(SIQS_PACKED_FACTOR_ROW_MASK) == 127U);
+  CHECK(siqs_icbrt_u64(SIQS_PACKED_FACTOR_ROW_MASK) == 161U);
   CHECK(check_sieve_start_fixture(0.0, 0) == 8U);
   CHECK(check_sieve_start_fixture(0.0, 258) == SIQS_POSTFILTER_MAX_SMALL);
   CHECK(check_sieve_start_fixture(0.5, 0) == 22U);

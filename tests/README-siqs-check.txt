@@ -60,7 +60,7 @@ it also constructs artificial 400/432/512-bit kN envelopes with multipliers
 Every B-sign combination of these families is checked against the norm.
 These are structural checks, not new supported factoring policies.
 The other suites cover full-width LP labels through UINT64_MAX, retained
-lookups after table growth, matrix columns beyond 65535 and row 2^21-1,
+lookups after table growth, matrix columns beyond 65535 and rows through 2^22-1,
 setup-only omitted-prime limits, and collector re-entry at a spent budget.
 Arithmetic and storage coverage does not establish practical 512-bit
 factoring support. See misc/siqs-tuning/audit512-20261011/REPORT.txt for the
@@ -252,9 +252,10 @@ overflow rejection without mutation, scratch reset, and a valid later cycle or
 dependency after an overflowing one. Artificial wide raw/full exponents test
 arithmetic limits; they do not claim such an overflow occurred on a real input.
 
-The packed-factor checks cover the 21-row/11-exponent layout: endpoint round
-trips, the combined UINT32_MAX word, and rejection of row 2097152 or exponent
-2048. Exact arithmetic verifies the conservative raw-exponent bound of 590
+The packed-factor checks cover the 22-bit row and 10-bit exponent layout.
+They round-trip the field endpoints and the combined UINT32_MAX word, and
+check that row 4194304 and exponent 1024 are rejected.
+Exact arithmetic verifies the conservative raw-exponent bound of 590
 over 1-512-bit input bounds, q=1..16, both d modes and multipliers through 4095.
 The default maximum multiplier 2047 makes a 512-bit kN at most 523 bits.
 

@@ -68,6 +68,28 @@ with tempfile.TemporaryDirectory(prefix='journal-info-',dir=RESULTS) as director
  assert len(result['runs'])==1 and result['runs'][0]['id']==0
  assert sum(result['byte_breakdown'].values())==len(data) and path.read_bytes()==data
  check('inspection, exact byte accounting and full mathematical verification')
+ assert result['contexts'][0]['factor_row_bits']==21
+ context=next(frame for frame in ff if frame[2][1]==2)
+ first_batch=next(frame for frame in batches if frame[2][4])
+ payload=data[context[0]+info.FRAME.size:context[1]]
+ width_offset=12+struct.unpack_from('<I',payload)[0]
+ for width in (20,22,23,24,25):
+  changed=bytearray(payload);struct.pack_into('<I',changed,width_offset,width)
+  prefix=rewrite(data[:first_batch[1]],context,payload=changed)
+  wider=tmp/f'width-{width}.journal';wider.write_bytes(prefix)
+  valid=21<=width<=24
+  cli(wider,'--verify-relations',ok=valid)
+  resumed=subprocess.run([str(EXE),'-t','1','--journal',str(wider),str(ONE)],
+                         capture_output=True,text=True,timeout=60)
+  if width==22:
+   assert resumed.returncode==0,resumed.stderr
+   assert wider.read_bytes().startswith(prefix)
+   assert inspect(wider,True)['contexts'][0]['factor_row_bits']==22
+  else:
+   error='this build cannot resume' if valid else 'invalid saved packed-factor row width'
+   assert resumed.returncode!=0 and error in resumed.stderr,resumed.stderr
+   assert wider.read_bytes()==prefix
+ check('legacy width written; 22-bit journal resumes; inspector accepts widths 21 to 24')
  assert json.loads(cli(path,'--json','--verify-relations').stdout)['relation_count']==result['relation_count']
  text=cli(path,'--eta').stdout
  assert 'N: '+str(ONE) in text and ' full, ' in text and 'Current target:' in text

@@ -21,6 +21,8 @@
 #endif
 #define SJ_TLP_BATCH_BYTES (16U * SIQS_JOURNAL_BATCH_BYTES)
 #define SJ_MAX_FRAME (64U * 1024U * 1024U)
+#define SJ_LEGACY_FACTOR_ROW_BITS 21U
+#define SJ_MAX_FACTOR_ROW_BITS 24U
 #define SJ_HEADER 56U
 #define SJ_MAGIC UINT32_C(0x4b4c424a)
 #define SJ_VERSION 2U
@@ -83,7 +85,7 @@ struct siqs_journal_t {
   int reading, read_only, have_frame, replaying, need_position, announced;
   sj_buffer batch;
   uint32_t events;
-  unsigned lp_bytes;
+  unsigned lp_bytes, factor_row_bits;
   mpz_t original;
 };
 
@@ -565,6 +567,7 @@ siqs_journal_t *gmp_siqs_journal_open(const char *path, mpz_srcptr n) {
   if (path == NULL || *path == 0 || (n != NULL && mpz_sgn(n) <= 0))
     croak("SIQS journal: expected a path and an optional positive input");
   j = (siqs_journal_t *)siqs_calloc(1, sizeof(*j));
+  j->factor_row_bits = SJ_LEGACY_FACTOR_ROW_BITS;
   j->path = (char *)siqs_malloc(strlen(path) + 1); strcpy(j->path, path);
   mpz_init(j->original);
   if (n != NULL) mpz_set(j->original, n);
@@ -674,7 +677,7 @@ static void sj_context(siqs_ctx_t *ctx, sj_buffer *b) {
   size_t tag_size = ctx->tlp_policy != NULL ? sizeof(sj_tlp_policy_tag) - 1U : 0;
   sj_check_binary64();
   sj_mpz(b, ctx->n); sj_u64(b, ctx->multiplier);
-  sj_u32(b, SIQS_PACKED_FACTOR_ROW_BITS); sj_u32(b, (uint32_t)(name + tag_size));
+  sj_u32(b, ctx->journal->factor_row_bits); sj_u32(b, (uint32_t)(name + tag_size));
   sj_bytes(b, ctx->params.policy_name, name);
   if (tag_size != 0) sj_bytes(b, sj_tlp_policy_tag, tag_size);
 #define SJ_PUT_U(field, type) sj_u64(b, (uint64_t)ctx->params.field);
@@ -824,8 +827,8 @@ static void siqs_journal_relation(siqs_ctx_t *ctx, const siqs_raw_relation_t *r)
   if (mpz_sgn(r->y) < 0 || size > SJ_MAX_FRAME - 26U)
     sj_error(j, "invalid relation magnitude");
   fixed = 10U + labels * j->lp_bytes + size;
-  /* A 21-bit row delta plus its flag takes at most four ULEB128 bytes;
-   * an explicit 11-bit exponent takes at most two. No per-factor reserves. */
+  /* The row delta plus its flag takes at most four ULEB128 bytes and an
+   * explicit exponent takes at most two. No per-factor reserves. */
   if (r->nfactors > (SJ_MAX_FRAME - fixed) / 6U)
     sj_error(j, "factor vector exceeds frame size limit");
   sj_reserve(b, fixed + 6U * r->nfactors);
@@ -919,6 +922,7 @@ static void sj_apply_attempt_partition(siqs_ctx_t *ctx, int saved_split) {
 static void sj_replay_batch(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
                              uint64_t *polynomials) {
   siqs_journal_t *j = ctx->journal; sj_reader r = sj_frame_reader(j);
+  uint32_t saved_exp_max = UINT32_MAX >> j->factor_row_bits;
   uint64_t expected_families = sj_get64(&r), polys = sj_get64(&r);
   uint32_t event;
   mpz_t y;
@@ -977,9 +981,11 @@ static void sj_replay_batch(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *famili
         uint32_t previous = i == 0 ? 0 : factors[i-1].row;
         uint32_t exponent = (code & 1U) ? sj_get_varint(&r) : 1;
         if (delta > ctx->params.fb_size - previous || (i != 0 && delta == 0) ||
-            exponent == 0 || exponent > SIQS_PACKED_FACTOR_EXP_MAX ||
+            exponent == 0 || exponent > saved_exp_max ||
             ((code & 1U) != 0 && exponent == 1))
           sj_error(j, "invalid factor vector");
+        if (exponent > SIQS_PACKED_FACTOR_EXP_MAX)
+          sj_error(j, "saved factor exponent exceeds this build's packed storage limit");
         factors[i].row = previous + delta;
         factors[i].exponent = exponent;
       }
@@ -1121,6 +1127,7 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
   siqs_journal_t *j = ctx->journal;
   siqs_parameters_t *p = &ctx->params;
   uint32_t bits = (uint32_t)mpz_sizeinbase(ctx->n, 2);
+  uint32_t factor_row_bits;
   size_t i, name_length;
   const unsigned char *name;
   uint64_t multiplier;
@@ -1142,8 +1149,13 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
     sj_error(j, "invalid saved multiplier");
   ctx->multiplier = (unsigned long)multiplier;
   mpz_mul_ui(ctx->kn, ctx->n, ctx->multiplier);
-  if (sj_get32(&r) != SIQS_PACKED_FACTOR_ROW_BITS)
-    sj_error(j, "unsupported saved packed-factor row width");
+  factor_row_bits = sj_get32(&r);
+  if (factor_row_bits < SJ_LEGACY_FACTOR_ROW_BITS || factor_row_bits > SJ_MAX_FACTOR_ROW_BITS)
+    sj_error(j, "invalid saved packed-factor row width");
+  if (factor_row_bits > SIQS_PACKED_FACTOR_ROW_BITS)
+    croak("SIQS journal %s: this build cannot resume %u-bit packed factor rows (supports up to %u bits)",
+          j->path, factor_row_bits, SIQS_PACKED_FACTOR_ROW_BITS);
+  j->factor_row_bits = factor_row_bits;
   name_length = sj_get32(&r);
   if (name_length == 0 || name_length > r.left)
     sj_error(j, "invalid saved policy name length");
@@ -1169,7 +1181,7 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
   if (p->bits != bits || p->policy_first_bits > bits || p->policy_last_bits < bits ||
       p->max_large_primes < 1 || p->max_large_primes > 3 ||
       p->q_count == 0 || p->q_count > SIQS_MAX_A_PRIMES ||
-      p->fb_size <= p->q_count || p->fb_size > SIQS_PACKED_FACTOR_ROW_MASK ||
+      p->fb_size <= p->q_count || p->fb_size >= (1U << factor_row_bits) ||
       p->poly_d != (mpz_fdiv_ui(ctx->kn, 8) == 1 ? 2U : 1U) ||
       p->half_interval < SIQS_SIEVE_ALIGN || p->half_interval > SIQS_HALF_INTERVAL_MAX ||
       (p->half_interval & (SIQS_SIEVE_ALIGN - 1U)) != 0 ||
@@ -1228,7 +1240,7 @@ static void sj_restore_context(siqs_ctx_t *ctx, int lp_mode) {
 static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
                       uint64_t *polynomials) {
   siqs_journal_t *j = ctx->journal; sj_buffer b = {NULL, 0, 0};
-  int ended = 0, saved_split = 0, existing; uint64_t relations_before;
+  int ended = 0, saved_split = 0, existing, have_context; uint64_t relations_before;
   if (j == NULL) return 0;
   j->lp_bytes = 1;
   {
@@ -1241,8 +1253,13 @@ static int sj_attach(siqs_ctx_t *ctx, siqs_poly_t *poly, uint64_t *families,
   j->saved_polynomials = *polynomials;
   j->saved_target = ctx->matrix_next_target;
 #endif
+  have_context = sj_peek(j);
+  if (!have_context) {
+    j->factor_row_bits = ctx->params.fb_size < (1U << SJ_LEGACY_FACTOR_ROW_BITS)
+                       ? SJ_LEGACY_FACTOR_ROW_BITS : SIQS_PACKED_FACTOR_ROW_BITS;
+  }
   sj_context(ctx, &b);
-  if (sj_peek(j)) {
+  if (have_context) {
     sj_reader rng;
     if (j->frame_type != SJ_CONTEXT || j->frame_count != 1 ||
         b.size != j->frame_size || memcmp(b.data, j->frame, b.size - 24U) != 0)

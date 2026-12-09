@@ -11,6 +11,9 @@
 
 #define DS_MPZ_BYTES ((MPU_SIQS_MAX_BITS + 7U) / 8U)
 #define DS_RELATION_FACTORS 1024U
+/* Wire v1 uses 21 row bits independently of the in-memory layout. */
+#define DS_FACTOR_ROW_BITS 21U
+#define DS_FACTOR_ROW_MASK ((1U << DS_FACTOR_ROW_BITS) - 1U)
 
 #if DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024
 # error "dmsiqs requires IEEE binary64 doubles"
@@ -161,7 +164,7 @@ static int ds_worker_setup(ds_reader *r, siqs_ctx_t *ctx,
   p->large_prime_bound = ds_get_u64(r);
   p->smooth_bound = ds_get_u64(r);
   p->log_scale = ds_get_double(r);
-  if (r->bad || p->fb_size > SIQS_PACKED_FACTOR_ROW_MASK ||
+  if (r->bad || p->fb_size > DS_FACTOR_ROW_MASK ||
       p->fb_size <= p->q_count || p->sieve_start == 0 ||
       p->sieve_start > SIQS_POSTFILTER_MAX_SMALL ||
       p->sieve_start >= p->fb_size || p->q_count < 2 ||
@@ -241,9 +244,13 @@ static int ds_encode_relation(ds_buf *buf, const siqs_raw_relation_t *raw) {
   if (count >= 1) ds_put_u64(buf, raw->lp2);
   if (count == 3) ds_put_u64(buf, raw->lp3);
   ds_put_u32(buf, raw->nfactors);
-  for (i = 0; i < raw->nfactors; ++i)
-    ds_put_u32(buf, siqs_pack_raw_factor(siqs_raw_factor_row(raw, i),
-                                        siqs_raw_factor_exponent(raw, i)));
+  for (i = 0; i < raw->nfactors; ++i) {
+    uint32_t row = siqs_raw_factor_row(raw, i);
+    uint32_t exponent = siqs_raw_factor_exponent(raw, i);
+    if (row > DS_FACTOR_ROW_MASK || exponent == 0 || exponent > SIQS_PACKED_FACTOR_EXP_MAX)
+      return 0;
+    ds_put_u32(buf, row | (exponent << DS_FACTOR_ROW_BITS));
+  }
   return !buf->bad;
 }
 
@@ -267,9 +274,9 @@ static siqs_raw_relation_t *ds_decode_relation(siqs_ctx_t *ctx, ds_reader *r,
     return NULL;
   for (i = 0; i < nfactors; ++i) {
     uint32_t packed = ds_get_u32(r);
-    uint32_t row = packed & SIQS_PACKED_FACTOR_ROW_MASK;
-    uint32_t exponent = packed >> SIQS_PACKED_FACTOR_ROW_BITS;
-    if (row > ctx->params.fb_size || exponent == 0 ||
+    uint32_t row = packed & DS_FACTOR_ROW_MASK;
+    uint32_t exponent = packed >> DS_FACTOR_ROW_BITS;
+    if (row > ctx->params.fb_size || exponent == 0 || exponent > SIQS_PACKED_FACTOR_EXP_MAX ||
         (i != 0 && row <= factors[i-1].row)) return NULL;
     factors[i].row = row;
     factors[i].exponent = exponent;

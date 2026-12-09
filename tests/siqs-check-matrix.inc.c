@@ -592,7 +592,7 @@ static void matrix_index_limits(void) {
   uint64_t *table = (uint64_t *)check_allocate(8U * 256U, sizeof(*table));
   nla_matrix_t matrix;
   unsigned long i;
-  case_name = "wide-column-and-21-bit-row-indices";
+  case_name = "wide-column-and-22-bit-row-indices";
   for (i = 0; i < first_tail; i++) prefix[i] = (uint32_t)i;
   cols[0].data = prefix; cols[0].weight = first_tail; input[0] = 8U;
   for (i = 0; i < 3UL; i++) {
@@ -649,7 +649,7 @@ static void matrix_index_limits(void) {
     free(scratch);
   }
   free(table);
-  puts("PASS matrix: column IDs 65535/65536/65537 and highest 21-bit factor-base row");
+  puts("PASS matrix: column IDs 65535/65536/65537 and highest 22-bit factor-base row");
 }
 
 static void matrix_final_batch(void) {
