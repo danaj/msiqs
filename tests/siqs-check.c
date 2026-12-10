@@ -585,10 +585,113 @@ static void check_real_polynomials(void) {
   fflush(stdout);
 }
 
+#if SIQS_ONE_HIT_WINDOWS
+static int check_one_hit_window_scores(const siqs_ctx_t *plain, siqs_ctx_t *window,
+                                       unsigned b) {
+  uint32_t peak, *scores = reference_sieve(plain, &peak);
+  uint32_t stored_peak = peak > SIQS_SIEVE_SCORE_MAX ? SIQS_SIEVE_SCORE_MAX : peak;
+  if (stored_peak > maximum_score) maximum_score = stored_peak;
+  for (unsigned repeat = 0; repeat < 2; ++repeat) {
+    siqs_run_sieve(window);
+    for (uint32_t pos = 0; pos < window->sieve_length; ++pos) {
+      uint32_t expected = scores[pos];
+      if (window->params.sieve_saturating && expected > SIQS_SIEVE_SCORE_MAX)
+        expected = SIQS_SIEVE_SCORE_MAX;
+      if (window->sieve[pos] != expected)
+        check_fail("q13 B=%u saturation=%u pass=%u pos=%u: expected %u, observed %u",
+                   b, (unsigned)window->params.sieve_saturating, repeat, pos,
+                   expected, (unsigned)window->sieve[pos]);
+    }
+    comparisons++;
+  }
+  free(scores);
+  return peak > SIQS_SIEVE_SCORE_MAX;
+}
+
+static void check_one_hit_windows(void) {
+  enum { fb_size = 6500, first_run = 3251 };
+  siqs_ctx_t ctx[2];
+  siqs_poly_t poly[2];
+  siqs_factor_array_t result[2];
+  mpz_t n;
+  case_name = "q13 one-hit windows";
+  /* (2^107 - 1) * (2^127 - 1). */
+  mpz_init_set_str(n, "27606985387162255149739023449107931668458716142620601169954803000803329", 10);
+  /* Use the same real A in both contexts. These 13 small A primes leave
+   * an eligible one-hit suffix even with a 2 KiB sieve. */
+  for (unsigned i = 0; i < 2; ++i) {
+    siqs_factor_array_init(&result[i], n);
+    siqs_ctx_init(&ctx[i], n, n, &result[i], NULL, 0);
+    case_ctx = &ctx[i];
+    ctx[i].params.q_count = 13;
+    ctx[i].params.max_large_primes = 3;
+    ctx[i].params.half_interval = 1024;
+    ctx[i].params.fb_size = fb_size;
+    ctx[i].buffer_relations = 1;
+    CHECK(siqs_ctx_allocate(&ctx[i]));
+    ctx[i].residual_first = i == 1;
+    siqs_poly_init(&ctx[i], &poly[i]);
+    mpz_set_ui(poly[i].A, 1);
+    for (uint32_t row = 32, j = 0; j < poly[i].q_count; ++row) {
+      CHECK(row < fb_size && ctx[i].prime[row] < ctx[i].sieve_length);
+      if (!ctx[i].fb[row].sqrt_kn) continue;
+      poly[i].a_index[j++] = row;
+      ctx[i].fb_in_a[row] = 1;
+      mpz_mul_ui(poly[i].A, poly[i].A, ctx[i].prime[row]);
+    }
+    mpz_mul_ui(poly[i].DA, poly[i].A, ctx[i].params.poly_d);
+  }
+  case_ctx = &ctx[1];
+  for (int sat = 0; sat <= 1; ++sat) {
+    int overflow = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+      ctx[i].params.sieve_raw_scores = 1;
+      ctx[i].params.sieve_saturating = sat;
+      memset(ctx[i].sieve_logp, sat ? SIQS_SIEVE_SCORE_TOP - 1U : 1U, first_run);
+      memset(ctx[i].sieve_logp + first_run, sat ? SIQS_SIEVE_SCORE_TOP / 2U : 2U,
+             fb_size - first_run);
+      if (sat) {
+        free(ctx[i].sieve_weight_end);
+        ctx[i].sieve_weight_end = NULL;
+      } else {
+        CHECK(ctx[i].sieve_weight_end != NULL);
+        ctx[i].sieve_weight_end[1] = first_run;
+        ctx[i].sieve_weight_end[2] = fb_size;
+      }
+      siqs_first_B_and_roots(&ctx[i], &poly[i]);
+    }
+    CHECK(mpz_cmp(poly[0].A, poly[1].A) == 0);
+    CHECK(ctx[0].root_window.first == 0 && ctx[1].root_window.first != 0);
+    for (unsigned b = 0; b <= 12; ++b) {
+      if (b != 0) {
+        CHECK(siqs_next_B(&ctx[0], &poly[0]));
+        CHECK(siqs_next_B(&ctx[1], &poly[1]));
+      }
+      /* Delay the build after bit 2 rises. It falls again at B index 12. */
+      if (b != 4)
+        overflow |= check_one_hit_window_scores(&ctx[0], &ctx[1], b);
+    }
+    CHECK(overflow == sat);
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    siqs_poly_clear(&ctx[i], &poly[i]);
+    siqs_ctx_clear(&ctx[i]);
+    gmp_siqs_free(result[i].values, result[i].count);
+    free(result[i].primality);
+  }
+  case_ctx = NULL;
+  mpz_clear(n);
+  puts("PASS sieve: q13 Gray windows against conventional roots in both score modes");
+}
+#endif
+
 static void suite_sieve(void) {
   check_tier_boundaries();
   check_two_hit_local();
   check_one_hit_and_maps();
+#if SIQS_ONE_HIT_WINDOWS
+  check_one_hit_windows();
+#endif
   check_oracle_overflow();
   check_real_polynomials();
   printf("PASS sieve: %u comparisons, maximum observed physical score %u/255\n",

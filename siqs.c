@@ -1298,6 +1298,26 @@ typedef struct {
 struct siqs_tlp_gcd_job;
 #endif
 
+#if SIQS_RESIDUAL_FIRST && !defined(SIQS_DEBUG)
+#define SIQS_ONE_HIT_WINDOWS 1
+#else
+#define SIQS_ONE_HIT_WINDOWS 0
+#endif
+
+#if SIQS_ONE_HIT_WINDOWS
+typedef struct {
+  uint32_t *hits;
+  size_t size, capacity;
+} siqs_window_hits_t;
+
+typedef struct {
+  siqs_window_hits_t lists[4];
+  const uint32_t *corrections;
+  uint32_t first, low_gray;
+  int valid;
+} siqs_root_window_t;
+#endif
+
 typedef struct siqs_ctx_t {
   mpz_srcptr original_n;
   mpz_t n;
@@ -1313,6 +1333,9 @@ typedef struct siqs_ctx_t {
   /* Roots stay ordered; equality represents a one-root factor-base prime. */
   uint32_t *root1;
   uint32_t *root2;
+#if SIQS_ONE_HIT_WINDOWS
+  siqs_root_window_t root_window;
+#endif
   uint8_t *sieve_logp;
   uint32_t *sieve_weight_end; /* Immutable indexed ends of equal-weight runs. */
   uint32_t *fb_reciprocal;
@@ -3610,6 +3633,44 @@ static void siqs_verify_polynomial(const siqs_ctx_t *ctx,
 }
 #endif
 
+#if SIQS_ONE_HIT_WINDOWS
+static void siqs_prepare_root_window(siqs_ctx_t *ctx, const siqs_poly_t *poly) {
+  siqs_root_window_t *window = &ctx->root_window;
+  uint32_t end = ctx->params.fb_size, length = ctx->sieve_length;
+  uint32_t first = ctx->params.sieve_start, upper = end;
+  window->first = 0;
+  window->low_gray = 0;
+  window->valid = 0;
+  /* Ordinary resieve needs both explicit roots. Each packed hit also
+   * needs its position to fit above the low 8-bit weight. */
+  if (!ctx->residual_first || ctx->params.max_large_primes != 3 ||
+      poly->q_count != 13U || !length || length >= (1U << 24U) ||
+      !ctx->last_single_root_prime || ctx->last_single_root_prime > length)
+    return;
+
+  uint64_t cutoff = (uint64_t)length * 3U;
+  while (first < upper) {
+    uint32_t mid = first + (upper - first) / 2U;
+    if (ctx->prime[mid] < cutoff)
+      first = mid + 1U;
+    else
+      upper = mid;
+  }
+  if (end - first < 5200U || first < ctx->params.sieve_start + ctx->block_prime_count)
+    return;
+  /* In the suffix, root1 tracks the anchor for the current high Gray
+   * bits. root2 holds p minus the shorter forward gap to the other root. */
+  for (uint32_t i = first; i < end; ++i) {
+    uint32_t p = ctx->prime[i], a = ctx->root1[i], b = ctx->root2[i];
+    uint32_t gap = b - a, back = p - gap;
+    ctx->root1[i] = gap <= back ? a : b;
+    ctx->root2[i] = p - (gap <= back ? gap : back);
+  }
+  window->corrections = poly->corrections;
+  window->first = first;
+}
+#endif
+
 static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
   uint32_t i, j, last_single_root_prime = 2;
   mpz_t adiv;
@@ -3670,6 +3731,9 @@ static void siqs_first_B_and_roots(siqs_ctx_t *ctx, siqs_poly_t *poly) {
    * later polynomials and blocks translate both roots by the same amount. */
   ctx->last_single_root_prime = last_single_root_prime;
   siqs_set_special_corrections(ctx, poly);
+#if SIQS_ONE_HIT_WINDOWS
+  siqs_prepare_root_window(ctx, poly);
+#endif
 #ifdef SIQS_DEBUG
   siqs_verify_polynomial(ctx, poly);
 #endif
@@ -3757,6 +3821,49 @@ static INLINE void siqs_update_roots(const uint32_t *RESTRICT corrections,
   }
 }
 
+#if SIQS_ONE_HIT_WINDOWS
+/* High Gray bits move one representative; its short forward gap stays fixed. */
+static INLINE void siqs_step_window_anchor(const uint32_t *RESTRICT prime,
+    const uint32_t *RESTRICT corrections, uint32_t *RESTRICT q,
+    uint32_t first, uint32_t end, int subtract_from_B) {
+  if (subtract_from_B) {
+    for (uint32_t i = first; i < end; ++i) {
+      uint32_t t = q[i] + corrections[i], p = prime[i];
+      q[i] = t >= p ? t - p : t;
+    }
+  } else {
+    for (uint32_t i = first; i < end; ++i) {
+      uint32_t t = q[i], c = corrections[i], p = prime[i];
+      q[i] = (t - c) + (p & (0U - (uint32_t)(t < c)));
+    }
+  }
+}
+#endif
+
+static INLINE void siqs_update_family_roots(siqs_ctx_t *ctx,
+                                            const uint32_t *corrections,
+                                            int subtract_from_B,
+                                            uint32_t bit, uint32_t gray) {
+  uint32_t end = ctx->params.fb_size;
+#if SIQS_ONE_HIT_WINDOWS
+  siqs_root_window_t *window = &ctx->root_window;
+  if (window->first) {
+    window->low_gray = gray & 3U;
+    if (bit >= 2U) {
+      window->valid = 0;
+      siqs_step_window_anchor(ctx->prime, corrections, ctx->root1,
+                              window->first, end, subtract_from_B);
+    }
+    end = window->first;
+  }
+#else
+  (void)bit;
+  (void)gray;
+#endif
+  siqs_update_roots(corrections, ctx->prime, ctx->root1, ctx->root2,
+                    subtract_from_B, 1U, end);
+}
+
 static int siqs_next_B(siqs_ctx_t *ctx, siqs_poly_t *poly) {
   uint32_t bit, gray;
   int subtract_from_B;
@@ -3776,8 +3883,7 @@ static int siqs_next_B(siqs_ctx_t *ctx, siqs_poly_t *poly) {
   {
     const uint32_t *corrections = poly->corrections
                                 + (size_t)bit * ctx->params.fb_size;
-    siqs_update_roots(corrections, ctx->prime, ctx->root1, ctx->root2,
-                      subtract_from_B, 1, ctx->params.fb_size);
+    siqs_update_family_roots(ctx, corrections, subtract_from_B, bit, gray);
   }
   siqs_compute_C(ctx, poly);
 #ifdef SIQS_DEBUG
@@ -4054,6 +4160,97 @@ static void siqs_set_q1_sieve_scores(siqs_ctx_t *ctx,
 #include "siqs_sieve_kernel_inc.c"
 #undef SIQS_SATURATING_KERNEL
 
+#if SIQS_ONE_HIT_WINDOWS
+static INLINE uint32_t siqs_window_add(uint32_t r, uint32_t c, uint32_t p) {
+  uint32_t t = r + c;
+  return t >= p ? t - p : t;
+}
+
+static INLINE uint32_t *siqs_window_reserve(siqs_window_hits_t *list, size_t extra) {
+  if (list->capacity - list->size < extra) {
+    size_t capacity = list->capacity ? list->capacity * 2U : 4096U;
+    if (capacity - list->size < extra)
+      capacity = list->size + extra;
+    list->hits = siqs_realloc(list->hits,
+                              siqs_array_size(capacity, sizeof(*list->hits)));
+    list->capacity = capacity;
+  }
+  return list->hits + list->size;
+}
+
+static INLINE uint32_t *siqs_window_append(uint32_t *out, uint32_t position,
+                                          uint32_t length, uint8_t weight) {
+  /* A miss leaves the cursor in place for the next hit to overwrite. */
+  *out = (position << 8U) | weight;
+  return out + (position < length);
+}
+
+/* Derive the roots for the four low Gray masks from the same anchor. */
+static INLINE void siqs_window_emit_prime(uint32_t *out[4], uint32_t length,
+    uint32_t p, uint32_t anchor, uint32_t wrap, uint32_t c0, uint32_t c1, uint8_t weight) {
+  uint32_t gap = p - wrap;
+  uint32_t r1 = siqs_window_add(anchor, c0, p), r2 = siqs_window_add(anchor, c1, p);
+  uint32_t roots[4] = {anchor, r1, r2, siqs_window_add(r1, c1, p)};
+  for (unsigned g = 0; g < 4U; ++g) {
+    uint32_t r = roots[g], wrapped = r - wrap;
+    out[g] = siqs_window_append(out[g], r < wrapped ? r : wrapped, length, weight);
+    if (gap < length)
+      out[g] = siqs_window_append(out[g], r + gap, length, weight);
+  }
+}
+
+static NOINLINE void siqs_build_window_hits(siqs_ctx_t *ctx) {
+  siqs_root_window_t *window = &ctx->root_window;
+  const uint32_t *RESTRICT primes = ctx->prime;
+  const uint32_t *RESTRICT root1 = ctx->root1, *RESTRICT root2 = ctx->root2;
+  uint32_t end = ctx->params.fb_size, length = ctx->sieve_length;
+  const uint32_t *RESTRICT c0 = window->corrections, *RESTRICT c1 = c0 + end;
+  uint32_t i = window->first;
+  for (unsigned g = 0; g < 4U; ++g)
+    window->lists[g].size = 0;
+  while (i < end) {
+    uint32_t stop = end - i > 1024U ? i + 1024U : end;
+    uint8_t run_weight = ctx->sieve_logp[i];
+    uint32_t run_end = ctx->sieve_weight_end ? ctx->sieve_weight_end[run_weight] : 0U;
+    int uniform = run_end > i && run_end <= end;
+    if (uniform && run_end < stop)
+      stop = run_end;
+    uint32_t *out[4];
+    for (unsigned g = 0; g < 4U; ++g)
+      out[g] = siqs_window_reserve(&window->lists[g], 2U * (stop - i));
+    if (uniform) {
+      for (; i < stop; ++i)
+        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i], c0[i], c1[i], run_weight);
+    } else {
+      for (; i < stop; ++i)
+        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i], c0[i], c1[i], ctx->sieve_logp[i]);
+    }
+    for (unsigned g = 0; g < 4U; ++g)
+      window->lists[g].size = (size_t)(out[g] - window->lists[g].hits);
+  }
+  window->valid = 1;
+}
+
+static NOINLINE void siqs_apply_window_hits(siqs_ctx_t *ctx) {
+  const siqs_root_window_t *window = &ctx->root_window;
+  const siqs_window_hits_t *list = &window->lists[window->low_gray];
+  uint8_t *RESTRICT sieve = ctx->sieve;
+  const uint32_t *RESTRICT hits = list->hits;
+  size_t count = list->size;
+  if (ctx->params.sieve_saturating) {
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t hit = hits[i];
+      siqs_sieve_add_sat(sieve + (hit >> 8U), (uint8_t)hit);
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t hit = hits[i];
+      siqs_sieve_add(sieve + (hit >> 8U), (uint8_t)hit);
+    }
+  }
+}
+#endif
+
 /* Bound |Q| for every A allowed by the q>=2 chooser contract. Write K=kN,
  * D=d*A and h=q+2*(d-1). Each CRT term H_i is below A/2; Gray changes only
  * its sign, and d=2 may add A for parity. Thus |2*B| <= h*A throughout a
@@ -4281,7 +4478,7 @@ static void siqs_advance_block_roots(
 }
 
 /* Keep the block-management loop out of the standard-sieve dispatch. */
-static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx) {
+static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx, uint32_t prime_end) {
   size_t first = ctx->params.sieve_start, count = ctx->block_prime_count;
   uint32_t offset = 0;
   uint8_t initial = siqs_sieve_byte_initial(ctx);
@@ -4316,18 +4513,26 @@ static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx) {
   if (ctx->params.sieve_saturating)
     siqs_run_sieve_kernel_sat(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
                         ctx->root2, ctx->sieve_logp, first + count,
-                        ctx->params.fb_size, ctx->last_single_root_prime,
+                        prime_end, ctx->last_single_root_prime,
                         ctx->sieve_weight_end);
   else
     siqs_run_sieve_kernel(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
                         ctx->root2, ctx->sieve_logp, first + count,
-                        ctx->params.fb_size, ctx->last_single_root_prime,
+                        prime_end, ctx->last_single_root_prime,
                         ctx->sieve_weight_end);
 }
 
 static void siqs_run_sieve(siqs_ctx_t *ctx) {
+  uint32_t prime_end = ctx->params.fb_size;
+#if SIQS_ONE_HIT_WINDOWS
+  if (ctx->root_window.first) {
+    prime_end = ctx->root_window.first;
+    if (!ctx->root_window.valid)
+      siqs_build_window_hits(ctx);
+  }
+#endif
   if (ctx->block_prime_count != 0) {
-    siqs_run_blocked_sieve(ctx);
+    siqs_run_blocked_sieve(ctx, prime_end);
   } else {
     uint8_t *sieve = ctx->sieve;
     uint32_t length = ctx->sieve_length;
@@ -4335,14 +4540,18 @@ static void siqs_run_sieve(siqs_ctx_t *ctx) {
     if (ctx->params.sieve_saturating)
       siqs_run_sieve_kernel_sat(sieve, length, ctx->prime, ctx->root1, ctx->root2,
                           ctx->sieve_logp, ctx->params.sieve_start,
-                          ctx->params.fb_size, ctx->last_single_root_prime,
+                          prime_end, ctx->last_single_root_prime,
                           ctx->sieve_weight_end);
     else
       siqs_run_sieve_kernel(sieve, length, ctx->prime, ctx->root1, ctx->root2,
                           ctx->sieve_logp, ctx->params.sieve_start,
-                          ctx->params.fb_size, ctx->last_single_root_prime,
+                          prime_end, ctx->last_single_root_prime,
                           ctx->sieve_weight_end);
   }
+#if SIQS_ONE_HIT_WINDOWS
+  if (ctx->root_window.first)
+    siqs_apply_window_hits(ctx);
+#endif
 }
 
 static void siqs_clear_candidate_map(siqs_ctx_t *ctx) {
@@ -6948,6 +7157,10 @@ static int siqs_ctx_allocate(siqs_ctx_t *ctx) {
 
 static void siqs_ctx_clear(siqs_ctx_t *ctx) {
   uint32_t i;
+#if SIQS_ONE_HIT_WINDOWS
+  for (unsigned g = 0; g < 4U; ++g)
+    free(ctx->root_window.lists[g].hits);
+#endif
 #if SIQS_RESIDUAL_FIRST
   siqs_rf_clear(ctx);
 #endif
