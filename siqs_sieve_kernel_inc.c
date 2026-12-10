@@ -18,6 +18,7 @@
 #define siqs_sieve_three_hit_range siqs_sieve_three_hit_range_sat
 #define siqs_sieve_fixed_local_root siqs_sieve_fixed_local_root_sat
 #define siqs_sieve_fixed_local_ranges siqs_sieve_fixed_local_ranges_sat
+#define siqs_sieve_sparse_bounded siqs_sieve_sparse_bounded_sat
 #define siqs_run_sieve_kernel siqs_run_sieve_kernel_sat
 #endif
 
@@ -493,6 +494,41 @@ static void siqs_run_sieve_kernel(
 # undef SIQS_SIEVE_LARGE_RANGE
 }
 
+#if SIQS_ONE_HIT_WINDOWS
+/* In the full-span variable-hit range, avoid scattering the last few
+ * stores past the logical sieve. Up to two pairs can remain at the tail.
+ * The family certificate bounds the primes that can have equal roots. */
+static NOINLINE size_t siqs_sieve_sparse_bounded(
+    uint8_t *RESTRICT sieve, uint32_t length,
+    const uint32_t *RESTRICT prime, const uint32_t *RESTRICT root1,
+    const uint32_t *RESTRICT root2, const uint8_t *RESTRICT logp,
+    size_t i, size_t end, uint32_t last_single_root_prime) {
+  uint32_t bound = length / 6U;
+  for (; i < end && prime[i] <= bound && prime[i] <= last_single_root_prime; i++) {
+    if (root1[i] == root2[i])
+      siqs_sieve_one_root(sieve, length, root1[i], prime[i], logp[i]);
+    else
+      siqs_sieve_two_roots(sieve, length, root1[i], root2[i], prime[i], logp[i]);
+  }
+  for (; i < end && prime[i] <= bound; i++) {
+    uint32_t p = prime[i], a = root1[i], b = root2[i];
+    uint8_t w = logp[i];
+    size_t pos = 0, step = (size_t)2U * p;
+    for (; pos + step <= length; pos += step) {
+      siqs_sieve_add(sieve + pos + a, w);
+      siqs_sieve_add(sieve + pos + b, w);
+      siqs_sieve_add(sieve + pos + a + p, w);
+      siqs_sieve_add(sieve + pos + b + p, w);
+    }
+    if (pos + a < length) siqs_sieve_add(sieve + pos + a, w);
+    if (pos + b < length) siqs_sieve_add(sieve + pos + b, w);
+    if (pos + a + p < length) siqs_sieve_add(sieve + pos + a + p, w);
+    if (pos + b + p < length) siqs_sieve_add(sieve + pos + b + p, w);
+  }
+  return i;
+}
+#endif
+
 #undef SIQS_ONE_HIT_PREFETCH_DISTANCE
 
 #ifdef SIQS_SATURATING_KERNEL
@@ -508,5 +544,6 @@ static void siqs_run_sieve_kernel(
 #undef siqs_sieve_three_hit_range
 #undef siqs_sieve_fixed_local_root
 #undef siqs_sieve_fixed_local_ranges
+#undef siqs_sieve_sparse_bounded
 #undef siqs_run_sieve_kernel
 #endif

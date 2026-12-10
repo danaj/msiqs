@@ -4478,8 +4478,16 @@ static void siqs_advance_block_roots(
   }
 }
 
-/* Keep the block-management loop out of the standard-sieve dispatch. */
-static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx, uint32_t prime_end) {
+/* Keep block management out of the standard sieve dispatch. Specialize
+ * the bounded-tail flag to preserve the stock blocked path. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static INLINE void siqs_run_blocked_sieve_impl(siqs_ctx_t *ctx, uint32_t prime_end,
+                                               int bounded_tail) {
+#if !SIQS_ONE_HIT_WINDOWS
+  (void)bounded_tail;
+#endif
   size_t first = ctx->params.sieve_start, count = ctx->block_prime_count;
   uint32_t offset = 0;
   uint8_t initial = siqs_sieve_byte_initial(ctx);
@@ -4511,17 +4519,41 @@ static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx, uint32_t prime_end)
    * the final partial block and localized one-hit padding stripe.
    * Sparse primes contribute only after all dense blocks are complete, so
    * no genuine sparse contribution is subsequently erased. */
-  if (ctx->params.sieve_saturating)
+  size_t sparse_first = first + count;
+  if (ctx->params.sieve_saturating) {
+#if SIQS_ONE_HIT_WINDOWS
+    if (bounded_tail)
+      sparse_first = siqs_sieve_sparse_bounded_sat(
+          ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1, ctx->root2,
+          ctx->sieve_logp, sparse_first, prime_end, ctx->last_single_root_prime);
+#endif
     siqs_run_sieve_kernel_sat(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
-                        ctx->root2, ctx->sieve_logp, first + count,
+                        ctx->root2, ctx->sieve_logp, sparse_first,
                         prime_end, ctx->last_single_root_prime,
                         ctx->sieve_weight_end);
-  else
+  } else {
+#if SIQS_ONE_HIT_WINDOWS
+    if (bounded_tail)
+      sparse_first = siqs_sieve_sparse_bounded(
+          ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1, ctx->root2,
+          ctx->sieve_logp, sparse_first, prime_end, ctx->last_single_root_prime);
+#endif
     siqs_run_sieve_kernel(ctx->sieve, ctx->sieve_length, ctx->prime, ctx->root1,
-                        ctx->root2, ctx->sieve_logp, first + count,
+                        ctx->root2, ctx->sieve_logp, sparse_first,
                         prime_end, ctx->last_single_root_prime,
                         ctx->sieve_weight_end);
+  }
 }
+
+static NOINLINE void siqs_run_blocked_sieve(siqs_ctx_t *ctx, uint32_t prime_end) {
+  siqs_run_blocked_sieve_impl(ctx, prime_end, 0);
+}
+
+#if SIQS_ONE_HIT_WINDOWS
+static NOINLINE void siqs_run_blocked_sieve_q13(siqs_ctx_t *ctx, uint32_t prime_end) {
+  siqs_run_blocked_sieve_impl(ctx, prime_end, 1);
+}
+#endif
 
 static void siqs_run_sieve(siqs_ctx_t *ctx) {
   uint32_t prime_end = ctx->params.fb_size;
@@ -4530,6 +4562,11 @@ static void siqs_run_sieve(siqs_ctx_t *ctx) {
     prime_end = ctx->root_window.first;
     if (!ctx->root_window.valid)
       siqs_build_window_hits(ctx);
+    if (ctx->block_prime_count != 0) {
+      siqs_run_blocked_sieve_q13(ctx, prime_end);
+      siqs_apply_window_hits(ctx);
+      return;
+    }
   }
 #endif
   if (ctx->block_prime_count != 0) {

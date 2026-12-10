@@ -608,6 +608,47 @@ static int check_one_hit_window_scores(const siqs_ctx_t *plain, siqs_ctx_t *wind
   return peak > SIQS_SIEVE_SCORE_MAX;
 }
 
+static void check_q13_bounded_tail(void) {
+  enum { length = 1024, block_length = 64, window_first = 4 };
+  static const uint32_t periods[] = {2, 97, 127, 199, 3U * length + 7U};
+  uint32_t hit = (17U << 8U) | 1U;
+  siqs_ctx_t ctx;
+  case_name = "q13 blocked sparse tail";
+  case_ctx = &ctx;
+  synthetic_init(&ctx, length, periods, sizeof(periods) / sizeof(periods[0]));
+  /* Force one dense row, independent of the host's production block size. */
+  ctx.block_length = block_length;
+  ctx.block_prime_count = 1;
+  ctx.block_root1 = (uint32_t *)check_allocate(1, sizeof(uint32_t));
+  ctx.block_root2 = (uint32_t *)check_allocate(1, sizeof(uint32_t));
+  ctx.block_step = (uint32_t *)check_allocate(1, sizeof(uint32_t));
+  ctx.block_step[0] = block_length % periods[0];
+  ctx.last_single_root_prime = periods[1];
+  /* 8 * 127 + 7 is the last logical byte. The other root hits padding. */
+  ctx.root1[2] = 7;
+  ctx.root2[2] = 8;
+  ctx.root2[3] = 1; /* The stock six-hit tier resumes at this row. */
+  ctx.root1[window_first] = 17;
+  ctx.root2[window_first] = length;
+  memset(ctx.sieve_logp, 1, ctx.params.fb_size);
+  ctx.sieve_logp[2] = 8;
+  ctx.root_window.first = window_first;
+  ctx.root_window.valid = 1;
+  ctx.root_window.lists[0] = (siqs_window_hits_t){&hit, 1, 1};
+
+  for (unsigned sat = 0; sat < 2; ++sat) {
+    ctx.params.sieve_saturating = sat;
+    ctx.active_sieve_initial = sat ? 250 : 0;
+    ctx.sieve[length] = 0xd3;
+    CHECK(check_one_hit_window_scores(&ctx, &ctx, 0) == (int)sat);
+    CHECK(ctx.sieve[length - 1U] == (sat ? SIQS_SIEVE_SCORE_MAX : 8U));
+    CHECK(ctx.sieve[length] == 0xd3);
+  }
+  synthetic_clear(&ctx);
+  case_ctx = NULL;
+  puts("PASS sieve: q13 blocked sparse tail preserves the padding canary");
+}
+
 static void check_one_hit_windows(void) {
   enum { fb_size = 6500, first_run = 3251 };
   siqs_ctx_t ctx[2];
@@ -691,6 +732,7 @@ static void suite_sieve(void) {
   check_one_hit_and_maps();
 #if SIQS_ONE_HIT_WINDOWS
   check_one_hit_windows();
+  check_q13_bounded_tail();
 #endif
   check_oracle_overflow();
   check_real_polynomials();
