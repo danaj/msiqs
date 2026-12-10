@@ -941,7 +941,7 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RATIO(0.15231778066, -11, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
-  { "3lp_q12_high_level", 401, 430,
+  { "3lp_q12_high_level", 401, 423,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(384.0, 416.0, 401, 430),                /* K_L     */
     SIQS_POLICY_RAMP(768.0, 1024.0, 401, 430),               /* K_R     */
@@ -951,14 +951,15 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RATIO(0.15231778066, -51, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
-  { "3lp_q13_vhigh", 431, 512,
+  /* Extend the q13 curves to 424 with rounded lower endpoints. */
+  { "3lp_q13_vhigh", 424, 512,
     3, 13, 12, 0, 0,
-    SIQS_POLICY_RAMP(416.0, 512.0, 431, 512),                /* K_L     */
-    SIQS_POLICY_RAMP(1024.0, 1536.0, 431, 512),              /* K_R     */
+    SIQS_POLICY_RAMP(407.7, 512.0, 424, 512),                /* K_L     */
+    SIQS_POLICY_RAMP(979.75, 1536.0, 424, 512),              /* K_R     */
     16, 384, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.31926, -0.000248, 431),             /* FB */
-    SIQS_POLICY_RAMP(0.256204, 0.11410887, 431, 512),        /* M */
-    SIQS_POLICY_RATIO(0.15231778066, -81, -1, 50),           /* M ratio */
+    SIQS_POLICY_RAMP(0.268484, 0.11410887, 424, 512),        /* M */
+    SIQS_POLICY_RATIO(0.15231778066, -74, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
     .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 },

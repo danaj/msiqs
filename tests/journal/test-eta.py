@@ -158,6 +158,20 @@ assert info.eta_history(hybrid_context(397))[1]
 assert info.eta_history(hybrid_context(policy='custom_policy'))[0] is None
 print('PASS historical lookup uses the recorded policy and flags extrapolation')
 
+for name, bits, old_band, new_band in (
+        ('3lp_q12_high_level', 423, (401, 430), (401, 423)),
+        ('3lp_q13_vhigh', 431, (431, 512), (424, 512))):
+    old = hybrid_context(bits, name + ';' + info.ETA_TLP_POLICY)
+    old['parameters'].update(max_large_primes=3,
+                             policy_first_bits=old_band[0], policy_last_bits=old_band[1])
+    new = {**old, 'parameters': {**old['parameters'],
+                                 'policy_first_bits': new_band[0], 'policy_last_bits': new_band[1]}}
+    assert info.eta_history(old)[0] is not None
+    assert info.eta_history(new) == info.eta_history(old)
+assert info.eta_history({**old, 'bits': 424})[0] is None
+assert info.eta_history({**new, 'bits': 424})[0] is not None
+print('PASS both crossover bands retain their historical fits')
+
 ctx = hybrid_context()
 hybrid_samples = []
 

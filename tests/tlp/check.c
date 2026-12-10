@@ -123,13 +123,21 @@ static void policy_table_kernels(void) {
     if (tlp != NULL) {
       assert(selected.max_large_primes == 3);
       if (bits >= 361U)
-        assert(selected.fb_scale == (bits <= 430U ? 1.0 : 1.20));
+        assert(selected.fb_scale == (bits <= 423U ? 1.0 : 1.20));
+      if (bits >= 401U)
+        assert(selected.q_count == (bits <= 423U ? 12U : 13U));
     } else assert(memcmp(&ordinary, &selected, sizeof(ordinary)) == 0);
     if (bits <= MPU_SIQS_MAX_2LP_BITS) {
       siqs_resolve_policy(&again, bits, NULL);
       assert(memcmp(&ordinary, &again, sizeof(ordinary)) == 0);
     }
   }
+  assert(siqs_eta_history_ratio(3, 423, "3lp_q12_high_level", 401, 423) ==
+         siqs_eta_history_ratio(3, 423, "3lp_q12_high_level", 401, 430));
+  assert(siqs_eta_history_ratio(3, 431, "3lp_q13_vhigh", 424, 512) ==
+         siqs_eta_history_ratio(3, 431, "3lp_q13_vhigh", 431, 512));
+  assert(siqs_eta_history_ratio(3, 424, "3lp_q13_vhigh", 424, 512) > 0.);
+  assert(siqs_eta_history_ratio(3, 424, "3lp_q13_vhigh", 431, 512) < 0.);
   puts("{\"ordinary_policy_coverage\":true,\"sparse_tlp_policies\":true,\"automatic_tlp_boundary\":true,\"forced_lp_modes\":true,\"policy_selection_isolation\":true}");
 }
 

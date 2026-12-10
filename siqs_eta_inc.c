@@ -51,10 +51,17 @@ static double siqs_eta_history_ratio(unsigned mode, unsigned bits,
                                      const char *policy, unsigned first,
                                      unsigned last) {
   size_t i;
-  if (!policy) return -1.;
+  if (!policy || bits < first || bits > last) return -1.;
+  /* Use the same fits for the new crossover and for saved older bands. */
+  if (mode == 3 && first == 401 && last == 423 &&
+      strcmp(policy, "3lp_q12_high_level") == 0)
+    last = 430;
+  if (mode == 3 && first == 424 && last == 512 &&
+      strcmp(policy, "3lp_q13_vhigh") == 0)
+    first = 431;
   for (i = 0; i < sizeof(siqs_eta_history) / sizeof(siqs_eta_history[0]); i++) {
     if (siqs_eta_history[i].mode == mode && siqs_eta_history[i].first == first &&
-        siqs_eta_history[i].last == last && bits >= first && bits <= last &&
+        siqs_eta_history[i].last == last &&
         strcmp(siqs_eta_history[i].name, policy) == 0)
       return siqs_eta_history[i].ratio + siqs_eta_history[i].slope *
              ((double)bits - siqs_eta_history[i].observed_first);

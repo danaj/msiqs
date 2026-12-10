@@ -116,6 +116,11 @@ ETA_HISTORY = {
     '3lp_q12_high_level': (3, 401, 430, 430, 430, 27.161420, .047243, 1),
     '3lp_q13_vhigh': (3, 431, 512, 463, 463, 28.382285, .036996, 1),
 }
+# Use the original fits for both generations of these policy bands.
+ETA_HISTORY_BAND_ALIASES = {
+    ('3lp_q12_high_level', 401, 423): (401, 430),
+    ('3lp_q13_vhigh', 424, 512): (431, 512),
+}
 ETA_TLP_POLICY = 'tlp-policy-v1:r1:g1:e0:b0000000000000000'
 ETA_BLEND = {2: (.40, .75), 3: (.45, .65)}
 
@@ -126,13 +131,15 @@ def eta_history(context):
     mode = params['max_large_primes']
     if tuning != (ETA_TLP_POLICY if mode == 3 else ''):
         return None, True
-    row = ETA_HISTORY.get(name)
-    if row is None or row[:3] != (mode, params['policy_first_bits'], params['policy_last_bits']):
-        return None, True
-    _, first, last, observed_first, observed_last, base, slope, count = row
+    first, last = params['policy_first_bits'], params['policy_last_bits']
     bits = context['bits']
     if not first <= bits <= last:
         return None, True
+    fitted_band = ETA_HISTORY_BAND_ALIASES.get((name, first, last), (first, last))
+    row = ETA_HISTORY.get(name)
+    if row is None or row[:3] != (mode, *fitted_band):
+        return None, True
+    _, _, _, observed_first, observed_last, base, slope, count = row
     return base + slope * (bits - observed_first), count < 3 or not observed_first <= bits <= observed_last
 
 
