@@ -1311,8 +1311,10 @@ typedef struct {
   size_t size, capacity;
 } siqs_window_hits_t;
 
+enum { SIQS_WINDOW_BITS = 4, SIQS_WINDOW_STATES = 1U << SIQS_WINDOW_BITS };
+
 typedef struct {
-  siqs_window_hits_t lists[4];
+  siqs_window_hits_t lists[SIQS_WINDOW_STATES];
   const uint32_t *corrections;
   uint32_t first, low_gray;
   int valid;
@@ -3849,8 +3851,8 @@ static INLINE void siqs_update_family_roots(siqs_ctx_t *ctx,
 #if SIQS_ONE_HIT_WINDOWS
   siqs_root_window_t *window = &ctx->root_window;
   if (window->first) {
-    window->low_gray = gray & 3U;
-    if (bit >= 2U) {
+    window->low_gray = gray & (SIQS_WINDOW_STATES - 1U);
+    if (bit >= SIQS_WINDOW_BITS) {
       window->valid = 0;
       siqs_step_window_anchor(ctx->prime, corrections, ctx->root1,
                               window->first, end, subtract_from_B);
@@ -4186,17 +4188,25 @@ static INLINE uint32_t *siqs_window_append(uint32_t *out, uint32_t position,
   return out + (position < length);
 }
 
-/* Derive the roots for the four low Gray masks from the same anchor. */
-static INLINE void siqs_window_emit_prime(uint32_t *out[4], uint32_t length,
-    uint32_t p, uint32_t anchor, uint32_t wrap, uint32_t c0, uint32_t c1, uint8_t weight) {
+/* Derive eight roots from the anchor and emit each with its bit-3 counterpart. */
+static INLINE void siqs_window_emit_prime(uint32_t *out[SIQS_WINDOW_STATES],
+    uint32_t length, uint32_t p, uint32_t anchor, uint32_t wrap,
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint8_t weight) {
   uint32_t gap = p - wrap;
   uint32_t r1 = siqs_window_add(anchor, c0, p), r2 = siqs_window_add(anchor, c1, p);
-  uint32_t roots[4] = {anchor, r1, r2, siqs_window_add(r1, c1, p)};
-  for (unsigned g = 0; g < 4U; ++g) {
-    uint32_t r = roots[g], wrapped = r - wrap;
-    out[g] = siqs_window_append(out[g], r < wrapped ? r : wrapped, length, weight);
-    if (gap < length)
-      out[g] = siqs_window_append(out[g], r + gap, length, weight);
+  uint32_t roots[8] = {anchor, r1, r2, siqs_window_add(r1, c1, p)};
+  for (unsigned g = 0; g < 4U; ++g)
+    roots[4U + g] = siqs_window_add(roots[g], c2, p);
+  for (unsigned g = 0; g < 8U; ++g) {
+    uint32_t low = roots[g], high = siqs_window_add(low, c3, p);
+    uint32_t low_wrap = low - wrap, high_wrap = high - wrap;
+    out[g] = siqs_window_append(out[g], low < low_wrap ? low : low_wrap, length, weight);
+    out[g + 8U] = siqs_window_append(out[g + 8U],
+        high < high_wrap ? high : high_wrap, length, weight);
+    if (gap < length) {
+      out[g] = siqs_window_append(out[g], low + gap, length, weight);
+      out[g + 8U] = siqs_window_append(out[g + 8U], high + gap, length, weight);
+    }
   }
 }
 
@@ -4206,8 +4216,10 @@ static NOINLINE void siqs_build_window_hits(siqs_ctx_t *ctx) {
   const uint32_t *RESTRICT root1 = ctx->root1, *RESTRICT root2 = ctx->root2;
   uint32_t end = ctx->params.fb_size, length = ctx->sieve_length;
   const uint32_t *RESTRICT c0 = window->corrections, *RESTRICT c1 = c0 + end;
+  const uint32_t *RESTRICT c2 = c1 + end;
+  const uint32_t *RESTRICT c3 = c2 + end;
   uint32_t i = window->first;
-  for (unsigned g = 0; g < 4U; ++g)
+  for (unsigned g = 0; g < SIQS_WINDOW_STATES; ++g)
     window->lists[g].size = 0;
   while (i < end) {
     uint32_t stop = end - i > 1024U ? i + 1024U : end;
@@ -4216,17 +4228,19 @@ static NOINLINE void siqs_build_window_hits(siqs_ctx_t *ctx) {
     int uniform = run_end > i && run_end <= end;
     if (uniform && run_end < stop)
       stop = run_end;
-    uint32_t *out[4];
-    for (unsigned g = 0; g < 4U; ++g)
+    uint32_t *out[SIQS_WINDOW_STATES];
+    for (unsigned g = 0; g < SIQS_WINDOW_STATES; ++g)
       out[g] = siqs_window_reserve(&window->lists[g], 2U * (stop - i));
     if (uniform) {
       for (; i < stop; ++i)
-        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i], c0[i], c1[i], run_weight);
+        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i],
+                               c0[i], c1[i], c2[i], c3[i], run_weight);
     } else {
       for (; i < stop; ++i)
-        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i], c0[i], c1[i], ctx->sieve_logp[i]);
+        siqs_window_emit_prime(out, length, primes[i], root1[i], root2[i],
+                               c0[i], c1[i], c2[i], c3[i], ctx->sieve_logp[i]);
     }
-    for (unsigned g = 0; g < 4U; ++g)
+    for (unsigned g = 0; g < SIQS_WINDOW_STATES; ++g)
       window->lists[g].size = (size_t)(out[g] - window->lists[g].hits);
   }
   window->valid = 1;
@@ -7208,7 +7222,7 @@ static int siqs_ctx_allocate(siqs_ctx_t *ctx) {
 static void siqs_ctx_clear(siqs_ctx_t *ctx) {
   uint32_t i;
 #if SIQS_ONE_HIT_WINDOWS
-  for (unsigned g = 0; g < 4U; ++g)
+  for (unsigned g = 0; g < SIQS_WINDOW_STATES; ++g)
     free(ctx->root_window.lists[g].hits);
 #endif
 #if SIQS_RESIDUAL_FIRST

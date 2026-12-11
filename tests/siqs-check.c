@@ -703,13 +703,14 @@ static void check_one_hit_windows(void) {
     }
     CHECK(mpz_cmp(poly[0].A, poly[1].A) == 0);
     CHECK(ctx[0].root_window.first == 0 && ctx[1].root_window.first != 0);
-    for (unsigned b = 0; b <= 12; ++b) {
+    for (unsigned b = 0; b <= 3U * SIQS_WINDOW_STATES; ++b) {
       if (b != 0) {
         CHECK(siqs_next_B(&ctx[0], &poly[0]));
         CHECK(siqs_next_B(&ctx[1], &poly[1]));
       }
-      /* Delay the build after bit 2 rises. It falls again at B index 12. */
-      if (b != 4)
+      /* Delay rebuilding when the first high Gray bit rises. It falls again
+       * at three times the window size. */
+      if (b != SIQS_WINDOW_STATES)
         overflow |= check_one_hit_window_scores(&ctx[0], &ctx[1], b);
     }
     CHECK(overflow == sat);
