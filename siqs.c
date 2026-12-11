@@ -4673,15 +4673,6 @@ static void siqs_add_candidate(siqs_ctx_t *ctx, uint32_t pos) {
   ctx->candidate_count++;
 }
 
-/* Keep the rare bytewise scan out of the bulk word-at-a-time loop. */
-static NOINLINE void siqs_scan_candidate_word(siqs_ctx_t *ctx,
-                                               uint32_t pos) {
-  uint32_t b;
-  for (b = 0; b < 8; b++)
-    if (ctx->sieve[pos + b] & 0x80U)
-      siqs_add_candidate(ctx, pos + b);
-}
-
 static INLINE uint64_t siqs_raw_candidate_word(uint64_t word, uint64_t delta) {
   return ((word + delta) | word) & UINT64_C(0x8080808080808080);
 }
@@ -4724,6 +4715,29 @@ static void siqs_find_raw_candidates(siqs_ctx_t *ctx) {
   ctx->total_candidates += ctx->candidate_count;
 }
 
+/* Enumerate candidates in byte order after the bulk scan finds a hit. */
+static NOINLINE void siqs_scan_candidate_group(siqs_ctx_t *ctx,
+                                               const uint64_t *words,
+                                               uint32_t pos) {
+  for (uint32_t i = 0; i < 16U; i++) {
+    uint64_t mask = words[i] & UINT64_C(0x8080808080808080);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (mask) {
+      siqs_add_candidate(ctx, pos + 8U * i + (siqs_ctz64(mask) >> 3));
+      mask &= mask - 1;
+    }
+#else
+    if (mask) {
+      uint32_t word_pos = pos + 8U * i;
+      for (uint32_t b = 0; b < 8; b++)
+        if (ctx->sieve[word_pos + b] & 0x80U)
+          siqs_add_candidate(ctx, word_pos + b);
+    }
+#endif
+  }
+}
+
 static void siqs_find_candidates(siqs_ctx_t *ctx) {
   if (ctx->params.sieve_raw_scores) {
     siqs_find_raw_candidates(ctx);
@@ -4731,16 +4745,14 @@ static void siqs_find_candidates(siqs_ctx_t *ctx) {
   }
   static const uint64_t high_bits = UINT64_C(0x8080808080808080);
   const uint64_t *S = (const uint64_t *)ctx->sieve;
-  uint32_t pos, bulk_length = ctx->sieve_length & ~31U;
+  uint32_t pos, bulk_length = ctx->sieve_length & ~127U;
   siqs_clear_candidate_map(ctx);
-  for (pos = 0; pos < bulk_length; pos += 32, S += 4) {
-    const uint64_t w0 = S[0], w1 = S[1], w2 = S[2], w3 = S[3];
-    if (!((w0 | w1 | w2 | w3) & high_bits))
-      continue;
-    if (w0 & high_bits) siqs_scan_candidate_word(ctx, pos);
-    if (w1 & high_bits) siqs_scan_candidate_word(ctx, pos + 8U);
-    if (w2 & high_bits) siqs_scan_candidate_word(ctx, pos + 16U);
-    if (w3 & high_bits) siqs_scan_candidate_word(ctx, pos + 24U);
+  for (pos = 0; pos < bulk_length; pos += 128U, S += 16U) {
+    uint64_t any = 0;
+    for (uint32_t i = 0; i < 16U; i++)
+      any |= S[i];
+    if (any & high_bits)
+      siqs_scan_candidate_group(ctx, S, pos);
   }
   for (; pos < ctx->sieve_length; pos++)
     if (ctx->sieve[pos] & 0x80U)
