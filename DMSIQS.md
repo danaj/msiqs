@@ -477,7 +477,7 @@ endpoints as ordinary addresses.
 
 ## Distributed benchmark results
 
-This set of runs was started on 6 Dec 2026 using code from commit 747f1acd.
+This set of runs was started on 11 Dec 2026 using code from commit 4e0abea7.
 Eight Arm64 Axion instances (`n4a-highcpu-64`) each ran 64 sieve threads.
 A MacBook M5 Max ran 16 sieve threads and also acted as the host,
 handling coordination, journaling, and linear algebra.  Host and Axion
@@ -485,24 +485,20 @@ workers were over 13,000 km apart with RTT of about 240-300 ms.
 
 | Input | Wall time | Core-hours | Matrix columns | Lanczos time <br> (threads) |
 | --- | ---: | ---: | ---: | ---: |
-| RSA-100 |        9.99s |     1.00 |  80,906 |      1.15 s (16) |
-| RSA-110 |     1m 10.2s |     7.76 | 154,688 |      9.76 s (16) |
-| RSA-120 |     7m 15.9s |    49.16 | 376,330 |  1m 24.7s   (16) |
-| RSA-130 |    56m  8.1s |   443.67 | 522,363 |  5m  7.2s   (18) |
-| RSA-140 | 7h 24m 37.3s |  3708.38 | 790,592 | 20m 42.9s   (18) |
+| RSA-100 |        9.33s |     0.93 |  82,044 |      1.26 s (16) |
+| RSA-110 |     1m 10.7s |     7.69 | 154,690 |     11.31 s (16) |
+| RSA-120 |     7m 25.0s |    48.91 | 376,334 |  1m 39.9s   (16) |
+| RSA-130 |    39m 17.4s |   274.16 | 626,735 |  7m 39.2s   (18) |
+| RSA-140 | 5h 32m  6.1s |  2704.61 | 790,591 | 22m 27.9s   (18) |
 
 For each run, dmsiqs used its built-in policies (same as msiqs) to
 select SIQS parameters automatically based on input bit size.
 RSA-100 used 2-LP. RSA-110 through RSA-140 used 3-LP.
 
-The workers were running before timing began.
+The eight Axion workers were running before timing began.
 Wall time is measured from the factoring command and includes worker setup,
 collection, journaling, and linear algebra.
 Core-hours sum the user and system CPU time across the host and all workers.
-
-A follow-up RSA-100 run on 8 Dec 2026 used the same hardware configuration
-and a newer host build. It completed in 9.14 s wall time and used 0.92
-core-hours.
 
 The AMD EPYC Turin cores in our single-machine runs do more SIQS work
 per core-hour than the Axion cores used here.

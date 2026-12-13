@@ -12,6 +12,11 @@ Optional pthreads accelerate both relation collection and block Lanczos
 linear algebra.  The sieve and matrix solvers use portable C without
 hand-written assembly or explicit SIMD intrinsics.
 
+The included dmsiqs program supports distributed sieving across multiple
+machines using standard TCP sockets.  Workers can join or leave during
+collection, and the factoring host performs the final linear algebra.
+The largest input successfully factored with dmsiqs so far is RSA-140 (140 decimal digits, 463 bits).
+
 ## Installation and use
 
 Building requires a C compiler and GMP (6.2 or newer recommended).
@@ -110,7 +115,7 @@ without GMP, and are not tied to this SIQS implementation.
 
 ## SIQS Performance at a glance
 
-All settings left at default, no tuning for machine or input.
+All runs used the built-in SIQS parameter policies, with no per-input tuning.
 
 Representative approximate timing results on an Apple M5 Max, using
 multiple balanced semiprimes and a December 2026 SIQS build.
@@ -127,28 +132,33 @@ With 8 threads on a 2021 MacBook M1 Pro, RSA-100 completed in 4m 3.8s,
 RSA-110 in 36m 46s.  With 18 threads on a 2026 MacBook M5 Max they are
 respectively 2m 5.7s and 17m 58s.
 
-December 2026 timing results:
+December 2026 timing results on two larger configurations:
 
-48-core AMD Turin (EPYC 9B45 4.1GHz, Zen5), 48 threads:
+msiqs ran with 48 threads on a 48-core AMD EPYC 9B45 (Turin, Zen 5, 4.1 GHz).
 
-| Input    | digits | bits | Wall time | CPU time |
-| :---:    | ---: | ---: | ---: | ---: |
-| RSA-100  | 100  | 330 |      31.7 s | 0.40 core hrs |
-| RSA-110  | 110  | 364 |   5m 13s | 3.8 core hrs |
-| RSA-120  | 120  | 397 |  32m 31s | 24.9 core hrs |
-| RSA-130  | 130  | 430 | 4h 38m   | 220 core hrs |
+dmsiqs ran with eight 64-core Axion instances as sieve workers.
+A MacBook M5 Max contributed another 16 sieve threads and acted as the host,
+handling coordination, journaling, and linear algebra.
 
-On 48-core AMD EPYC 9B45 instances, msiqs ran faster than YAFU main
-(Nov 20, Dec 4) on RSA-100 through RSA-130.
+| Input    | Bits  | AMD 48T<br>wall | AMD 48T<br>Core-hours | Distributed<br>wall | Distributed<br>Core-hours |
+| :---:    | ---:  | ---:            | ---:                  | ---:                | ---: |
+| RSA-100  |  330  |           31.7s |       0.40            |               9.33s |     0.93 |
+| RSA-110  |  364  |        5m 10s   |       3.8             |           1m 10.7s  |     7.69 |
+| RSA-120  |  397  |       32m  6s   |      24.5             |           7m 25.0s  |    48.91 |
+| RSA-130  |  430  |    3h 41m       |     175               |          39m 17.4s  |   274.16 |
+| RSA-140  |  463  |             —   |         —             |       5h 32m 6s     |  2704.61 |
+
+On 48-core AMD EPYC 9B45 instances, msiqs had shorter wall times than
+YAFU main (Nov 20, Dec 4) on RSA-100 through RSA-130.
 For RSA-110 through RSA-130, msiqs' default policy is 3LP, while
 YAFU defaults to 2LP for all of these input sizes.
 
-See the [distributed timings](DMSIQS.md#distributed-benchmark-results) for
-eight Axion workers plus a MacBook M5 Max.
 As of December 2026, the distributed runs had lower wall times than the
-[published cuda-mpqs results](https://github.com/drjanosch42/cuda-mpqs#performance) for RSA-100 through RSA-130.
+[published cuda-mpqs results](https://github.com/drjanosch42/cuda-mpqs#performance) for RSA-100 through RSA-140.
+See the [distributed benchmark results](DMSIQS.md#distributed-benchmark-results) for additional details, including
+matrix sizes and Lanczos timings.
 
-More comparisons can be seen in the [benchmarks document](docs/BENCHMARKS.md).
+Older benchmarks including comparisons with multiple other packages can be seen in the [benchmarks document](docs/BENCHMARKS.md).
 
 ### Supported range
 
