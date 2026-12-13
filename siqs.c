@@ -275,11 +275,16 @@ typedef struct {
 #  endif
 #endif
 
-/* M1 Pro measurements with 64 KiB blocks favored activation near 160 KiB.
- * Use the same 2.5x ratio for other block sizes. A zero maximum disables
- * blocking. */
+/* The 246-360 bit 2-LP bands start blocking as soon as the interval
+ * exceeds one block. Other bands retain the M1 Pro's 2.5x threshold. */
+#define SIQS_DEFAULT_BLOCK_MIN_LENGTH (5U * SIQS_SIEVE_BLOCK_SIZE / 2U)
+#define SIQS_SELECTIVE_BLOCK_LIMIT (60U * 1024U)
 #ifndef SIQS_SIEVE_BLOCK_MIN_LENGTH
-# define SIQS_SIEVE_BLOCK_MIN_LENGTH (5U * SIQS_SIEVE_BLOCK_SIZE / 2U)
+# define SIQS_SIEVE_BLOCK_MIN_LENGTH SIQS_DEFAULT_BLOCK_MIN_LENGTH
+# define SIQS_SELECTIVE_BLOCK_MIN_LENGTH 0U
+#else
+/* An explicit minimum also applies to selective blocking. */
+# define SIQS_SELECTIVE_BLOCK_MIN_LENGTH SIQS_SIEVE_BLOCK_MIN_LENGTH
 #endif
 #if SIQS_SIEVE_BLOCK_SIZE && \
     (SIQS_SIEVE_BLOCK_SIZE < 4096U || SIQS_SIEVE_BLOCK_SIZE > 1048576U)
@@ -4448,18 +4453,35 @@ static uint8_t siqs_sieve_byte_initial(const siqs_ctx_t *ctx) {
   return ctx->params.sieve_raw_scores ? 0 : siqs_physical_sieve_initial(ctx);
 }
 
+static int siqs_selective_block_band(const siqs_ctx_t *ctx) {
+  return ctx->params.max_large_primes == 2 &&
+         ctx->params.bits >= 246 && ctx->params.bits <= 360;
+}
+
 static void siqs_block_workspace_allocate(siqs_ctx_t *ctx) {
   size_t first = ctx->params.sieve_start, end = first, i;
-  uint32_t maximum = SIQS_SIEVE_BLOCK_SIZE, blocks;
-  if (maximum == 0 || ctx->sieve_length <= maximum ||
-      ctx->sieve_length < SIQS_SIEVE_BLOCK_MIN_LENGTH)
+  uint32_t maximum = SIQS_SIEVE_BLOCK_SIZE, blocks, prime_limit;
+  int selective = siqs_selective_block_band(ctx);
+  uint32_t minimum = selective ? SIQS_SELECTIVE_BLOCK_MIN_LENGTH
+                               : SIQS_SIEVE_BLOCK_MIN_LENGTH;
+  if (maximum == 0 || ctx->sieve_length <= maximum || ctx->sieve_length < minimum)
     return;
   blocks = (ctx->sieve_length - 1U) / maximum + 1U;
+  /* Two large blocks lost to three smaller ones on both M5 and Axion. */
+  if (selective && blocks == 2U &&
+      ctx->sieve_length > 2U * SIQS_SELECTIVE_BLOCK_LIMIT)
+    blocks = 3U;
   /* Nearly equal blocks bounded by the requested maximum.  Only the final
    * block can be shorter, by fewer than 'blocks' bytes. */
   ctx->block_length = ctx->sieve_length / blocks
                    + (ctx->sieve_length % blocks != 0);
-  while (end < ctx->params.fb_size && ctx->prime[end] <= ctx->block_length)
+  /* On small blocks, leave primes with fewer than eight periods for
+   * the full-interval pass. Larger blocks benefit from the full prefix. */
+  prime_limit = ctx->block_length;
+  if (selective && prime_limit <= SIQS_SELECTIVE_BLOCK_LIMIT &&
+      prime_limit > ctx->sieve_length / 8U)
+    prime_limit = ctx->sieve_length / 8U;
+  while (end < ctx->params.fb_size && ctx->prime[end] <= prime_limit)
     end++;
   ctx->block_prime_count = (uint32_t)(end - first);
   if (ctx->block_prime_count == 0)

@@ -29,27 +29,26 @@ and a persistent pool supplies the others. Thread creation is outside timing.
 Custom block maxima need not be powers of two:
   ./bench-sieve --threads 4 --sizes 0,12,14,16,18,24,32,64,96,128,256
 
-IMPORTANT: The maximum is not the actual balanced block size. Production's
-activation rule is retained by default: logical interval >= 2.5 x maximum.
-The default input's interval is 582 KiB with current parameters, so 16/32/64 KiB
-are all active without any threshold selection by the user. Actual sizes and
-dense-prime counts are printed. Geometrically identical configurations reuse
-the same measurements; all sizes share one executable, avoiding separate-build
-code-layout differences. Off is always included as the control. Block size also
-changes the dense/sparse prime split.
+The screen uses production blocking by default. For 246-360 bit 2-LP jobs,
+blocking starts when the interval exceeds the chosen maximum. If two balanced
+blocks would exceed 60 KiB each, the sieve uses three. For actual blocks up
+to 60 KiB, the blocked prime limit is the smaller of the block length and
+one eighth of the full interval. Larger blocks use the block length alone.
+Other bands retain the 2.5 x maximum activation threshold and the ordinary
+block-length prime limit.
+
+The screen prints actual block sizes and blocked prime counts. It reuses
+measurements for identical layouts and always includes off as the control.
 
 For comparison with the smaller 250-bit example:
   ./bench-sieve --threads 4 \
     1401811817899460116600945074728583412740519573015376930481203561750251051823
 
-Its current interval is 71.5 KiB: the 32/64 KiB maxima fall back to unblocked
-under the default rule. Both 12/14 KiB maxima produce six balanced blocks of
-at most 12203 bytes. For our later studies only, --min-length K supplies an
-advanced override in KiB; zero bypasses the threshold for size-only screening.
-Intervals fitting within a single block always stay unblocked. The tool does
-not tune the activation threshold automatically. Kernel winners alone are not
-prescriptions for that crossover, which also depends on interactions outside
-this isolated replay.
+Its 72 KiB interval gives three 24 KiB blocks at a 32 KiB maximum and two
+36 KiB blocks at a 64 KiB maximum. An 80 KiB maximum leaves it unblocked.
+Use --min-length K to override the activation threshold in KiB. Zero bypasses
+the threshold. Intervals fitting in one block always stay unblocked. Check
+the crossover in full collection runs before changing the default.
 
 Timed work is the actual siqs_run_sieve: physical byte initialization, blocked
 root copies/advancement, dense sieving, and the full-interval sparse suffix.

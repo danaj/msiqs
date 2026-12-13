@@ -417,7 +417,7 @@ static void autotune_run(const char **numbers, uint32_t ninputs, uint32_t thread
   bench_pool_stop(&pool);
   for (p = 0; p < ninputs; p++) bench_clear_workers(inputs[p].workers, threads);
   bench_block_maximum = choices[chosen].maximum;
-  bench_block_minimum = choices[chosen].minimum;
+  bench_block_minimum = inputs[0].cases[chosen].minimum;
   rate = autotune_work_rate(inputs[0].n, work_seconds);
   if (!have_blocked)
     autotune_progress("No active blocked geometry: keeping the default block policy");

@@ -193,6 +193,10 @@ static void bench_run(bench_pool_t *pool, uint64_t iterations,
 static void bench_configure(bench_pool_t *pool, bench_case_t *test) {
   uint32_t i;
   bench_block_maximum = test->maximum;
+  /* Autotune can use inputs from different policy bands in one sweep. */
+  if (test->minimum == UINT32_MAX)
+    test->minimum = siqs_selective_block_band(&pool->workers[0].prepared.ctx)
+                  ? 0U : SIQS_DEFAULT_BLOCK_MIN_LENGTH;
   bench_block_minimum = test->minimum;
   for (i = 0; i < pool->count; i++) {
     bench_worker_t *worker = &pool->workers[i];
@@ -386,7 +390,7 @@ static void bench_usage(void) {
     "  --polynomials N Fixed calls per worker instead of time calibration.\n"
     "  --output FILE   Per-run TSV; existing files are never replaced.\n"
     "  --min-length K  Advanced: override activation threshold in KiB.\n"
-    "                  Default is production's 2.5 x each maximum; 0 bypasses it.\n"
+    "                  Defaults to the input's production policy. 0 bypasses the minimum.\n"
     "  --autotune      Staged serial/threaded screen; see tools/siqs-autotune.pl.\n"
     "  --work-seconds S Collection probe for autotune (default 2; 0 skips it).\n"
     "Normal mode: one input, default RSA-100 (330 bits); only byte-sieving is timed.\n"
@@ -461,7 +465,7 @@ int SIQS_SIEVE_BENCH_MAIN(int argc, char **argv) {
   if (!*size_list) croak("bench-sieve: empty size list");
   count = bench_sizes(size_list, cases);
   for (i = 0; i < count; i++) {
-    cases[i].minimum = minimum == UINT32_MAX ? 5U * cases[i].maximum / 2U : minimum;
+    cases[i].minimum = minimum;
     cases[i].alias = i;
     if (!autotune) {
       cases[i].wall_per_poly = (double *)siqs_calloc(repeats, sizeof(double));

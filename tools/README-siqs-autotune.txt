@@ -110,10 +110,10 @@ The block maximum is NOT the balanced actual size; both are shown in full
 output. Equal geometries on one input reuse that measurement, but candidates
 are globally aliased only if their geometries match on ALL inputs.
 Off stays a candidate and can win. With no active blocked geometry, no block
-recommendation is emitted. Production balancing and activation at 2.5 x maximum
-are retained: a different maximum also changes its derived activation length.
-This tool does not tune that ratio. Confirm medium-size behavior separately
-before making a hardware recommendation a general-purpose default.
+recommendation is emitted. Each input uses its production activation threshold,
+block balancing and blocked prime limit. In the 246-360 bit 2-LP bands, an
+interval exceeding the block maximum activates blocking. Other bands use
+2.5 x the maximum. The tool tunes the maximum and keeps these rules fixed.
 
 This is a warmed byte-sieve replay on one genuine fixed polynomial per worker
 and input, not the full factoring cache mix or polynomial distribution. Default

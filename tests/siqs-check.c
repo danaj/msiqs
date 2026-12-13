@@ -145,6 +145,8 @@ static void compare_sieve(siqs_ctx_t *ctx) {
       if (score[pos] > SIQS_SIEVE_SCORE_MAX)
         check_fail("reference score overflow at pos=%u: score=%u (>255)",
                    pos, score[pos]);
+  if (ctx->params.sieve_saturating && peak > SIQS_SIEVE_SCORE_MAX)
+    peak = SIQS_SIEVE_SCORE_MAX;
   if (peak > maximum_score) maximum_score = peak;
   memcpy(roots, ctx->root1, roots_size);
   memcpy((unsigned char *)roots + roots_size, ctx->root2, roots_size);
@@ -242,6 +244,13 @@ static void synthetic_clear(siqs_ctx_t *ctx) {
   free(ctx->block_step);
 }
 
+static void synthetic_reblock(siqs_ctx_t *ctx) {
+  free(ctx->block_root1); free(ctx->block_root2); free(ctx->block_step);
+  ctx->block_root1 = ctx->block_root2 = ctx->block_step = NULL;
+  ctx->block_length = ctx->block_prime_count = 0;
+  siqs_block_workspace_allocate(ctx);
+}
+
 static void synthetic_roots(siqs_ctx_t *ctx, uint32_t round) {
   uint32_t i;
   for (i = 0; i < ctx->params.fb_size; i++) {
@@ -297,18 +306,63 @@ static void check_tier_boundaries(void) {
       ctx.params.stage1_bias = 8;
       ctx.params.sieve_start = round >= 2 ? count / 3 : 0;
       /* Rebuild the block split after changing the first-sieved index. */
-      if (round == 2) {
-        free(ctx.block_root1); free(ctx.block_root2); free(ctx.block_step);
-        ctx.block_root1 = ctx.block_root2 = ctx.block_step = NULL;
-        ctx.block_prime_count = 0;
-        siqs_block_workspace_allocate(&ctx);
-      }
+      if (round == 2) synthetic_reblock(&ctx);
       compare_sieve(&ctx);
     }
     synthetic_clear(&ctx);
   }
   puts("PASS sieve: tier boundaries, scan tails, balanced blocks, scratch reuse");
   fflush(stdout);
+}
+
+static void check_selective_blocking(void) {
+  /* A zero minimum block count denotes the ordinary blocking policy. */
+  static const struct { uint32_t bits, lp, length, min_blocks; } cases[] = {
+    {245,2,133632,0}, {246,2,133632,3}, {360,2,133632,3}, {361,2,133632,0},
+    {300,1,133632,0}, {300,3,133632,0},
+    {255,2,80896,2}, {256,2,82432,2}, {270,2,101888,2},
+    {300,2,120*1024,2}, {300,2,120*1024+2,3},
+    {310,2,180*1024,3}, {310,2,180*1024+2,3}, {314,2,199680,3},
+    {315,2,210432,3}, {330,2,427520,3}
+  };
+  uint32_t maximum = SIQS_SIEVE_BLOCK_SIZE;
+  case_name = "selective-blocking";
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    uint32_t length = cases[i].length, cutoff = length / 8;
+    uint32_t periods[] = {2, 397, cutoff - 1, cutoff, cutoff + 1, length + 1};
+    uint32_t minimum = cases[i].min_blocks ? SIQS_SELECTIVE_BLOCK_MIN_LENGTH
+                                          : SIQS_SIEVE_BLOCK_MIN_LENGTH;
+    siqs_ctx_t ctx;
+    synthetic_init(&ctx, length, periods, sizeof(periods) / sizeof(periods[0]));
+    ctx.params.sieve_start = 1;
+    synthetic_roots(&ctx, 0);
+    ctx.root2[2] = ctx.root1[2];  /* A coincident root counts once. */
+    memset(ctx.sieve_logp, 8, ctx.params.fb_size);
+    ctx.params.bits = cases[i].bits;
+    ctx.params.max_large_primes = cases[i].lp;
+    case_ctx = &ctx;
+    synthetic_reblock(&ctx);
+    if (!maximum || maximum >= length || length < minimum) {
+      CHECK(ctx.block_prime_count == 0);
+    } else {
+      uint32_t blocks = (length + maximum - 1) / maximum;
+      if (blocks < cases[i].min_blocks) blocks = cases[i].min_blocks;
+      CHECK(ctx.block_length == (length + blocks - 1) / blocks);
+      /* The periods around L/8 distinguish a selective prefix from
+       * the ordinary prefix, even for a short final block. */
+      if (blocks < 8)
+        CHECK(ctx.block_prime_count ==
+              (cases[i].min_blocks && ctx.block_length <= 60*1024 ? 3U : 4U));
+    }
+    ctx.params.sieve_saturating = 0;
+    ctx.active_sieve_initial = 120;
+    compare_sieve(&ctx);
+    ctx.params.sieve_saturating = 1;
+    ctx.active_sieve_initial = 250;
+    compare_sieve(&ctx);
+    synthetic_clear(&ctx);
+  }
+  puts("PASS sieve: selective block cutoff and policy boundaries");
 }
 
 static void check_two_hit_local(void) {
@@ -729,6 +783,7 @@ static void check_one_hit_windows(void) {
 
 static void suite_sieve(void) {
   check_tier_boundaries();
+  check_selective_blocking();
   check_two_hit_local();
   check_one_hit_and_maps();
 #if SIQS_ONE_HIT_WINDOWS

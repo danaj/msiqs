@@ -114,7 +114,6 @@ static void check_pool_inputs(uint32_t count) {
   memset(&geometry, 0, sizeof(geometry));
   pool.count = count;
   geometry.maximum = 64U*1024U;
-  geometry.minimum = 5U*geometry.maximum/2U;
 
   verbose_level = 0;
   for (p = 0; p < 2; p++) {
@@ -140,7 +139,11 @@ static void check_pool_inputs(uint32_t count) {
   for (repeat = 0; repeat < 3; repeat++)
     for (p = 0; p < 2; p++) {
       bench_pool_select(&pool, workers[p]);
+      /* RSA-100 uses the early 2-LP policy, RSA-110 the ordinary one. */
+      geometry.minimum = repeat == 1 ? 0 : UINT32_MAX;
       bench_configure(&pool, &geometry);
+      check(geometry.minimum == (p && repeat != 1 ? 160U*1024U : 0U),
+            "block activation respects the input band and explicit minimum");
       bench_run_count(&pool, 1, 4, &wall, &cpu, &checksum);
       bench_run(&pool, 4, &wall, &cpu, &checksum);
     }
