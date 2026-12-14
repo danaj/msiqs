@@ -838,24 +838,24 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
    * of the polynomial budget than with q=11. */
   { "two_lp_q12_safety_bridge", 300, 310, 2, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(208.0, 248.0, 300, 310), SIQS_R_DERIVED_FROM_LP,
-    16, 384, 160, 96, 0, 0,
+    16, 896, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3143, 0.00029, 300),
     SIQS_POLICY_LINEAR(0.25, 0.0, 305),
     SIQS_POLICY_RATIO(0.15231778066, 50, -1, 50),
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   { "two_lp_high_q12_interval_rise", 311, 330, 2, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(248.0, 280.0, 311, 330), SIQS_R_DERIVED_FROM_LP,
-    16, 384, 160, 96, 0, 0,
+    16, 1024, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3167, 0.00025, 311),
     /* Continue the interval ramp to 331 bits. */
     SIQS_POLICY_RAMP(0.25, 0.44, 311, 331),
     SIQS_POLICY_RATIO(0.15231778066, 39, -1, 50),
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   { "two_lp_high_q12_interval_bridge", 331, 360,
-    2, 12, 12, 0, 0,
+    2, 12, 9, 0, 0,
     SIQS_POLICY_RAMP(280.0, 384.0, 331, 400),                /* K_L     */
     SIQS_POLICY_RAMP(280.0, 768.0, 331, 400),                /* K_R     */
-    16, 384, 160, 96, 0, 0,
+    16, 1600, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.31466, 0.00020, 331),               /* FB      */
     SIQS_POLICY_RAMP(0.44, 0.5071, 331, 360),                /* M       */
     SIQS_POLICY_RATIO(0.15231778066, 19, -1, 50),            /* M ratio */
@@ -936,48 +936,50 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
     /* Measured on two 350-bit full factorizations. */
     .fb_scale = 0.85, .lp_scale = 0.75, .r2_scale = 4.0 },
+  /* From 361 bits, skip primes below 1600 and at least floor(FB^0.40)
+   * entries, subject to the postfilter limit. */
   { "3lp_high_q12_interval_finish", 361, 400,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(280.0, 384.0, 331, 400),                /* K_L     */
     SIQS_POLICY_RAMP(280.0, 768.0, 331, 400),                /* K_R     */
-    16, 384, 160, 96, 0, 0,
+    16, 1600, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.31322, 0.000202, 331),              /* FB      */
     SIQS_POLICY_RAMP(0.5046, 0.4063, 361, 400),              /* M       */
     SIQS_POLICY_RATIO(0.15231778066, -11, -1, 50),           /* M ratio */
-    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
     .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
   { "3lp_q12_high_level", 401, 423,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(384.0, 416.0, 401, 430),                /* K_L     */
     SIQS_POLICY_RAMP(768.0, 1024.0, 401, 430),               /* K_R     */
-    16, 384, 160, 96, 0, 0,
+    16, 1600, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.32670, -0.000248, 401),             /* FB */
     SIQS_POLICY_RAMP(0.4038, 0.3040, 401, 430),              /* M */
     SIQS_POLICY_RATIO(0.15231778066, -51, -1, 50),           /* M ratio */
-    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
     .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
   /* Extend the q13 curves to 424 with rounded lower endpoints. */
   { "3lp_q13_vhigh", 424, 512,
     3, 13, 12, 0, 0,
     SIQS_POLICY_RAMP(407.7, 512.0, 424, 512),                /* K_L     */
     SIQS_POLICY_RAMP(979.75, 1536.0, 424, 512),              /* K_R     */
-    16, 384, 160, 96, 0, 0,
+    16, 1600, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.31926, -0.000248, 431),             /* FB */
     SIQS_POLICY_RAMP(0.268484, 0.11410887, 424, 512),        /* M */
     SIQS_POLICY_RATIO(0.15231778066, -74, -1, 50),           /* M ratio */
-    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
     .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 },
   { "3lp_q13_extended", 513, 596,
     3, 13, 12, 0, 0,
     SIQS_POLICY_LINEAR(512.0, 0.0, 513),                    /* K_L     */
     SIQS_POLICY_LINEAR(1536.0, 0.0, 513),                   /* K_R     */
-    16, 384, 160, 96, 0, 0,
+    16, 1600, 160, 96, 0, 0,
     /* Hold the 512-bit coefficients while the base and interval grow. */
     SIQS_POLICY_LINEAR(0.299172, 0.0, 513),                 /* FB */
     SIQS_POLICY_LINEAR(0.11410887, 0.0, 513),               /* M */
     SIQS_POLICY_RATIO(0.15231778066, -162, 0, 50),           /* M ratio */
-    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0,           /* sieve-e */
+    SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
     .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 }
 };
 
@@ -4007,10 +4009,10 @@ static void siqs_set_log_weights_min(siqs_ctx_t *ctx, double minimum_log_q) {
     if (ctx->params.sieve_start >= ctx->params.fb_size)
       croak("SIQS: first-sieved-prime floor exceeds the factor base");
   }
-  /* Workers inherit this fixed index. Prove the postfilter's stack capacity
-   * once during setup, including either optional cutoff override. */
+  /* Limit valid tuning requests to the postfilter's capacity before
+   * computing the initializer. Sieve any remaining primes normally. */
   if (ctx->params.sieve_start > SIQS_POSTFILTER_MAX_SMALL)
-    croak("SIQS: too many omitted primes for the candidate postfilter");
+    ctx->params.sieve_start = SIQS_POSTFILTER_MAX_SMALL;
   for (i = 0; i < ctx->params.fb_size; i++) {
     uint32_t weight = (uint32_t)(log((double)ctx->fb[i].p) * scale + 0.5);
     if (weight == 0) weight = 1;

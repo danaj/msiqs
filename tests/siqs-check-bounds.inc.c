@@ -380,11 +380,35 @@ static uint32_t check_sieve_start_fixture(double exponent, uint32_t floor) {
 }
 
 static void check_first_sieved_bounds(void) {
+  /* Check the default bands and the independent --2lp and --3lp rows. */
+  case_name = "2lp-first-sieved-prime";
+  for (uint32_t bits = 299; bits <= MPU_SIQS_MAX_2LP_BITS; bits++) {
+    siqs_policy_t policy;
+    siqs_resolve_policy(&policy, bits, siqs_policy_band(bits));
+    CHECK(policy.sieve_start_prime_floor ==
+          (bits < 300 ? 401U : bits <= 310 ? 896U : bits <= 330 ? 1024U :
+           bits <= 360 ? 1600U : 384U));
+    CHECK(policy.sieve_start_index_exponent == 0.0);
+    CHECK(policy.stage1_bias == (bits >= 331 && bits <= 360 ? 9U : 12U));
+  }
+  case_name = "3lp-first-sieved-prime";
+  for (uint32_t bits = 299; bits <= MPU_SIQS_MAX_BITS; bits++) {
+    siqs_policy_t policy;
+    siqs_resolve_policy(&policy, bits, siqs_tlp_policy_band(bits));
+    CHECK(policy.sieve_start_prime_floor ==
+          (bits < 300 ? 401U : bits <= 360 ? 384U : 1600U));
+    CHECK(policy.sieve_start_index_exponent == (bits <= 360 ? 0.0 : 0.40));
+    CHECK(policy.stage1_bias == 12U);
+  }
   case_name = "omitted-prime-setup-bound";
   CHECK(siqs_icbrt_u64(SIQS_PACKED_FACTOR_ROW_MASK) == 161U);
   CHECK(check_sieve_start_fixture(0.0, 0) == 8U);
+  CHECK(check_sieve_start_fixture(0.0, 257) == 255U);
   CHECK(check_sieve_start_fixture(0.0, 258) == SIQS_POSTFILTER_MAX_SMALL);
+  CHECK(check_sieve_start_fixture(0.0, 259) == SIQS_POSTFILTER_MAX_SMALL);
   CHECK(check_sieve_start_fixture(0.5, 0) == 22U);
+  CHECK(check_sieve_start_fixture(0.9, 0) == SIQS_POSTFILTER_MAX_SMALL);
+  CHECK(check_sieve_start_fixture(0.9, 300) == SIQS_POSTFILTER_MAX_SMALL);
   puts("PASS policies: maximum-FB cbrt and optional first-sieved overrides fit the checked postfilter boundary");
 }
 
@@ -472,8 +496,10 @@ static void check_allocation_errors(void) {
         case 29:
           factors.alloc = factors.count = limit;
           siqs_factor_array_append(&factors, n); break;
-        case 30: (void)check_sieve_start_fixture(0.0, 259); break;
-        case 31: (void)check_sieve_start_fixture(0.9, 0); break;
+        /* The 512-entry fixture ends at prime value 513. A request
+         * outside the factor base still indicates an invalid policy. */
+        case 30: (void)check_sieve_start_fixture(0.0, 514); break;
+        case 31: (void)check_sieve_start_fixture(1.0, 0); break;
         case 32: band.half_interval_floor = SIQS_SIEVE_ALIGN - 1; break;
         case 33: band.half_interval_floor = SIQS_SIEVE_ALIGN + 1; break;
         case 34: band.half_interval_floor = SIQS_HALF_INTERVAL_MAX + SIQS_SIEVE_ALIGN; break;
