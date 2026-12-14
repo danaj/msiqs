@@ -275,9 +275,11 @@ typedef struct {
 #  endif
 #endif
 
-/* The 246-360 bit 2-LP bands start blocking as soon as the interval
- * exceeds one block. Other bands retain the M1 Pro's 2.5x threshold. */
+/* Selective blocking starts when the sieve exceeds one block. The
+ * parallel 1-LP path also needs at least 64 KiB of sieve to pay off.
+ * Ordinary blocking retains the M1 Pro's 2.5x threshold. */
 #define SIQS_DEFAULT_BLOCK_MIN_LENGTH (5U * SIQS_SIEVE_BLOCK_SIZE / 2U)
+#define SIQS_SELECTIVE_1LP_MIN_LENGTH (64U * 1024U)
 #define SIQS_SELECTIVE_BLOCK_LIMIT (60U * 1024U)
 #ifndef SIQS_SIEVE_BLOCK_MIN_LENGTH
 # define SIQS_SIEVE_BLOCK_MIN_LENGTH SIQS_DEFAULT_BLOCK_MIN_LENGTH
@@ -4456,6 +4458,9 @@ static uint8_t siqs_sieve_byte_initial(const siqs_ctx_t *ctx) {
 }
 
 static int siqs_selective_block_band(const siqs_ctx_t *ctx) {
+  if (ctx->params.max_large_primes == 1)
+    return ctx->params.bits >= 198 && ctx->params.bits <= 245 &&
+           ctx->nthreads > 1 && ctx->sieve_length >= SIQS_SELECTIVE_1LP_MIN_LENGTH;
   return ctx->params.max_large_primes == 2 &&
          ctx->params.bits >= 246 && ctx->params.bits <= 360;
 }

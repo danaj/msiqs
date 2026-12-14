@@ -132,6 +132,7 @@ static void worker_reuse(void) {
       for (i = 0; i < counts[t]; i++) {
         uint32_t j;
         psiqs_worker_t *w = pool->workers + i;
+        CHECK(w->ctx.nthreads == counts[t]);
         CHECK(w->ctx.shared_fb_tables && w->ctx.fb == f.ctx.fb);
         CHECK(w->ctx.prime == f.ctx.prime &&
               w->ctx.fb_reciprocal == f.ctx.fb_reciprocal &&

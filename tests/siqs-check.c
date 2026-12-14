@@ -274,7 +274,7 @@ static void check_tier_boundaries(void) {
   uint32_t n;
   case_name = "tier-boundaries";
   for (n = 0; n < sizeof(lengths) / sizeof(*lengths); n++) {
-    uint32_t length = lengths[n], periods[100], count = 0, divisor, round;
+    uint32_t length = lengths[n], periods[4 + 6 * 8], count = 0, divisor, round;
     uint32_t span = length;
     siqs_ctx_t ctx;
     if (SIQS_SIEVE_BLOCK_SIZE && length > block) {
@@ -283,7 +283,7 @@ static void check_tier_boundaries(void) {
     }
     periods[count++] = 2; periods[count++] = 3; periods[count++] = 7;
     /* Both whole-interval and balanced-block fixed-hit cutoffs. */
-    for (divisor = 1; divisor <= 6; divisor++) {
+    for (divisor = 1; divisor <= 8; divisor++) {
       uint32_t cutoff[2], j;
       cutoff[0] = length / divisor; cutoff[1] = span / divisor;
       for (j = 0; j < 2; j++) {
@@ -302,11 +302,15 @@ static void check_tier_boundaries(void) {
           ctx.root1[i] = round == 3 ? 0 : ctx.prime[i] - 1U;
           ctx.root2[i] = i % 4U == 0 ? ctx.root1[i] : ctx.prime[i] - 1U;
         }
-      ctx.active_sieve_initial = round == 1 ? 120 : 100;
       ctx.params.stage1_bias = 8;
       ctx.params.sieve_start = round >= 2 ? count / 3 : 0;
       /* Rebuild the block split after changing the first-sieved index. */
       if (round == 2) synthetic_reblock(&ctx);
+      ctx.params.sieve_saturating = 0;
+      ctx.active_sieve_initial = round == 1 ? 120 : 100;
+      compare_sieve(&ctx);
+      ctx.params.sieve_saturating = 1;
+      ctx.active_sieve_initial = 242;
       compare_sieve(&ctx);
     }
     synthetic_clear(&ctx);
@@ -317,13 +321,17 @@ static void check_tier_boundaries(void) {
 
 static void check_selective_blocking(void) {
   /* A zero minimum block count denotes the ordinary blocking policy. */
-  static const struct { uint32_t bits, lp, length, min_blocks; } cases[] = {
-    {245,2,133632,0}, {246,2,133632,3}, {360,2,133632,3}, {361,2,133632,0},
-    {300,1,133632,0}, {300,3,133632,0},
-    {255,2,80896,2}, {256,2,82432,2}, {270,2,101888,2},
-    {300,2,120*1024,2}, {300,2,120*1024+2,3},
-    {310,2,180*1024,3}, {310,2,180*1024+2,3}, {314,2,199680,3},
-    {315,2,210432,3}, {330,2,427520,3}
+  static const struct { uint32_t bits, lp, threads, length, min_blocks; } cases[] = {
+    {197,1,2,101888,0}, {198,1,2,101888,2}, {199,1,2,56320,0},
+    {204,1,2,65534,0}, {204,1,2,65536,2}, {212,1,2,83968,2},
+    {230,1,1,101888,0}, {230,1,2,101888,2},
+    {245,1,2,95232,2}, {246,1,2,95232,0},
+    {245,2,1,133632,0}, {246,2,1,133632,3}, {360,2,1,133632,3}, {361,2,1,133632,0},
+    {300,1,2,133632,0}, {300,3,2,133632,0},
+    {255,2,1,80896,2}, {256,2,1,82432,2}, {270,2,2,101888,2},
+    {300,2,2,120*1024,2}, {300,2,2,120*1024+2,3},
+    {310,2,2,180*1024,3}, {310,2,2,180*1024+2,3}, {314,2,2,199680,3},
+    {315,2,2,210432,3}, {330,2,2,427520,3}
   };
   uint32_t maximum = SIQS_SIEVE_BLOCK_SIZE;
   case_name = "selective-blocking";
@@ -340,7 +348,9 @@ static void check_selective_blocking(void) {
     memset(ctx.sieve_logp, 8, ctx.params.fb_size);
     ctx.params.bits = cases[i].bits;
     ctx.params.max_large_primes = cases[i].lp;
+    ctx.nthreads = cases[i].threads;
     case_ctx = &ctx;
+    CHECK(siqs_selective_block_band(&ctx) == (cases[i].min_blocks != 0));
     synthetic_reblock(&ctx);
     if (!maximum || maximum >= length || length < minimum) {
       CHECK(ctx.block_prime_count == 0);
@@ -663,13 +673,14 @@ static int check_one_hit_window_scores(const siqs_ctx_t *plain, siqs_ctx_t *wind
 }
 
 static void check_q13_bounded_tail(void) {
-  enum { length = 1024, block_length = 64, window_first = 4 };
-  static const uint32_t periods[] = {2, 97, 127, 199, 3U * length + 7U};
+  enum { length = 1024, block_length = 64, window_first = 7 };
+  static const uint32_t periods[] = {2, 97, 127, 128, 129, 149, 199, 3U * length + 7U};
   uint32_t hit = (17U << 8U) | 1U;
   siqs_ctx_t ctx;
   case_name = "q13 blocked sparse tail";
   case_ctx = &ctx;
   synthetic_init(&ctx, length, periods, sizeof(periods) / sizeof(periods[0]));
+  ctx.params.q_count = 13;
   /* Force one dense row, independent of the host's production block size. */
   ctx.block_length = block_length;
   ctx.block_prime_count = 1;
@@ -681,7 +692,7 @@ static void check_q13_bounded_tail(void) {
   /* 8 * 127 + 7 is the last logical byte. The other root hits padding. */
   ctx.root1[2] = 7;
   ctx.root2[2] = 8;
-  ctx.root2[3] = 1; /* The stock six-hit tier resumes at this row. */
+  for (unsigned i = 3; i < window_first; ++i) ctx.root2[i] = 1;
   ctx.root1[window_first] = 17;
   ctx.root2[window_first] = length;
   memset(ctx.sieve_logp, 1, ctx.params.fb_size);
@@ -693,6 +704,13 @@ static void check_q13_bounded_tail(void) {
   for (unsigned sat = 0; sat < 2; ++sat) {
     ctx.params.sieve_saturating = sat;
     ctx.active_sieve_initial = sat ? 250 : 0;
+    /* Scores alone cannot distinguish a late handoff. The bounded loop
+     * includes 128, then the eight-hit tier starts at 129. */
+    memset(ctx.sieve, 0, length);
+    size_t first_fixed = (sat ? siqs_sieve_sparse_bounded_sat : siqs_sieve_sparse_bounded)(
+        ctx.sieve, length, ctx.prime, ctx.root1, ctx.root2, ctx.sieve_logp,
+        1, window_first, ctx.last_single_root_prime);
+    CHECK(first_fixed == 4);
     ctx.sieve[length] = 0xd3;
     CHECK(check_one_hit_window_scores(&ctx, &ctx, 0) == (int)sat);
     CHECK(ctx.sieve[length - 1U] == (sat ? SIQS_SIEVE_SCORE_MAX : 8U));

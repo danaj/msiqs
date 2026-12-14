@@ -85,7 +85,7 @@ static INLINE void siqs_sieve_two_roots(uint8_t *sieve, uint32_t length,
     pos += gap2;
   }
 #else
-  /* Dense callers have p <= length / 6. Process two pairs per iteration
+  /* Dense callers have p <= length / 8. Process two pairs per iteration
    * with a root-independent bound. The last store is below length + 2*p,
    * so it fits the existing sieve padding. */
   size_t pos = 0;
@@ -103,8 +103,7 @@ static INLINE void siqs_sieve_two_roots(uint8_t *sieve, uint32_t length,
  * sieving.  If p > length/count, a root has at most count locations in the
  * logical sieve. The caller's padded allocation makes final stores safe when
  * they fall beyond that sieve, eliminating a position-range test per store.
- * Six locations over our combined +/- interval correspond to JML's three
- * locations in each separately processed half. */
+ * The eight-hit tier covers up to four locations per half. */
 static INLINE void siqs_sieve_large(uint8_t *sieve, uint32_t length,
                                      uint32_t root1, uint32_t root2,
                                      uint32_t p, uint8_t logp,
@@ -270,6 +269,8 @@ static NOINLINE size_t siqs_sieve_fixed_local_ranges(
       if (sink == length + SIQS_ONE_HIT_SINK_STRIPE_SIZE) sink = length;  \
     }                                                                     \
   } while (0)
+  SIQS_FIXED_LOCAL_RANGE(length / 7U, 8U);
+  SIQS_FIXED_LOCAL_RANGE(length / 6U, 7U);
   SIQS_FIXED_LOCAL_RANGE(length / 5U, 6U);
   SIQS_FIXED_LOCAL_RANGE(length / 4U, 5U);
   SIQS_FIXED_LOCAL_RANGE(length / 3U, 4U);
@@ -353,8 +354,7 @@ static void siqs_run_sieve_kernel(
     size_t first, size_t end, uint32_t last_single_root_prime,
     const uint32_t *RESTRICT weight_end) {
   size_t i;
-  for (i = first; i < end && prime[i] <= length / 6U;
-       i++) {
+  for (i = first; i < end && prime[i] <= length / 8U; i++) {
     if (root2[i] == root1[i]) {
       siqs_sieve_one_root(sieve, length, root1[i], prime[i], logp[i]);
     } else {
@@ -371,6 +371,8 @@ static void siqs_run_sieve_kernel(
   if (length > SIQS_SIEVE_BLOCK_SIZE && length > SIQS_TWO_HIT_LOCAL_LENGTH_THRESHOLD) {
     i = siqs_sieve_fixed_local_ranges(sieve, length, prime, root1, root2, logp, i, end);
   } else {
+    SIQS_SIEVE_LARGE_RANGE(length / 7U, 8U);
+    SIQS_SIEVE_LARGE_RANGE(length / 6U, 7U);
     SIQS_SIEVE_LARGE_RANGE(length / 5U, 6U);
     SIQS_SIEVE_LARGE_RANGE(length / 4U, 5U);
     SIQS_SIEVE_LARGE_RANGE(length / 3U, 4U);
@@ -503,7 +505,7 @@ static NOINLINE size_t siqs_sieve_sparse_bounded(
     const uint32_t *RESTRICT prime, const uint32_t *RESTRICT root1,
     const uint32_t *RESTRICT root2, const uint8_t *RESTRICT logp,
     size_t i, size_t end, uint32_t last_single_root_prime) {
-  uint32_t bound = length / 6U;
+  uint32_t bound = length / 8U;
   for (; i < end && prime[i] <= bound && prime[i] <= last_single_root_prime; i++) {
     if (root1[i] == root2[i])
       siqs_sieve_one_root(sieve, length, root1[i], prime[i], logp[i]);

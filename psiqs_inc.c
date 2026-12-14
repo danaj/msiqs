@@ -120,6 +120,7 @@ static void psiqs_worker_init(psiqs_worker_t *worker,
   memset(worker, 0, sizeof(*worker));
   ctx->original_n = master->original_n;
   ctx->params = master->params;
+  ctx->nthreads = master->nthreads;  /* Blocking depends on collection width. */
   ctx->tlp_policy = master->tlp_policy;
 #if SIQS_RESIDUAL_FIRST
   ctx->residual_first = master->residual_first;
