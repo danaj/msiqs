@@ -389,7 +389,7 @@ static void check_first_sieved_bounds(void) {
           (bits < 300 ? 401U : bits <= 310 ? 896U : bits <= 330 ? 1024U :
            bits <= 360 ? 1600U : 384U));
     CHECK(policy.sieve_start_index_exponent == 0.0);
-    CHECK(policy.stage1_bias == (bits >= 331 && bits <= 360 ? 9U : 12U));
+    CHECK(policy.stage1_bias == (bits >= 300 && bits <= 360 ? 9U : 12U));
   }
   case_name = "3lp-first-sieved-prime";
   for (uint32_t bits = 299; bits <= MPU_SIQS_MAX_BITS; bits++) {

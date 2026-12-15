@@ -788,7 +788,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_LINEAR(0.15, 0.0003, 150), 0.45, 0, 0, 0, 0 },
   /* Keep FB small enough to use BIDS through 197 bits.  Use 401 prime floor
    * to skip dense sieve progressions.  FB/M tuned for small solver. */
-  { "one_lp_q9_bids_ramp", 185, 197, 1, 9, 18, 0, 0,
+  { "one_lp_q9_bids_ramp", 185, 197, 1, 9, 16, 0, 0,
     SIQS_POLICY_LINEAR(27.5, 0.0, 185), SIQS_R_DERIVED_FROM_LP,
     8, 401, 160, 96,
     0, 0,
@@ -798,7 +798,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_LINEAR(0.15, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   /* Above BIDS crossover, tune for matrix solver.
    * Use FB^0.45 index cutoff to skip more dense progressions as FB grows. */
-  { "one_lp_q9_upper_ramp", 198, 218, 1, 9, 18, 0, 0,
+  { "one_lp_q9_upper_ramp", 198, 218, 1, 9, 15, 0, 0,
     SIQS_POLICY_LINEAR(30.5, 0.0, 198), SIQS_R_DERIVED_FROM_LP,
     8, 0, 160, 96,
     0, 0,
@@ -806,7 +806,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_RAMP(1.287917, 1.541635, 198, 218),
     SIQS_POLICY_RATIO(0.0, 0, 0, 0),
     SIQS_POLICY_LINEAR(0.15, 0.0003, 150), 0.45, 0, 0, 0, 0 },
-  { "one_lp_k48_q10_geometry_ramp", 219, 236, 1, 10, 18, 0, 0,
+  { "one_lp_k48_q10_geometry_ramp", 219, 236, 1, 10, 11, 0, 0,
     SIQS_POLICY_LINEAR(48.0, 0.0, 219), SIQS_R_DERIVED_FROM_LP,
     8, 401, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3325, 0.00029, 219),
@@ -814,7 +814,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_RATIO(0.0, 0, 0, 0),
     SIQS_POLICY_LINEAR(0.15, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   /* Geometry stays anchored at 232, independently of the 237-bit start. */
-  { "one_lp_k72_q10_fb_taper", 237, 245, 1, 10, 18, 0, 0,
+  { "one_lp_k72_q10_fb_taper", 237, 245, 1, 10, 9, 0, 0,
     SIQS_POLICY_LINEAR(72.0, 0.0, 237), SIQS_R_DERIVED_FROM_LP,
     8, 401, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.340488506709531, -0.001055481282083, 232),
@@ -822,7 +822,7 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_RATIO(0.0, 0, 0, 0),
     SIQS_POLICY_LINEAR(0.15, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   /* The base interval includes the LP adjustment; leave its ratio at zero. */
-  { "two_lp_q11_geometry_ramp", 246, 269, 2, 11, 18, 0, 0,
+  { "two_lp_q11_geometry_ramp", 246, 269, 2, 11, 14, 0, 0,
     SIQS_POLICY_LINEAR(112.0, 0.0, 246), SIQS_POLICY_LINEAR(168.0, 0.0, 246),
     8, 401, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3051, 0.00015, 246),
@@ -838,14 +838,14 @@ static const siqs_policy_band_t siqs_policy_bands[] = {
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0, 0, 0, 0 },
   /* Start q=12 early for safety: difficult 300/310-bit cases consumed less
    * of the polynomial budget than with q=11. */
-  { "two_lp_q12_safety_bridge", 300, 310, 2, 12, 12, 0, 0,
+  { "two_lp_q12_safety_bridge", 300, 310, 2, 12, 9, 0, 0,
     SIQS_POLICY_RAMP(208.0, 248.0, 300, 310), SIQS_R_DERIVED_FROM_LP,
     16, 896, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3143, 0.00029, 300),
     SIQS_POLICY_LINEAR(0.25, 0.0, 305),
     SIQS_POLICY_RATIO(0.15231778066, 50, -1, 50),
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.0, 0, 0, 0, 0 },
-  { "two_lp_high_q12_interval_rise", 311, 330, 2, 12, 12, 0, 0,
+  { "two_lp_high_q12_interval_rise", 311, 330, 2, 12, 9, 0, 0,
     SIQS_POLICY_RAMP(248.0, 280.0, 311, 330), SIQS_R_DERIVED_FROM_LP,
     16, 1024, 160, 96, 0, 0,
     SIQS_POLICY_LINEAR(0.3167, 0.00025, 311),
