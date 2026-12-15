@@ -323,6 +323,7 @@ class Client:
             raise Error('api_url must be an HTTP or HTTPS endpoint')
         self.token, self.timeout = cfg['fdb_user_token'], cfg['http_timeout']
         self.report_timeout = cfg['http_report_timeout']
+        self.download_mode = 'random' if cfg['min_digits'] == cfg['max_digits'] else 'random_last'
         self.connection = None
         self.sequence = 0
 
@@ -396,10 +397,14 @@ class Client:
         return {r['id']: r['result'] for r in replies}
 
     def download(self, digits, count):
-        call = self.call('download', dict(table='C', digits=digits, count=count, random=True, terms=False))
+        params = dict(table='C', digits=digits, count=count, terms=False)
+        params[self.download_mode] = True
+        call = self.call('download', params)
         result = self.exchange(call)[call['id']]
         if not isinstance(result, dict) or not isinstance(result.get('numbers'), list):
             raise Error('FactorDB download response has no numbers array')
+        if result.get('partial'):
+            say('FactorDB reached its time limit and returned a partial batch')
         return result['numbers']
 
     def submit(self, results):
@@ -485,27 +490,36 @@ class Worker:
                 say(f'{exc}; retrying in {self.cfg["sleepseconds"]:g}s')
                 self.wait(self.cfg['sleepseconds'])
 
-    def next_number(self):
-        return next((n for n in self.state['queue'] if self.cfg['min_digits'] <= len(n) <= self.cfg['max_digits']), None)
+    def queued_inputs(self, drain=False):
+        # Completed jobs are removed from the live queue during each batch.
+        if drain:
+            return self.state['queue'][:]
+        minimum, maximum = self.cfg['min_digits'], self.cfg['max_digits']
+        return [n for n in self.state['queue'] if minimum <= len(n) <= maximum]
 
     def fetch(self):
         delay = self.download_due - time.monotonic()
         if delay > 0:
             self.wait(delay)
         known = set(self.state['queue']) | {r['n'] for r in self.state['pending']} | self.reported
-        have = sum(self.cfg['min_digits'] <= len(n) <= self.cfg['max_digits'] for n in self.state['queue'])
+        minimum, maximum = self.cfg['min_digits'], self.cfg['max_digits']
+        have = sum(minimum <= len(n) <= maximum for n in self.state['queue'])
         added = 0
-        skipped_reported = skipped_duplicate = rejected = 0
-        for digits in range(self.cfg['min_digits'], self.cfg['max_digits'] + 1):
-            if self.stop.exists() or have >= self.cfg['batch_size']:
-                break
-            numbers = self.retry(self.client.download, digits, self.cfg['batch_size'] - have)
+        skipped_reported = skipped_duplicate = above_maximum = rejected = 0
+        if not self.stop.exists() and have < self.cfg['batch_size']:
+            numbers = self.retry(self.client.download, minimum, self.cfg['batch_size'] - have)
             for value in numbers:
                 try:
                     n = number(value)
-                    if len(n) != digits:
-                        raise Error('FactorDB returned a work item outside the requested digit size')
                 except Error:
+                    rejected += 1
+                    continue
+                # random_last takes only a lower bound. An exact-size random
+                # request, however, should never return a different size.
+                if minimum < maximum and len(n) > maximum:
+                    above_maximum += 1
+                    continue
+                if not minimum <= len(n) <= maximum:
                     rejected += 1
                     continue
                 if n in self.reported:
@@ -520,9 +534,10 @@ class Worker:
             self.save()
         if have < self.cfg['batch_size'] and not self.stop.exists():
             self.download_due = time.monotonic() + self.cfg['short_download_delay']
+        oversized = f'; skipped {above_maximum} above max_digits' if above_maximum else ''
         bad_items = f'; rejected {rejected} invalid items' if rejected else ''
         say(f'Fetched {added} inputs; skipped {skipped_reported} already-reported and '
-            f'{skipped_duplicate} duplicate inputs{bad_items}; {have} queued in the configured range')
+            f'{skipped_duplicate} duplicate inputs{oversized}{bad_items}; {have} queued in the configured range')
 
     def submit(self):
         pending = self.state['pending']
@@ -562,10 +577,11 @@ class Worker:
         say(f'Submitted {count} factorizations in {duration(elapsed)}{summary}')
         self.rpc_calls = self.http_posts = 0
 
-    def factor_batch(self, executor, slots):
-        # Only factoring runs in the pool. The caller owns state and RPCs.
-        minimum, maximum = self.cfg['min_digits'], self.cfg['max_digits']
-        remaining = iter([n for n in self.state['queue'] if minimum <= len(n) <= maximum])
+    def factor_batch(self, executor, slots, inputs):
+        # Factoring can outlast the server's keep-alive timeout. Reconnect
+        # on the first report and reuse that connection across report chunks.
+        self.client.close()
+        remaining = iter(inputs)
         batch_time = self.cfg['batch_time']
         start = time.monotonic()
         deadline = start + batch_time if batch_time else math.inf
@@ -573,7 +589,10 @@ class Worker:
         running = {}
         job_times = []
         while True:
-            while idle and not self.stop.exists() and time.monotonic() < deadline:
+            while idle and not self.stop.exists():
+                # Even a very short deadline must allow the first job to start.
+                if (running or job_times) and time.monotonic() >= deadline:
+                    break
                 n = next(remaining, None)
                 if n is None:
                     break
@@ -611,24 +630,37 @@ class Worker:
                 n, exc = failure
                 raise Error(f'Factoring failed for {n}. {exc}') from exc
 
-    def run(self, once=False):
+    def run(self, once=False, *, drain=False):
+        if drain:
+            # A pending-only drain needs no local factoring executable.
+            self.submit()
+            if not self.state['queue']:
+                return
+        if not self.cfg.get('executable'):
+            method = self.cfg['method']
+            raise Error(f'Cannot find the {method} executable. Set exec_{method} in the configuration')
         nslots = self.cfg['threads'] if self.cfg['method'] == 'mpu' else 1
         slots = [FactorSlot(self.cfg) for _ in range(nslots)]
         with ThreadPoolExecutor(max_workers=nslots) as executor:
             try:
-                while True:
+                if not drain:
                     self.submit()
+                while True:
                     if self.stop.exists():
                         raise Stopped()
-                    if self.next_number() is None:
+                    inputs = self.queued_inputs(drain)
+                    if not inputs:
+                        if drain:
+                            return
                         self.fetch()
-                    if self.next_number() is None:
+                        inputs = self.queued_inputs()
+                    if not inputs:
                         if once:
                             return
                         if not self.cfg['short_download_delay']:
                             self.wait(self.cfg['sleepseconds'])
                         continue
-                    self.factor_batch(executor, slots)
+                    self.factor_batch(executor, slots, inputs)
                     self.submit()
                     if once:
                         return
@@ -703,8 +735,6 @@ def configuration(args):
             name = methods[method] + ('.exe' if os.name == 'nt' else '')
             candidates = [Path.cwd() / name, Path(__file__).resolve().parent / name, Path(__file__).resolve().parents[1] / name]
             resolved = next((str(p.resolve()) for p in candidates if p.is_file()), shutil.which(name))
-        if not resolved:
-            raise Error(f'Cannot find the {method} executable. Set {key} in the configuration')
         cfg['executable'] = resolved
     return cfg
 
@@ -716,12 +746,17 @@ def main():
     parser.add_argument('--compact', action='store_true', help='show digit sizes on a shared progress line')
     parser.add_argument('--method', choices=['msiqs', 'yafu', 'mpu'], help='factor with exec_msiqs, exec_yafu, or exec_mpu')
     parser.add_argument('--msiqs', help='msiqs executable; run mode only')
-    parser.add_argument('--short-download-delay', type=float, metavar='SECONDS', help='wait after an underfilled sweep (default: 3)')
+    parser.add_argument('--short-download-delay', type=float, metavar='SECONDS', help='wait after an underfilled fetch (default: 3)')
     parser.add_argument('--threads', type=int)
     parser.add_argument('--min-digits', type=int)
     parser.add_argument('--max-digits', type=int)
-    parser.add_argument('--once', action='store_true', help='run one batch, then exit')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--once', action='store_true', help='run one batch, then exit')
+    mode.add_argument('--drain', action='store_true',
+                      help='submit pending results and finish all queued sizes without fetching more')
     args = parser.parse_args()
+    if args.drain and args.command != 'run':
+        parser.error('--drain is only valid with run')
     client = None
     try:
         cfg = configuration(args)
@@ -729,7 +764,7 @@ def main():
         with worker_lock(cfg['work_dir']):
             worker = Worker(cfg, client)
             if args.command == 'run':
-                worker.run(args.once)
+                worker.run(once=args.once, drain=args.drain)
             else:
                 getattr(worker, args.command)()
     except Stopped:

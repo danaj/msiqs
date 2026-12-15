@@ -92,7 +92,7 @@ class WorkerTest(unittest.TestCase):
         return cfg
 
     def test_download_requests_random_inputs_for_exact_digit_count(self):
-        client = factordb.Client(self.configuration(command='fetch'))
+        client = factordb.Client(self.configuration(command='fetch', max_digits=2))
 
         def exchange(payload):
             self.assertEqual(payload['method'], 'download')
@@ -102,6 +102,31 @@ class WorkerTest(unittest.TestCase):
 
         client.exchange = exchange
         self.assertEqual(client.download(2, 5), ['77'])
+
+    def test_range_fetch_requests_random_last_and_enforces_both_bounds(self):
+        cfg = self.configuration(command='fetch', max_digits=4)
+        client = factordb.Client(cfg)
+        client.exchange = Mock(return_value={1: {'numbers': ['8', '91', '7*11', '1001', '10^4']}})
+        worker = factordb.Worker(cfg, client)
+        worker.fetch()
+        client.exchange.assert_called_once_with(dict(
+            jsonrpc='2.0', id=1, method='download',
+            params=dict(table='C', digits=2, count=5, random_last=True, terms=False)))
+        self.assertEqual(json.loads(worker.path.read_text())['queue'], ['77', '91', '1001'])
+        self.assertIn('skipped 1 above max_digits', self.output.getvalue())
+        self.assertIn('rejected 1 invalid items', self.output.getvalue())
+
+    def test_range_fetch_counts_only_eligible_queue_and_skips_known_inputs(self):
+        cfg = self.configuration(command='fetch', batch_size=7)
+        download = Mock(return_value=['77', '91', '143', '13^2', '169', '221'])
+        worker = factordb.Worker(cfg, SimpleNamespace(download=download))
+        worker.state['queue'] = ['77', '1001']
+        worker.state['pending'] = [{'n': '91', 'factors': FACTORS['91']}]
+        worker.reported.add('143')
+        worker.fetch()
+        download.assert_called_once_with(2, 6)
+        self.assertEqual(worker.state['queue'], ['77', '169', '221', '1001'])
+        self.assertIn('skipped 1 already-reported and 3 duplicate inputs', self.output.getvalue())
 
     def test_submit_reports_factors_in_one_rpc_batch(self):
         client = factordb.Client(self.configuration(command='submit'))
@@ -143,6 +168,34 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(connect.call_args[0][1], 11)
         self.assertEqual(set(write_timeouts), {11})
         self.assertEqual(read_timeouts, [123, 11])
+
+    def test_factoring_closes_download_connection_then_report_chunks_share_one(self):
+        cfg = self.configuration(batch_size=2, report_batch_size=1)
+        client = factordb.Client(cfg)
+        self.addCleanup(client.close)
+        download, reports = MagicMock(), MagicMock()
+        reply = download.getresponse.return_value.__enter__.return_value
+        reply.status = 200
+        reply.read.return_value = b'{"jsonrpc":"2.0","id":1,"result":{"numbers":["77","91"]}}'
+        reply = reports.getresponse.return_value.__enter__.return_value
+        reply.status = 200
+        reply.read.side_effect = [b'[{"jsonrpc":"2.0","id":2,"result":null}]',
+                                  b'[{"jsonrpc":"2.0","id":3,"result":null}]']
+
+        def factor(slot, n):
+            download.close.assert_called_once_with()
+            self.assertIsNone(client.connection)
+            return FACTORS[n], 0.01
+
+        with patch.object(factordb.http.client, 'HTTPSConnection', side_effect=[download, reports]) as connect, \
+             patch.object(factordb, 'timed_factor', side_effect=factor), \
+             patch.object(factordb, 'REPORT_POST_INTERVAL', 0):
+            worker = factordb.Worker(cfg, client)
+            worker.run(once=True)
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(download.request.call_count, 1)
+        self.assertEqual(reports.request.call_count, 2)
+        self.assertEqual(worker.state['reported'], ['77', '91'])
 
     def test_report_read_timeout_closes_connection_before_retry(self):
         client = factordb.Client(self.configuration(command='submit'))
@@ -191,7 +244,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(slot.factor('77'), FACTORS['77'])
         self.assertEqual(ini.read_text(encoding='utf-8'), source)
 
-    def test_each_backend_factors_a_batch_from_successive_sizes(self):
+    def test_each_backend_factors_a_mixed_batch_from_one_download(self):
         for method in ('msiqs', 'yafu', 'mpu'):
             with self.subTest(method=method):
                 self.output.seek(0)
@@ -201,16 +254,16 @@ class WorkerTest(unittest.TestCase):
 
                 def download(digits, count):
                     calls.append(('download', digits, count))
-                    return {2: ['91', '77', '7*11'], 3: ['169', '143'], 4: ['1001']}[digits]
+                    return ['91', '7*11', '169', '143', '1001']
 
                 def submit(results):
                     calls.append(('submit', {r['n']: r['factors'] for r in results}))
 
                 cfg = self.configuration(method, max_digits=4, work_dir=method)
-                worker = factordb.Worker(cfg, SimpleNamespace(download=download, submit=submit))
+                worker = factordb.Worker(cfg, Mock(download=download, submit=submit))
                 worker.run(once=True)
                 self.assertEqual(calls, [
-                    ('download', 2, 5), ('download', 3, 3), ('download', 4, 1),
+                    ('download', 2, 5),
                     ('submit', FACTORS),
                 ])
                 self.assertEqual(worker.state['queue'], [])
@@ -218,16 +271,16 @@ class WorkerTest(unittest.TestCase):
                 self.assertCountEqual(worker.state['reported'], FACTORS.keys())
                 output = self.output.getvalue()
                 self.assertIn('Factoring C2 C2 C3 C3 C4\n', output)
-                self.assertIn('Fetched 5 inputs; skipped 0 already-reported and 1 duplicate inputs', output)
+                self.assertIn('Fetched 5 inputs; skipped 0 already-reported and 0 duplicate inputs', output)
                 self.assertIn('Factored 5', output)
-                self.assertIn('Submitting 5 factorizations (8 RPC calls, 4 HTTP POSTs', output)
+                self.assertIn('Submitting 5 factorizations (6 RPC calls, 2 HTTP POSTs', output)
                 self.assertIn('Submitted 5', output)
                 self.assertNotIn('\n\n', output)
                 self.assertNotIn('77 =', output)
                 self.assertEqual(self.trace.read_text().splitlines(),
                                  [method] * (2 if method == 'mpu' else 5))
 
-    def test_underfilled_batch_delays_the_next_sweep(self):
+    def test_partial_batch_is_processed_before_the_next_delayed_fetch(self):
         now = 10.0
         calls = []
 
@@ -235,27 +288,120 @@ class WorkerTest(unittest.TestCase):
             nonlocal now
             now += seconds
 
-        def download(digits, count):
-            calls.append(('download', digits, count, now))
+        def exchange(payload):
+            params = payload['params']
+            calls.append(('download', params['digits'], params['count'], now))
             if len(calls) == 1:
-                return ['77']
-            if len(calls) > 2:
-                worker.stop.touch()
-            return []
+                return {payload['id']: dict(numbers=['77'], partial=True)}
+            worker.stop.touch()
+            return {payload['id']: dict(numbers=[])}
 
         def submit(results):
             calls.append(('submit', len(results), now))
 
-        worker = factordb.Worker(self.configuration(), SimpleNamespace(download=download, submit=submit))
+        cfg = self.configuration()
+        client = factordb.Client(cfg)
+        client.exchange = exchange
+        client.submit = submit
+        worker = factordb.Worker(cfg, client)
         with patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
              patch.object(worker, 'wait', side_effect=wait) as mock_wait, \
              self.assertRaises(factordb.Stopped):
             worker.run()
+        self.assertIn('partial batch', self.output.getvalue())
         mock_wait.assert_called_once_with(3)
         self.assertEqual(calls, [
-            ('download', 2, 5, 10.0), ('download', 3, 4, 10.0),
+            ('download', 2, 5, 10.0),
             ('submit', 1, 10.0), ('download', 2, 5, 13.0),
         ])
+
+    def test_drain_reports_pending_and_finishes_all_sizes_across_batch_deadlines(self):
+        cfg = self.configuration(batch_time=1)
+        client = Mock()
+        client.download.side_effect = AssertionError('drain must not download')
+        worker = factordb.Worker(cfg, client)
+        worker.state['pending'] = [{'n': '77', 'factors': FACTORS['77']}]
+        worker.state['queue'] = ['91', '1001']  # C4 is outside the current C2-C3 range.
+        worker.save()
+        now = 0
+        events = []
+
+        def factor(slot, n):
+            nonlocal now
+            events.append(('factor', n))
+            now += 2
+            return slot.factor(n), 2
+
+        def submit(results):
+            events.append(('submit', [r['n'] for r in results]))
+
+        client.submit.side_effect = submit
+        with patch.object(sys, 'argv', ['factordb.py', '--config', str(self.config_path), '--drain']), \
+             patch.object(factordb, 'Client', return_value=client), \
+             patch.object(factordb, 'timed_factor', side_effect=factor), \
+             patch.object(factordb.time, 'monotonic', side_effect=lambda: now):
+            self.assertEqual(factordb.main(), 0)
+        self.assertEqual(events, [('submit', ['77']), ('factor', '91'), ('submit', ['91']),
+                                  ('factor', '1001'), ('submit', ['1001'])])
+        saved = json.loads(worker.path.read_text())
+        self.assertEqual(saved['queue'], [])
+        self.assertEqual(saved['pending'], [])
+        self.assertEqual(saved['reported'], ['77', '91', '1001'])
+        client.download.assert_not_called()
+
+    def test_drain_empty_and_pending_only_need_no_backend(self):
+        cfg = self.configuration(exec_msiqs='missing/msiqs')
+        client = Mock()
+        client.download.side_effect = AssertionError('drain must not download')
+        worker = factordb.Worker(cfg, client)
+        worker.run(drain=True)
+        client.submit.assert_not_called()
+        pending = [{'n': '77', 'factors': FACTORS['77']}]
+        worker.state['pending'] = pending
+        worker.run(drain=True)
+        client.submit.assert_called_once_with(pending)
+        client.download.assert_not_called()
+        self.assertEqual(json.loads(worker.path.read_text())['pending'], [])
+
+    def test_drain_honors_stop_after_reporting_pending(self):
+        client = Mock()
+        worker = factordb.Worker(self.configuration(), client)
+        worker.state['queue'] = ['91']
+        worker.state['pending'] = [{'n': '77', 'factors': FACTORS['77']}]
+        worker.stop.touch()
+        with self.assertRaises(factordb.Stopped):
+            worker.run(drain=True)
+        client.download.assert_not_called()
+        client.submit.assert_called_once()
+        self.assertEqual(json.loads(worker.path.read_text())['queue'], ['91'])
+        self.assertFalse(self.trace.exists())
+
+    def test_drain_rejects_conflicting_commands_before_contacting_factordb(self):
+        for other in ('--once', 'fetch', 'submit'):
+            with self.subTest(other=other), patch.object(sys, 'argv', ['factordb.py', '--drain', other]), \
+                 patch.object(sys, 'stderr', io.StringIO()), patch.object(factordb, 'Client') as client:
+                with self.assertRaises(SystemExit) as error:
+                    factordb.main()
+                self.assertEqual(error.exception.code, 2)
+                client.assert_not_called()
+
+    def test_once_leaves_other_sizes_and_interrupted_drain_resumes_submission(self):
+        cfg = self.configuration()
+        client = Mock()
+        client.download.side_effect = AssertionError('saved work should suffice')
+        worker = factordb.Worker(cfg, client)
+        worker.state['queue'] = ['77', '1001']
+        worker.run(once=True)
+        self.assertEqual(worker.state['queue'], ['1001'])
+        client.submit.side_effect = [KeyboardInterrupt(), None]
+        with self.assertRaises(KeyboardInterrupt):
+            worker.run(drain=True)
+        resumed = factordb.Worker(cfg, client)
+        self.assertEqual(resumed.state['pending'], [{'n': '1001', 'factors': FACTORS['1001']}])
+        resumed.run(drain=True)
+        self.assertEqual(resumed.state['reported'], ['77', '1001'])
+        self.assertEqual(self.trace.read_text().splitlines(), ['msiqs', 'msiqs'])
+        client.download.assert_not_called()
 
     def test_fetch_saves_valid_items_around_bad_download_items(self):
         download = Mock(return_value=['77', 'unsupported(5)', '143', '91'])
@@ -267,7 +413,7 @@ class WorkerTest(unittest.TestCase):
 
     def test_submission_retries_saved_results_and_counts_post_attempts(self):
         submit = Mock(side_effect=[factordb.Retryable('temporary failure'), None])
-        client = SimpleNamespace(download=lambda digits, count: ['77'], submit=submit)
+        client = Mock(download=lambda digits, count: ['77'], submit=submit)
         worker = factordb.Worker(self.configuration(max_digits=2), client)
         pending = [{'n': '77', 'factors': FACTORS['77']}]
 
@@ -351,8 +497,7 @@ class WorkerTest(unittest.TestCase):
                 self.configuration(command='submit', report_batch_size=value)
 
     def test_factor_failure_keeps_input_and_saves_pending_results(self):
-        client = SimpleNamespace(download=lambda digits, count: ['77', '99'] if digits == 2 else [],
-                                 submit=Mock())
+        client = Mock(download=lambda digits, count: ['77', '99'] if digits == 2 else [])
         worker = factordb.Worker(self.configuration(), client)
         with self.assertRaisesRegex(factordb.Error, '99'):
             worker.run(once=True)
