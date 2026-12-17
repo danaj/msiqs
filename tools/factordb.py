@@ -57,13 +57,13 @@ def finish_progress():
         print(flush=True)
 
 
-def factoring_progress(n):
+def work_progress(token):
     global _progress_width
-    token = f' C{len(n)}'
+    token = ' ' + token
     if _progress_width + len(token) > 78:
         finish_progress()
     if not _progress_width:
-        token = 'Factoring' + token
+        token = 'Work:' + token
     print(token, end='', flush=True)
     _progress_width += len(token)
 
@@ -429,12 +429,25 @@ class Client:
         self.report_timeout = cfg['http_report_timeout']
         self.download_mode = 'random' if cfg['min_digits'] == cfg['max_digits'] else 'random_last'
         self.connection = None
+        self.response_socket = None
         self.sequence = 0
 
     def close(self):
         if self.connection is not None:
             self.connection.close()
             self.connection = None
+
+    def interrupt(self):
+        # Wake a background response read before joining the executor.
+        connection = self.connection
+        sock = self.response_socket
+        if sock is None and connection is not None:
+            sock = connection.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def call(self, method, params):
         self.sequence += 1
@@ -464,8 +477,14 @@ class Client:
             if report:
                 timeout = self.report_timeout
                 self.connection.sock.settimeout(timeout)
-            with self.connection.getresponse() as response:
-                data = response.read()
+            # With Connection: close, getresponse() detaches the socket
+            # from HTTPConnection before the body has arrived.
+            self.response_socket = self.connection.sock
+            try:
+                with self.connection.getresponse() as response:
+                    data = response.read()
+            finally:
+                self.response_socket = None
             if response.status != 200:
                 self.close()
                 cls = Retryable if response.status == 429 or response.status >= 500 else Error
@@ -535,12 +554,96 @@ def worker_lock(directory):
         yield
 
 
+class Report:
+    """One snapshot of the pending queue. Only the HTTP call runs off-thread."""
+
+    def __init__(self, worker, *, background=False):
+        self.worker = worker
+        self.background = background
+        self.compact = background and worker.cfg['compact']
+        self.started = time.monotonic()
+        self.previous_posts = worker.http_posts
+        self.future = None
+        self.retry_at = 0.0
+        pending = worker.state['pending'][:]
+        self.count = len(pending)
+        size = worker.cfg['report_batch_size']
+        self.posts = (self.count + size - 1) // size
+        self.chunks = (pending[i:i + size] for i in range(0, self.count, size))
+        self.batch = next(self.chunks)
+        if not self.compact:
+            say(f'Submitting {self.count} factorizations '
+                f'({worker.rpc_calls + self.count} RPC calls, {worker.http_posts + self.posts} HTTP POSTs including this submission)')
+
+    def acknowledge(self):
+        worker = self.worker
+        state = worker.state
+        acknowledged = {r['n'] for r in self.batch}
+        for result in self.batch:
+            n = result['n']
+            if n not in worker.reported:
+                state['reported'].append(n)
+                worker.reported.add(n)
+        state['reported'] = state['reported'][-worker.cfg.get('reported_limit', 10000):]
+        worker.reported = set(state['reported'])
+        state['queue'] = [n for n in state['queue'] if n not in acknowledged]
+        # New completions may have been appended while this POST was in flight.
+        state['pending'] = state['pending'][len(self.batch):]
+        worker.save()
+        self.batch = next(self.chunks, None)
+        if self.batch is not None:
+            return
+        if self.compact:
+            work_progress(f'S{self.count}')
+        else:
+            attempts = worker.http_posts - self.previous_posts
+            summary = ''
+            if attempts > self.posts:
+                summary = f' ({attempts} POST attempts)'
+            elif self.posts > 1:
+                summary = f' ({self.posts} HTTP POSTs)'
+            say(f'Submitted {self.count} factorizations in {duration(time.monotonic() - self.started)}{summary}')
+        worker.rpc_calls = worker.http_posts = 0
+        if self.background:
+            worker.client.close()
+
+    def start_post(self, executor):
+        """Schedule at most one request, without sleeping in the factoring loop."""
+        if time.monotonic() < max(self.retry_at, self.worker.post_due):
+            return
+        self.worker.count_post(len(self.batch))
+        self.future = executor.submit(self.worker.client.submit, self.batch)
+
+    def receive(self):
+        future, self.future = self.future, None
+        try:
+            future.result()
+        except Retryable as exc:
+            seconds = self.worker.cfg['sleepseconds']
+            say(f'{exc}; retrying in {seconds:g}s')
+            self.retry_at = time.monotonic() + seconds
+        else:
+            self.acknowledge()
+
+    def finish(self):
+        """Finish a background cycle or send a standalone report synchronously."""
+        if self.future is not None:
+            self.receive()
+        while self.batch is not None:
+            delay = self.retry_at - time.monotonic()
+            if delay > 0:
+                self.worker.wait(delay)
+            self.worker.retry(self.worker.client.submit, self.batch, rpc_calls=len(self.batch))
+            self.acknowledge()
+
+
 class Worker:
     def __init__(self, cfg, client):
         self.cfg, self.client = cfg, client
         self.directory = cfg['work_dir']
         self.path, self.stop = self.directory / 'state.json', self.directory / 'STOP'
         self.download_due = 0.0
+        self.post_due = 0.0
         self.rpc_calls = self.http_posts = 0
         self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(version=1, queue=[], pending=[])
         if not isinstance(self.state, dict) or self.state.get('version') != 1 or not all(isinstance(self.state.get(k), list) for k in ('queue', 'pending')):
@@ -584,10 +687,21 @@ class Worker:
         if self.stop.exists():
             raise Stopped()
 
-    def retry(self, function, *args, rpc_calls=1):
-        while True:
+    def count_post(self, rpc_calls):
+        self.http_posts += 1
+        if rpc_calls is None:
+            self.rpc_calls += 1  # download
+        else:
             self.rpc_calls += rpc_calls
-            self.http_posts += 1
+            self.post_due = time.monotonic() + REPORT_POST_INTERVAL
+
+    def retry(self, function, *args, rpc_calls=None):
+        while True:
+            if rpc_calls is not None:
+                delay = self.post_due - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            self.count_post(rpc_calls)
             try:
                 return function(*args)
             except Retryable as exc:
@@ -644,42 +758,8 @@ class Worker:
             f'{skipped_duplicate} duplicate inputs{oversized}{bad_items}; {have} queued in the configured range')
 
     def submit(self):
-        pending = self.state['pending']
-        count = len(pending)
-        if count == 0:
-            return
-        batch_size = self.cfg['report_batch_size']
-        posts = (count + batch_size - 1) // batch_size
-        say(f'Submitting {count} factorizations '
-            f'({self.rpc_calls + count} RPC calls, {self.http_posts + posts} HTTP POSTs including this submission)')
-        start = next_post = time.monotonic()
-        previous_posts = self.http_posts
-        for offset in range(0, count, batch_size):
-            batch = pending[offset:offset + batch_size]
-            delay = next_post - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            next_post = time.monotonic() + REPORT_POST_INTERVAL
-            self.retry(self.client.submit, batch, rpc_calls=len(batch))
-            acknowledged = {r['n'] for r in batch}
-            for n in (r['n'] for r in batch):
-                if n not in self.reported:
-                    self.state['reported'].append(n)
-                    self.reported.add(n)
-            self.state['reported'] = self.state['reported'][-self.cfg.get('reported_limit', 10000):]
-            self.reported = set(self.state['reported'])
-            self.state['queue'] = [n for n in self.state['queue'] if n not in acknowledged]
-            self.state['pending'] = pending[offset + len(batch):]
-            self.save()
-        elapsed = time.monotonic() - start
-        attempts = self.http_posts - previous_posts
-        summary = ''
-        if attempts > posts:
-            summary = f' ({attempts} POST attempts)'
-        elif posts > 1:
-            summary = f' ({posts} HTTP POSTs)'
-        say(f'Submitted {count} factorizations in {duration(elapsed)}{summary}')
-        self.rpc_calls = self.http_posts = 0
+        if self.state['pending']:
+            Report(self).finish()
 
     def factor_batch(self, executor, slots, inputs):
         # Factoring can outlast the server's keep-alive timeout. Reconnect
@@ -689,6 +769,9 @@ class Worker:
         batch_time = self.cfg['batch_time']
         start = time.monotonic()
         deadline = start + batch_time if batch_time else math.inf
+        interval = self.cfg['report_interval']
+        next_report = start + interval if interval else math.inf
+        report = None
         idle = slots[:]
         running = {}
         job_times = []
@@ -701,21 +784,34 @@ class Worker:
                 if n is None:
                     break
                 if self.cfg['compact']:
-                    factoring_progress(n)
+                    work_progress(f'C{len(n)}')
                 else:
                     say(f'Factoring C{len(n)}: {n}')
                 slot = idle.pop()
                 running[executor.submit(timed_factor, slot, n)] = slot, n
             if not running:
+                elapsed = time.monotonic() - start
+                if report is not None:
+                    report.finish()
                 if job_times:
-                    elapsed = time.monotonic() - start
                     count = len(job_times)
                     say(f'Factored {count} in {duration(elapsed)} '
                         f'({duration(elapsed / count)}/factor wall, {duration(median(job_times))} median job)')
                 return
-            completed, _ = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+            if report is None and self.state['pending'] and time.monotonic() >= next_report:
+                report = Report(self, background=True)
+                next_report = report.started + interval
+            if report is not None and report.future is None:
+                report.start_post(executor)
+
+            waiting = list(running)
+            if report is not None and report.future is not None:
+                waiting.append(report.future)
+            completed, _ = wait(waiting, timeout=0.1, return_when=FIRST_COMPLETED)
             failure = None
             for future in completed:
+                if future not in running:
+                    continue
                 slot, n = running.pop(future)
                 idle.append(slot)
                 try:
@@ -730,6 +826,10 @@ class Worker:
                 job_times.append(elapsed)
                 if not self.cfg['compact']:
                     say(f'{n} = {" * ".join(factors)} ({duration(elapsed)})')
+            if report is not None and report.future in completed:
+                report.receive()
+                if report.batch is None:
+                    report = None
             if failure is not None:
                 n, exc = failure
                 raise Error(f'Factoring failed for {n}. {exc}') from exc
@@ -745,7 +845,9 @@ class Worker:
             raise Error(f'Cannot find the {method} executable. Set exec_{method} in the configuration')
         nslots = self.cfg['threads'] if self.cfg['mode'] == 'parallel' else 1
         slots = [FactorSlot(self.cfg) for _ in range(nslots)]
-        with ThreadPoolExecutor(max_workers=nslots) as executor:
+        # The extra thread is for one outstanding POST. FactorSlot limits
+        # factoring concurrency to the requested thread budget.
+        with ThreadPoolExecutor(max_workers=nslots + 1) as executor:
             try:
                 if not drain:
                     self.submit()
@@ -771,6 +873,7 @@ class Worker:
             except BaseException:
                 for slot in slots:
                     slot.close(interrupt=True)
+                self.client.interrupt()
                 raise
             finally:
                 for slot in slots:
@@ -782,7 +885,7 @@ def configuration(args):
     if args.config and not path.exists():
         raise Error(f'Configuration file does not exist: {path}')
     cfg = dict(api_url='https://factordb.com:4059/rpc', min_digits=90, max_digits=100,
-               threads=1, batch_size=160, report_batch_size=800, batch_time=600,
+               threads=1, batch_size=160, report_batch_size=800, report_interval=60, batch_time=600,
                sleepseconds=300, short_download_delay=3,
                http_timeout=30, work_dir='factordb-work', fdb_user_token='', reported_limit=10000,
                method='msiqs', exec_msiqs='', exec_yafu='', exec_mpu='')
@@ -795,7 +898,7 @@ def configuration(args):
         override = getattr(args, key, None)
         if override is not None:
             cfg[key] = override
-    cfg['compact'] = args.compact
+    cfg['compact'] = not args.verbose
     methods = {'msiqs': 'msiqs', 'yafu': 'yafu', 'mpu': 'factordb-batch-worker'}
     method = cfg['method']
     if not isinstance(method, str) or method not in methods:
@@ -815,7 +918,7 @@ def configuration(args):
         raise Error(f'report_batch_size must be between 1 and {MAX_REPORT_BATCH_SIZE}')
     if cfg['reported_limit'] < 1:
         raise Error('reported_limit must be at least one')
-    for key, minimum in (('batch_time', 0), ('sleepseconds', 1), ('short_download_delay', 0),
+    for key, minimum in (('batch_time', 0), ('report_interval', 0), ('sleepseconds', 1), ('short_download_delay', 0),
                          ('http_timeout', 1), ('http_report_timeout', 1)):
         if key == 'http_report_timeout' and key not in cfg:
             continue
@@ -850,11 +953,26 @@ def configuration(args):
     return cfg
 
 
+def startup_summary(cfg, command, drain):
+    if command == 'submit':
+        return f"submit, report batch size {cfg['report_batch_size']}"
+    low, high = cfg['min_digits'], cfg['max_digits']
+    digits = str(low) if low == high else f'{low}-{high}'
+    batch = f"digits {digits}, batch size {cfg['batch_size']}"
+    if command == 'fetch':
+        return f'fetch, {batch}'
+    threads = cfg['threads']
+    backend = f"{cfg['method']} {cfg['mode']} {threads} thread{'s' if threads != 1 else ''}"
+    return f"{backend}, {'draining all queued inputs' if drain else batch}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', nargs='?', choices=['run', 'fetch', 'submit'], default='run')
     parser.add_argument('--config', type=Path, help='JSON configuration (default: ./factordb.json)')
-    parser.add_argument('--compact', action='store_true', help='show digit sizes on a shared progress line')
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--compact', action='store_true', help='show digit sizes on a shared progress line (default)')
+    output.add_argument('-v', '--verbose', action='store_true', help='show each input and its full factorization')
     parser.add_argument('--method', choices=['msiqs', 'yafu', 'mpu'], help='factor with exec_msiqs, exec_yafu, or exec_mpu')
     parser.add_argument('--mode', choices=MODES,
                         help='new process per input (default for msiqs and yafu), one persistent process, '
@@ -877,6 +995,7 @@ def main():
         client = Client(cfg)
         with worker_lock(cfg['work_dir']):
             worker = Worker(cfg, client)
+            print(startup_summary(cfg, args.command, args.drain), flush=True)
             if args.command == 'run':
                 worker.run(once=args.once, drain=args.drain)
             else:

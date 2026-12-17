@@ -63,15 +63,25 @@ python3 tools/build-factordb-batch-worker.py --mpu-src ../Math-Prime-Util-GMP
 ## Running a worker
 
 Run one batch with the configured method, or choose a method on the command line.
-`--compact` groups starts by input size, such as `Factoring C71 C72 C72`.
-The batch summary shows wall time per completed factorization and median job
-time. Submission output includes RPC calls and HTTP requests.
+The worker prints the active settings at startup. Compact output is the
+default. Existing commands with `--compact` still work.
+
+```text
+msiqs parallel 16 threads, digits 73-90, batch size 160
+Work: C74 C73 C74 S120 C74 C74
+```
+
+`C74` marks the start of a 74-digit job. `S120` means FactorDB acknowledged
+all 120 results in a background report, even if it took several HTTP requests.
+Use `-v` or `--verbose` for individual inputs, full factorizations, job times
+and report timings. Both modes show retries, errors, batch timings and details
+of any final submission.
 
 ```sh
 python3 tools/factordb.py --once
 python3 tools/factordb.py --method yafu --mode parallel --threads 16 --once
-python3 tools/factordb.py --method msiqs --mode persistent --threads 8
-python3 tools/factordb.py --method mpu --compact --threads 8 --min-digits 19 --max-digits 50
+python3 tools/factordb.py --method msiqs --mode persistent --threads 8 -v
+python3 tools/factordb.py --method mpu --threads 8 --min-digits 19 --max-digits 50
 ```
 
 To finish the saved queue without downloading any more work, run
@@ -98,8 +108,8 @@ The worker saves valid, previously unseen inputs in ascending order. If
 FactorDB returns a partial batch, the worker processes the available inputs
 and submits the results before fetching again.
 
-`batch_time` limits how long the worker starts jobs before submitting. Jobs
-already running finish first. Zero allows every job in the batch to start.
+`batch_time` limits how long the worker starts jobs in a factoring batch.
+Jobs already running finish first. Zero allows every job in the batch to start.
 After an underfilled fetch, `short_download_delay` sets the minimum interval
 before the next fetch. Factoring and submission count toward it. The default
 is 3 seconds and can be overridden with `--short-download-delay`.
@@ -123,16 +133,28 @@ The work directory defaults to `factordb-work`. It stores queued inputs,
 pending factors, and recently acknowledged inputs in `state.json`. The worker
 checks the factor product and retains multiplicities before submission.
 
+## Reporting while factoring
+
 `batch_size` controls how much work to queue and defaults to 160.
-`report_batch_size` limits the number of factorizations in each HTTP POST
-and defaults to 800, with an allowed range of 1–1,000. The worker submits
-each completed batch even when it has fewer results than this limit.
-The worker closes the HTTP connection before
-factoring so it cannot go stale during a long job. The first report opens
-a fresh connection that subsequent report chunks reuse when possible.
-The worker sends reports sequentially and saves each acknowledgment before
-the next POST. It retries transient RPC failures after `sleepseconds`.
-On restart, `submit` continues with the saved pending results.
+`report_interval` defaults to 60 seconds. The first interval starts when
+factoring begins. Once it elapses, the worker can send a background report
+as soon as it has at least one result. The next interval starts when that
+report starts. Set `report_interval` to zero to disable background reports.
+
+`report_batch_size` caps each HTTP POST at 800 results by default (range
+1–1,000). Reaching this count does not trigger a report. For example, if
+1,500 results are ready at the interval, the worker sends 800 then 700
+while factoring continues. New completions wait for the next report.
+
+Only one HTTP request runs at a time. The worker reuses the connection
+across a report's POSTs and closes it after the background report. It saves
+each acknowledgment before sending the next chunk and retries transient
+failures after `sleepseconds`. On restart, `submit` resumes from saved results.
+
+At the end of a factoring batch the worker finishes any report in progress
+and submits remaining results without waiting for the interval. It does this
+before fetching more work or exiting, including with `--once`, `--drain`
+and the `STOP` file.
 
 `http_timeout` defaults to 30 seconds and covers connection setup, request
 sends, and download replies. `http_report_timeout` covers reads of report

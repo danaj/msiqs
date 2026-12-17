@@ -128,7 +128,7 @@ class WorkerTest(unittest.TestCase):
         saved.update(overrides)
         self.config_path.write_text(json.dumps(saved), encoding='utf-8')
         args = SimpleNamespace(config=self.config_path, command=command, method=method,
-                               compact=True, msiqs=None)
+                               verbose=False, msiqs=None)
         cfg = factordb.configuration(args)
         cfg['work_dir'].mkdir(exist_ok=True)
         return cfg
@@ -210,6 +210,25 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(connect.call_args[0][1], 11)
         self.assertEqual(set(write_timeouts), {11})
         self.assertEqual(read_timeouts, [123, 11])
+
+    def test_interrupt_reaches_detached_report_socket(self):
+        client = factordb.Client(self.configuration(api_url='http://example.invalid/rpc'))
+        self.addCleanup(client.close)
+        sock = Mock()
+        stream = io.BytesIO(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100\r\n\r\n')
+        sock.makefile.return_value = stream
+
+        def interrupt_read(*args):
+            self.assertIsNone(client.connection.sock)
+            client.interrupt()
+            sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            raise OSError('interrupted')
+
+        with patch('socket.create_connection', return_value=sock), \
+             patch.object(stream, 'read', side_effect=interrupt_read), \
+             self.assertRaises(factordb.Retryable):
+            client.submit([{'n': '77', 'factors': FACTORS['77']}])
+        self.assertIsNone(client.response_socket)
 
     def test_factoring_closes_download_connection_then_report_chunks_share_one(self):
         cfg = self.configuration(batch_size=2, report_batch_size=1)
@@ -356,7 +375,7 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(worker.state['pending'], [])
                 self.assertCountEqual(worker.state['reported'], FACTORS.keys())
                 output = self.output.getvalue()
-                self.assertIn('Factoring C2 C2 C3 C3 C4\n', output)
+                self.assertIn('Work: C2 C2 C3 C3 C4\n', output)
                 self.assertIn('Fetched 5 inputs; skipped 0 already-reported and 0 duplicate inputs', output)
                 self.assertIn('Factored 5', output)
                 self.assertIn('Submitting 5 factorizations (6 RPC calls, 2 HTTP POSTs', output)
@@ -377,6 +396,139 @@ class WorkerTest(unittest.TestCase):
         with patch.object(factordb, 'timed_factor', side_effect=factor) as jobs:
             worker.run(drain=True)
         self.assertEqual(len({call.args[0] for call in jobs.call_args_list}), 2)
+
+    def test_report_interval_settings(self):
+        self.assertEqual(self.configuration()['report_interval'], 60)
+        self.assertEqual(self.configuration(report_interval=1.5)['report_interval'], 1.5)
+        for value in (-1, float('inf'), float('nan'), True, '60'):
+            with self.subTest(value=value), self.assertRaisesRegex(factordb.Error, 'report_interval'):
+                self.configuration(report_interval=value)
+
+    def test_zero_report_interval_only_flushes_after_factoring(self):
+        cfg = self.configuration(report_interval=0, report_batch_size=1)
+        client = Mock()
+        worker = factordb.Worker(cfg, client)
+        worker.state['queue'] = ['77', '91']
+        now = 100
+
+        def factor(slot, n):
+            nonlocal now
+            client.submit.assert_not_called()
+            now += 120
+            return FACTORS[n], 120
+
+        with patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(factordb, 'timed_factor', side_effect=factor), \
+             patch.object(factordb, 'REPORT_POST_INTERVAL', 0):
+            worker.run(once=True)
+        self.assertEqual(client.submit.call_count, 2)
+        self.assertIn('Submitted 2', self.output.getvalue())
+        self.assertNotIn(' S1', self.output.getvalue())
+
+    def test_background_report_snapshots_and_acknowledges_while_factoring(self):
+        cfg = self.configuration(max_digits=4, report_batch_size=2, report_interval=60)
+        client = Mock()
+        worker = factordb.Worker(cfg, client)
+        inputs = list(FACTORS)
+        worker.state['queue'] = inputs.copy()
+        now = 100
+        started, fourth_saved, acknowledged = threading.Event(), threading.Event(), threading.Event()
+        sent = []
+
+        def factor(slot, n):
+            nonlocal now
+            if n == '169':
+                # Three results are ready, exceeding the per-POST limit.
+                # Cross the deadline while this sole factor slot is busy.
+                self.assertFalse(started.is_set())
+                now = 160
+                self.assertTrue(started.wait(5))
+            elif n == '1001':
+                fourth_saved.set()
+                self.assertTrue(acknowledged.wait(5))
+            return FACTORS[n], 1
+
+        def submit(results):
+            sent.append([r['n'] for r in results])
+            if len(sent) == 1:
+                started.set()
+                self.assertTrue(fourth_saved.wait(5))
+            saved = json.loads(worker.path.read_text())
+            pending = [r['n'] for r in saved['pending']]
+            if len(sent) == 1:
+                self.assertEqual(pending, inputs[:4])
+            elif len(sent) == 2:
+                self.assertEqual(saved['reported'], inputs[:2])
+                self.assertEqual(pending, inputs[2:4])
+                acknowledged.set()
+            else:
+                self.assertEqual(pending, inputs[3:])
+
+        client.submit.side_effect = submit
+        with patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(factordb, 'timed_factor', side_effect=factor), \
+             patch.object(factordb, 'REPORT_POST_INTERVAL', 0):
+            worker.run(once=True)
+        self.assertEqual(sent, [inputs[:2], inputs[2:3], inputs[3:]])
+        self.assertEqual(worker.state['reported'], inputs)
+        self.assertEqual(worker.state['pending'], [])
+        self.assertEqual(self.output.getvalue().count(' S3'), 1)
+        self.assertIn('Submitted 2', self.output.getvalue())
+        client.download.assert_not_called()
+
+    def test_background_retry_preserves_start_to_start_interval(self):
+        cfg = self.configuration(report_interval=60, sleepseconds=1)
+        cfg['compact'] = False
+        client = Mock()
+        worker = factordb.Worker(cfg, client)
+        worker.state['queue'] = ['77', '91', '143']
+        now = 100
+        first_done, second_done = threading.Event(), threading.Event()
+        sent = []
+
+        def clock():
+            nonlocal now
+            if len(sent) == 1:  # Advance through the retry delay.
+                now += 1
+            return now
+
+        def factor(slot, n):
+            nonlocal now
+            if n == '91':
+                now = 160
+                self.assertTrue(first_done.wait(5))
+            elif n == '143':
+                now = 220  # 60 seconds from the start, only 30 from completion.
+                self.assertTrue(second_done.wait(5))
+            return FACTORS[n], 1
+
+        def submit(results):
+            nonlocal now
+            sent.append([r['n'] for r in results])
+            if len(sent) == 1:
+                raise factordb.Retryable('temporary failure')
+            if len(sent) == 2:
+                now = 190
+
+        def close():
+            if len(sent) == 2:
+                first_done.set()
+            elif len(sent) == 3:
+                second_done.set()
+
+        client.submit.side_effect = submit
+        client.close.side_effect = close
+        with patch.object(factordb.time, 'monotonic', side_effect=clock), \
+             patch.object(factordb, 'REPORT_POST_INTERVAL', 0), \
+             patch.object(factordb, 'timed_factor', side_effect=factor):
+            worker.run(once=True)
+        self.assertEqual(sent, [['77'], ['77'], ['91'], ['143']])
+        self.assertEqual(worker.state['reported'], ['77', '91', '143'])
+        output = self.output.getvalue()
+        self.assertIn('temporary failure', output)
+        self.assertIn('2 POST attempts', output)
+        self.assertEqual(output.count('Submitted 1 '), 3)
+        self.assertNotIn(' S1', output)
 
     def test_partial_batch_is_processed_before_the_next_delayed_fetch(self):
         now = 10.0
@@ -533,7 +685,7 @@ class WorkerTest(unittest.TestCase):
 
     def test_submission_chunks_two_thousand_pending_results(self):
         self.config_path.write_text('{}', encoding='utf-8')
-        cfg = factordb.configuration(SimpleNamespace(config=self.config_path, command='submit', compact=True))
+        cfg = factordb.configuration(SimpleNamespace(config=self.config_path, command='submit', verbose=False))
         cfg['work_dir'].mkdir()
         self.assertEqual(cfg['batch_size'], 160)
         self.assertEqual(cfg['report_batch_size'], 800)
@@ -614,6 +766,60 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(saved['queue'], ['99'])
                 self.assertEqual(saved['pending'], [{'n': '77', 'factors': FACTORS['77']}])
                 client.submit.assert_not_called()
+
+    def test_cli_progress_defaults_to_compact(self):
+        for flag in (None, '--compact', '-v', '--verbose'):
+            with self.subTest(flag=flag):
+                self.output.seek(0)
+                self.output.truncate()
+                self.configuration(work_dir=f'output-{flag}')
+                argv = ['factordb.py', '--config', str(self.config_path), '--once']
+                if flag:
+                    argv.append(flag)
+                client = Mock()
+                client.download.return_value = ['77', '91']
+                with patch.object(sys, 'argv', argv), patch.object(factordb, 'Client', return_value=client):
+                    self.assertEqual(factordb.main(), 0)
+                output = self.output.getvalue()
+                verbose = flag in ('-v', '--verbose')
+                self.assertEqual('Work: C2 C2\n' in output, not verbose)
+                self.assertEqual('Factoring C2: 77' in output, verbose)
+                self.assertEqual('77 = 7 * 11 (' in output, verbose)
+                self.assertIn('Factored 2 in ', output)
+                self.assertIn('Submitted 2', output)
+
+    def test_cli_rejects_conflicting_output_flags(self):
+        with patch.object(sys, 'argv', ['factordb.py', '--compact', '-v']), \
+             patch.object(sys, 'stderr', io.StringIO()), patch.object(factordb, 'Client') as client:
+            with self.assertRaises(SystemExit) as error:
+                factordb.main()
+            self.assertEqual(error.exception.code, 2)
+            client.assert_not_called()
+
+    def test_startup_summary_uses_effective_settings_once(self):
+        self.configuration('mpu', batch_size=160)
+        argv = ['factordb.py', '--config', str(self.config_path), '--once', '--compact',
+                '--method', 'msiqs', '--mode', 'parallel', '--threads', '16',
+                '--min-digits', '73', '--max-digits', '90']
+        client = Mock()
+        client.download.return_value = []
+        with patch.object(sys, 'argv', argv), patch.object(factordb, 'Client', return_value=client):
+            self.assertEqual(factordb.main(), 0)
+        lines = self.output.getvalue().splitlines()
+        summary = 'msiqs parallel 16 threads, digits 73-90, batch size 160'
+        self.assertEqual(lines[0], summary)
+        self.assertEqual(lines.count(summary), 1)
+
+    def test_startup_summary_describes_the_requested_work(self):
+        cfg = self.configuration('yafu', min_digits=74, max_digits=74, threads=1)
+        summary = factordb.startup_summary
+        self.assertEqual(summary(cfg, 'run', False), 'yafu new 1 thread, digits 74, batch size 5')
+        self.assertEqual(summary(cfg, 'run', True), 'yafu new 1 thread, draining all queued inputs')
+        self.assertEqual(summary(cfg, 'fetch', False), 'fetch, digits 74, batch size 5')
+        self.assertEqual(summary(cfg, 'submit', False), 'submit, report batch size 800')
+        cfg.update(method='msiqs', mode='persistent', threads=256, min_digits=1000,
+                   max_digits=1300, batch_size=10000)
+        self.assertLessEqual(len(summary(cfg, 'run', False)), 80)
 
     def test_mode_validation_and_cli_override(self):
         for mode in ('new', 'persistent'):
