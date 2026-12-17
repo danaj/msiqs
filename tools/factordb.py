@@ -8,13 +8,14 @@ Uses Python's standard library; no PHP, curl, or third-party modules.
 import argparse
 import ast
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import http.client
 import json
 import math
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -30,6 +31,8 @@ from urllib.parse import urlsplit
 
 MAX_REPORT_BATCH_SIZE = 1000
 REPORT_POST_INTERVAL = 0.5
+MODES = ('new', 'persistent', 'parallel')
+MAX_RESULT = 65536
 
 
 class Error(Exception):
@@ -172,33 +175,89 @@ def _yafu_factors(stdout):
     _, marker, block = stdout.rpartition('***factors found***')
     if not marker:
         raise Error('Could not find the YAFU factors block')
-    factors = []
+    primes, composites = [], []
     for line in block.lstrip().splitlines():
         match = _YAFU_FACTOR.fullmatch(line.strip())
         if match is None:
             break
         kind, factor = match.groups()
-        if kind not in ('P', 'PRP'):
-            raise Error('YAFU returned an incomplete factorization')
-        factors.append(factor)
-    return factors
+        if kind == 'U':
+            raise Error('YAFU returned an unclassified factor')
+        (composites if kind == 'C' else primes).append(factor)
+    return primes, composites
 
 
-def _copy_yafu_ini(executable, directory):
+def _yafu_record(n, line):
+    """YAFU's JSON log retains factor types and expands multiplicities."""
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise Error('Malformed YAFU JSON result') from exc
+    if not isinstance(record, dict) or record.get('input-decimal') != n:
+        raise Error('YAFU result does not match the input')
+    primes = record.get('factors-prime', [])
+    prps = record.get('factors-prp', [])
+    composites = record.get('factors-composite', [])
+    if not all(isinstance(group, list) for group in (primes, prps, composites)):
+        raise Error('Malformed YAFU factor list')
+    return primes + prps, composites
+
+
+def _read_yafu_record(process, fd):
+    # We keep the FIFO open across YAFU's per-result opens and closes.
+    # Our own write handle prevents EOF, so also watch for child exit.
+    data = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while not data.endswith(b'\n'):
+            if not selector.select(timeout=0.25):
+                if process.poll() is not None:
+                    raise Error(f'YAFU exited before returning a result (code {process.returncode})')
+                continue
+            chunk = os.read(fd, MAX_RESULT + 1)
+            if not chunk or len(data) + len(chunk) > MAX_RESULT:
+                raise Error('Invalid YAFU result length')
+            data.extend(chunk)
+    return data.decode('ascii')
+
+
+def _mpu_record(n, line):
+    fields = line.rstrip('\n').split('\t')
+    if len(fields) != 4 or fields[:2] != ['ok', n]:
+        raise Error('MPU-GMP worker returned an unexpected result')
+    factors = fields[2].split()
+    if fields[3] != 'p' * len(factors):
+        raise Error('MPU-GMP worker returned an incomplete factorization')
+    return checked_factors(n, factors)
+
+
+def _copy_yafu_ini(executable, directory, *, streaming=False):
     source = Path(executable).with_name('yafu.ini')
     if not source.is_file():
         return
     # Rebase tool and parameter paths while keeping relative job files local.
     paths = {'ggnfs_dir', 'cado_dir', 'convert_poly_path', 'ecm_path', 'nfs_params', 'cuda_sieve'}
+    # Ask for a full factorization even if the installation normally stops
+    # at a partial split. Leave resource limits and pretest tuning intact.
+    omit = {'one', 'pretest', 'stoplt', 'stople', 'stopeq', 'stopgt', 'stopge', 'stopk'}
+    if streaming:
+        # Keep one JSON record per input and reserve our result pipe.
+        omit.update(('jsonpretty', 'of', 'op', 'ou'))
     destination = Path(directory) / 'yafu.ini'
     options = dict(encoding='utf-8', errors='surrogateescape', newline='')
     with source.open('r', **options) as original, destination.open('w', **options) as copy:
         for line in original:
             setting = line.rstrip('\r\n')
             key, _, value = setting.partition('=')
+            if key in omit:
+                continue
             if key in paths and value and not os.path.isabs(value):
                 line = f'{key}={os.path.join(source.parent, value)}' + line[len(setting):]
             copy.write(line)
+
+
+def default_mode(method):
+    return 'parallel' if method == 'mpu' else 'new'
 
 
 class FactorSlot:
@@ -206,38 +265,59 @@ class FactorSlot:
 
     def __init__(self, cfg):
         self.method, self.executable = cfg['method'], cfg['executable']
-        self.threads = cfg['threads']
+        self.mode = cfg.get('mode', default_mode(self.method))
+        self.threads = 1 if self.mode == 'parallel' else cfg['threads']
         self.lock = threading.Lock()
         self.process = None
         self.active = self.closed = False
 
-    def _start(self, command, *, persistent=False, data=None, cwd=None):
+    def _launch(self, command, data):
+        persistent = self.mode != 'new'
+        env = os.environ.copy()
+        env.pop('FDB_USER_TOKEN', None)
+        cwd = None
+        stdout = subprocess.PIPE
+        with ExitStack() as resources:
+            if self.method == 'yafu':
+                cwd = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix='factordb-yafu-')))
+                _copy_yafu_ini(self.executable, cwd, streaming=persistent)
+                if persistent:
+                    # YAFU buffers the console but closes its JSON log after each input.
+                    path = cwd / 'results'
+                    os.mkfifo(path)
+                    self.results_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+                    resources.callback(os.close, self.results_fd)
+                    stdout = subprocess.DEVNULL
+            process = subprocess.Popen(
+                command, cwd=cwd, env=env,
+                stdin=subprocess.PIPE if persistent or data is not None else subprocess.DEVNULL,
+                stdout=stdout, stderr=None if persistent else subprocess.PIPE,
+                text=True, encoding='utf-8', errors='replace',
+                start_new_session=(os.name == 'posix'),
+            )
+            resources.callback(_dispose, process)
+            self.resources = resources.pop_all()
+            return process
+
+    def _start(self, command, *, data=None):
         with self.lock:
             if self.closed:
                 raise Error('Factoring worker interrupted')
             if self.process is not None and self.process.poll() is not None:
-                _dispose(self.process)
+                self.resources.close()
                 self.process = None
             if self.process is None:
-                env = os.environ.copy()
-                env.pop('FDB_USER_TOKEN', None)
-                self.process = subprocess.Popen(
-                    command, cwd=cwd, env=env,
-                    stdin=subprocess.PIPE if persistent or data is not None else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=None if persistent else subprocess.PIPE,
-                    text=True, encoding='utf-8', errors='replace',
-                    start_new_session=(os.name == 'posix'),
-                )
+                self.process = self._launch(command, data)
             self.active = True
             return self.process
 
-    def _finish(self, process, keep=False):
+    def _finish(self, keep=False):
         with self.lock:
             self.active = False
             if keep and not self.closed:
                 return
             self.process = None
-        _dispose(process)
+        self.resources.close()
 
     def close(self, interrupt=False):
         with self.lock:
@@ -251,33 +331,36 @@ class FactorSlot:
                 # The active caller owns the pipes through its final read.
                 return
             self.process = None
-        _dispose(process)
+        self.resources.close()
 
-    def _native_factor(self, n):
-        process = self._start([self.executable, '--mode', 'factor'], persistent=True)
+    def _stream(self, command, n, data):
+        process = self._start(command)
         keep = False
         try:
-            process.stdin.write(f'factor\t{n}\n')
+            process.stdin.write(data)
             process.stdin.flush()
-            line = process.stdout.readline(65537)
-            if not line.endswith('\n'):
-                raise Error('MPU-GMP worker exited or returned a truncated result')
-            fields = line.rstrip('\n').split('\t')
-            if len(fields) != 4 or fields[:2] != ['ok', n]:
-                raise Error('MPU-GMP worker returned an unexpected result')
-            factors = fields[2].split()
-            if fields[3] != 'p' * len(factors):
-                raise Error('MPU-GMP worker returned an incomplete factorization')
-            result = checked_factors(n, factors)
+            if self.method == 'yafu':
+                result = _yafu_record(n, _read_yafu_record(process, self.results_fd))
+            else:
+                line = process.stdout.readline(MAX_RESULT + 1)
+                if not line.endswith('\n') or len(line) > MAX_RESULT:
+                    raise Error(f'{self.method} worker exited or returned a truncated result')
+                if self.method == 'mpu':
+                    result = _mpu_record(n, line)
+                else:
+                    target, _, values = line.partition(':')
+                    if target != n:
+                        raise Error('msiqs result does not match the input')
+                    result = checked_factors(n, values.split())
             keep = True
             return result
         except OSError as exc:
-            raise Error(f'MPU-GMP worker pipe failed: {exc}') from exc
+            raise Error(f'{self.method} worker pipe failed: {exc}') from exc
         finally:
-            self._finish(process, keep)
+            self._finish(keep)
 
-    def _run_once(self, command, *, data=None, cwd=None):
-        process = self._start(command, data=data, cwd=cwd)
+    def _run_once(self, command, *, data=None):
+        process = self._start(command, data=data)
         try:
             stdout, stderr = process.communicate(data)
             if process.returncode:
@@ -285,22 +368,43 @@ class FactorSlot:
                 raise Error(f'{self.method} exited with code {process.returncode}: {tail}')
             return stdout
         finally:
-            self._finish(process)
+            self._finish()
+
+    def _factor_yafu(self, n):
+        pending, factors = [n], []
+        while pending:
+            target = pending.pop()
+            if self.mode == 'new':
+                expr = f'factor({target})'
+                # Unix YAFU reads expressions from stdin when it is a pipe.
+                stdout = self._run_once([self.executable, expr, '-threads', str(self.threads)], data=expr + '\n')
+                primes, composites = _yafu_factors(stdout)
+            else:
+                command = [self.executable, 'factor(@)', '-threads', str(self.threads),
+                           '-jsonlog', 'results', '-logfile', os.devnull, '-session', os.devnull]
+                primes, composites = self._stream(command, target, target + '\n')
+
+            # Require a proper split before following any cofactor. This also
+            # stops a backend returning the target itself from looping.
+            checked_factors(target, primes + composites)
+            factors.extend(primes)
+            pending.extend(str(int(c)) for c in composites)
+        return checked_factors(n, factors)
 
     def factor(self, n):
         if not re.fullmatch(r'[0-9]+', n):
             raise Error('Expected a decimal integer')
         if self.method == 'mpu':
-            return self._native_factor(n)
+            command = [self.executable, '--mode', 'factor']
+            data = f'factor\t{n}\n'
+            if self.mode == 'new':
+                return _mpu_record(n, self._run_once(command, data=data))
+            return self._stream(command, n, data)
         if self.method == 'yafu':
-            expr = f'factor({n})'
-            # Unix YAFU reads expressions from stdin when it is a pipe.
-            with tempfile.TemporaryDirectory(prefix='factordb-yafu-') as directory:
-                _copy_yafu_ini(self.executable, directory)
-                stdout = self._run_once([self.executable, expr, '-threads', str(self.threads)],
-                                        data=expr + '\n', cwd=directory)
-            return checked_factors(n, _yafu_factors(stdout))
+            return self._factor_yafu(n)
         thread_args = ['-t', str(self.threads)] if self.threads > 1 else []
+        if self.mode != 'new':
+            return self._stream([self.executable, *thread_args], n, n + '\n')
         stdout = self._run_once([self.executable, *thread_args, n])
         lines = [line for line in stdout.splitlines() if line.startswith(n + ':')]
         if len(lines) != 1:
@@ -639,7 +743,7 @@ class Worker:
         if not self.cfg.get('executable'):
             method = self.cfg['method']
             raise Error(f'Cannot find the {method} executable. Set exec_{method} in the configuration')
-        nslots = self.cfg['threads'] if self.cfg['method'] == 'mpu' else 1
+        nslots = self.cfg['threads'] if self.cfg['mode'] == 'parallel' else 1
         slots = [FactorSlot(self.cfg) for _ in range(nslots)]
         with ThreadPoolExecutor(max_workers=nslots) as executor:
             try:
@@ -678,7 +782,7 @@ def configuration(args):
     if args.config and not path.exists():
         raise Error(f'Configuration file does not exist: {path}')
     cfg = dict(api_url='https://factordb.com:4059/rpc', min_digits=90, max_digits=100,
-               threads=1, batch_size=10, report_batch_size=100, batch_time=600,
+               threads=1, batch_size=160, report_batch_size=800, batch_time=600,
                sleepseconds=300, short_download_delay=3,
                http_timeout=30, work_dir='factordb-work', fdb_user_token='', reported_limit=10000,
                method='msiqs', exec_msiqs='', exec_yafu='', exec_mpu='')
@@ -687,7 +791,7 @@ def configuration(args):
         if not isinstance(supplied, dict):
             raise Error('Configuration must be a JSON object')
         cfg.update(supplied)
-    for key in ('min_digits', 'max_digits', 'threads', 'method', 'short_download_delay'):
+    for key in ('min_digits', 'max_digits', 'threads', 'method', 'mode', 'short_download_delay'):
         override = getattr(args, key, None)
         if override is not None:
             cfg[key] = override
@@ -696,6 +800,9 @@ def configuration(args):
     method = cfg['method']
     if not isinstance(method, str) or method not in methods:
         raise Error('method must be msiqs, yafu, or mpu')
+    mode = cfg.setdefault('mode', default_mode(method))
+    if mode not in MODES:
+        raise Error('mode must be new, persistent, or parallel')
     cfg['fdb_user_token'] = os.environ.get('FDB_USER_TOKEN') or cfg['fdb_user_token']
     if not isinstance(cfg['fdb_user_token'], str) or not re.fullmatch(r'[0-9a-fA-F]{32}', cfg['fdb_user_token']):
         raise Error('Set fdb_user_token in the config or FDB_USER_TOKEN to your 32-character FactorDB token')
@@ -720,6 +827,10 @@ def configuration(args):
         raise Error('sleep_during and pause_while_running are not supported by this worker; use its STOP file instead')
     cfg['work_dir'] = (path.parent / cfg['work_dir']).resolve()
     if args.command == 'run':
+        if method == 'mpu' and mode != 'parallel' and cfg['threads'] != 1:
+            raise Error(f'mpu in {mode} mode requires --threads 1. Use --mode parallel for multiple workers.')
+        if method == 'yafu' and mode != 'new' and not hasattr(os, 'mkfifo'):
+            raise Error('Persistent YAFU workers require POSIX pipes. Use --mode new or run under WSL.')
         key = f'exec_{method}'
         executable = cfg[key]
         override = args.msiqs if method == 'msiqs' else None
@@ -745,9 +856,12 @@ def main():
     parser.add_argument('--config', type=Path, help='JSON configuration (default: ./factordb.json)')
     parser.add_argument('--compact', action='store_true', help='show digit sizes on a shared progress line')
     parser.add_argument('--method', choices=['msiqs', 'yafu', 'mpu'], help='factor with exec_msiqs, exec_yafu, or exec_mpu')
+    parser.add_argument('--mode', choices=MODES,
+                        help='new process per input (default for msiqs and yafu), one persistent process, '
+                             'or parallel single-threaded processes (default for mpu)')
     parser.add_argument('--msiqs', help='msiqs executable; run mode only')
     parser.add_argument('--short-download-delay', type=float, metavar='SECONDS', help='wait after an underfilled fetch (default: 3)')
-    parser.add_argument('--threads', type=int)
+    parser.add_argument('--threads', type=int, help='threads per job, or worker count in parallel mode')
     parser.add_argument('--min-digits', type=int)
     parser.add_argument('--max-digits', type=int)
     mode = parser.add_mutually_exclusive_group()

@@ -1,8 +1,9 @@
 {
   "_comments": {
-    "method": "Use msiqs, yafu, or mpu.  mpu is the most efficient for under 75 or so digits.",
+    "method": "Use msiqs, yafu, or mpu.",
     "exec_mpu": "The .exe suffix is optional on Windows.",
-    "threads": "Threads per job for msiqs and YAFU.  Concurrent serial jobs for mpu.",
+    "mode": "Optional. Use new for a process per input, persistent to reuse one process, or parallel for a pool of single-threaded processes. Defaults to new for msiqs and yafu, parallel for mpu.",
+    "threads": "Worker count in parallel mode, threads per input otherwise. mpu requires 1 in new and persistent modes.",
     "min_digits": "Start at this size and randomly sample the last size needed to fill the batch.",
     "max_digits": "Skip larger results. Set equal to min_digits to request a random sample of one exact size.",
     "report_batch_size": "Maximum factorizations per report request (1 to 1000).",
@@ -20,8 +21,8 @@
   "threads": 8,
   "min_digits": 90,
   "max_digits": 100,
-  "batch_size": 10,
-  "report_batch_size": 100,
+  "batch_size": 160,
+  "report_batch_size": 800,
   "batch_time": 600,
   "short_download_delay": 3,
   "sleepseconds": 300,

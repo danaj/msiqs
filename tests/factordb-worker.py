@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -21,28 +22,69 @@ import factordb
 FACTORS = {'77': ['7', '11'], '91': ['7', '13'], '143': ['11', '13'],
            '169': ['13', '13'], '1001': ['7', '11', '13']}
 BACKEND = r"""
+import json
 import os
 from pathlib import Path
 import sys
 
 factors = {'77': '7 11', '91': '7 13', '143': '11 13',
            '169': '13 13', '1001': '7 11 13'}
+
+def yafu_split(n):
+    if n == '3000108000297':
+        return ['3'], ['1000036000099']
+    if n == '1000036000099':
+        return ['1000003', '1000033'], []
+    if n == '363':
+        return ['3'], ['121']
+    if n == '121':
+        return [], ['121']
+    return factors[n].split(), []
+
 assert 'FDB_USER_TOKEN' not in os.environ
 method = Path(sys.argv[0]).stem
+threads = os.environ.get('FACTORDB_TEST_THREADS', '2')
 with open(os.environ['FACTORDB_TEST_TRACE'], 'a') as trace:
     print(method, file=trace)
 if method == 'msiqs':
-    assert sys.argv[1:3] == ['-t', '2']
-    n = sys.argv[3]
-    print(n + ': ' + factors[n])
+    args = sys.argv[1:]
+    if args[:1] == ['-t']:
+        assert args[1] == threads
+        args = args[2:]
+    else:
+        assert threads == '1'
+    for line in args or sys.stdin:
+        n = line.strip()
+        print('77: 3 3 11' if n == '99' else n + ': ' + factors[n], flush=True)
+elif method == 'yafu' and '-jsonlog' in sys.argv:
+    assert 'factor(@)' in sys.argv
+    assert sys.argv[sys.argv.index('-threads') + 1] == threads
+    output = Path(sys.argv[sys.argv.index('-jsonlog') + 1])
+    for line in sys.stdin:
+        n = line.strip()
+        if n == '85':
+            sys.exit(0)
+        with output.open('a') as results:
+            if n == '99':
+                print('{"input-decimal":"77","factors-prime":["3","3","11"]}', file=results)
+            elif n == '87':
+                print('{"input-decimal":"87","factors-prime":"329"}', file=results)
+            else:
+                primes, composites = yafu_split(n)
+                record = {'input-decimal': n, 'factors-prime': primes[:-1],
+                          'factors-prp': primes[-1:], 'factors-composite': composites}
+                print(json.dumps(record), file=results)
 elif method == 'yafu':
     expr = sys.stdin.readline().strip()
-    assert sys.argv[1:] == [expr, '-threads', '2']
+    assert sys.argv[1:] == [expr, '-threads', threads]
     assert expr.startswith('factor(') and expr.endswith(')')
     n = expr[7:-1]
     print('***factors found***')
-    for p in factors[n].split():
+    primes, composites = yafu_split(n)
+    for p in primes:
         print('P' + str(len(p)) + ' = ' + p)
+    for c in composites:
+        print('C' + str(len(c)) + ' = ' + c)
 else:
     assert sys.argv[1:] == ['--mode', 'factor']
     for line in sys.stdin:
@@ -230,26 +272,68 @@ class WorkerTest(unittest.TestCase):
     def test_yafu_uses_installation_ini_in_isolated_working_directory(self):
         slot = factordb.FactorSlot(self.configuration('yafu'))
         ini = self.base / 'yafu.ini'
-        source = 'threads=4\nggnfs_dir=relative nfs/\nB1ecm=2000\n'
+        keep = 'threads=4\nggnfs_dir=relative nfs/\nB1ecm=2000\npretest_ratio=0.25\nsiqsT=20\n'
+        source = keep + 'one\npretest=15\nstopk=2\nstople=20\n'
         ini.write_text(source, encoding='utf-8')
 
-        def run(command, *, data, cwd):
-            self.assertNotEqual(Path(cwd).resolve(), self.base.resolve())
-            staged = (Path(cwd) / 'yafu.ini').read_text(encoding='utf-8')
-            tool_path = os.path.join(self.base.resolve(), 'relative nfs/')
-            self.assertEqual(staged, source.replace('relative nfs/', tool_path))
-            return '***factors found***\nP1 = 7\nP2 = 11\n'
+        launch = factordb.subprocess.Popen
 
-        with patch.object(slot, '_run_once', side_effect=run):
+        def run(command, **kwargs):
+            cwd = Path(kwargs['cwd'])
+            self.assertNotEqual(cwd.resolve(), self.base.resolve())
+            staged = (cwd / 'yafu.ini').read_text(encoding='utf-8')
+            tool_path = os.path.join(self.base.resolve(), 'relative nfs/')
+            self.assertEqual(staged, keep.replace('relative nfs/', tool_path))
+            return launch(command, **kwargs)
+
+        with patch.object(factordb.subprocess, 'Popen', side_effect=run) as started:
             self.assertEqual(slot.factor('77'), FACTORS['77'])
+        self.assertFalse(Path(started.call_args.kwargs['cwd']).exists())
         self.assertEqual(ini.read_text(encoding='utf-8'), source)
 
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Persistent YAFU requires FIFOs')
+    def test_yafu_stream_rejects_early_exit_and_invalid_record(self):
+        slot = factordb.FactorSlot(self.configuration('yafu', mode='persistent'))
+        self.addCleanup(slot.close)
+        for n, message in [('85', 'exited'), ('87', 'factor list')]:
+            with self.subTest(n=n), self.assertRaisesRegex(factordb.Error, message):
+                slot.factor(n)
+
+    def test_yafu_finishes_composite_cofactors_or_retains_the_original(self):
+        modes = factordb.MODES if hasattr(os, 'mkfifo') else ('new',)
+        n = '3000108000297'
+        for mode in modes:
+            with self.subTest(mode=mode):
+                os.environ['FACTORDB_TEST_THREADS'] = '1' if mode == 'parallel' else '2'
+                cfg = self.configuration('yafu', mode=mode, work_dir=mode)
+                client = Mock()
+                worker = factordb.Worker(cfg, client)
+                worker.state['queue'] = [n]
+                worker.run(drain=True)
+                client.submit.assert_called_once_with([dict(n=n, factors=['3', '1000003', '1000033'])])
+                client.reset_mock()
+                worker.state['queue'] = ['363']
+                worker.save()
+                with self.assertRaisesRegex(factordb.Error, '363'):
+                    worker.run(drain=True)
+                saved = json.loads(worker.path.read_text())
+                self.assertEqual(saved['queue'], ['363'])
+                self.assertEqual(saved['pending'], [])
+                client.submit.assert_not_called()
+
     def test_each_backend_factors_a_mixed_batch_from_one_download(self):
-        for method in ('msiqs', 'yafu', 'mpu'):
-            with self.subTest(method=method):
+        # Method, optional explicit mode, thread budget, expected process starts.
+        cases = [('msiqs', None, 2, 5), ('yafu', None, 2, 5), ('mpu', None, 2, 2),
+                 ('msiqs', 'persistent', 2, 1), ('msiqs', 'parallel', 2, 2),
+                 ('mpu', 'new', 1, 5), ('mpu', 'persistent', 1, 1)]
+        if hasattr(os, 'mkfifo'):
+            cases.extend([('yafu', 'persistent', 2, 1), ('yafu', 'parallel', 2, 2)])
+        for method, mode, threads, starts in cases:
+            with self.subTest(method=method, mode=mode):
                 self.output.seek(0)
                 self.output.truncate()
                 self.trace.write_text('', encoding='utf-8')
+                os.environ['FACTORDB_TEST_THREADS'] = str(1 if mode == 'parallel' else threads)
                 calls = []
 
                 def download(digits, count):
@@ -259,7 +343,9 @@ class WorkerTest(unittest.TestCase):
                 def submit(results):
                     calls.append(('submit', {r['n']: r['factors'] for r in results}))
 
-                cfg = self.configuration(method, max_digits=4, work_dir=method)
+                options = {'mode': mode} if mode else {}
+                cfg = self.configuration(method, max_digits=4, threads=threads,
+                                         work_dir=f'{method}-{mode}', **options)
                 worker = factordb.Worker(cfg, Mock(download=download, submit=submit))
                 worker.run(once=True)
                 self.assertEqual(calls, [
@@ -277,8 +363,20 @@ class WorkerTest(unittest.TestCase):
                 self.assertIn('Submitted 5', output)
                 self.assertNotIn('\n\n', output)
                 self.assertNotIn('77 =', output)
-                self.assertEqual(self.trace.read_text().splitlines(),
-                                 [method] * (2 if method == 'mpu' else 5))
+                self.assertEqual(self.trace.read_text().splitlines(), [method] * starts)
+
+    def test_parallel_jobs_use_distinct_slots_concurrently(self):
+        worker = factordb.Worker(self.configuration(mode='parallel'), Mock())
+        worker.state['queue'] = ['77', '91']
+        ready = threading.Barrier(2, timeout=5)
+
+        def factor(slot, n):
+            ready.wait()
+            return FACTORS[n], 0
+
+        with patch.object(factordb, 'timed_factor', side_effect=factor) as jobs:
+            worker.run(drain=True)
+        self.assertEqual(len({call.args[0] for call in jobs.call_args_list}), 2)
 
     def test_partial_batch_is_processed_before_the_next_delayed_fetch(self):
         now = 10.0
@@ -316,7 +414,7 @@ class WorkerTest(unittest.TestCase):
         ])
 
     def test_drain_reports_pending_and_finishes_all_sizes_across_batch_deadlines(self):
-        cfg = self.configuration(batch_time=1)
+        cfg = self.configuration(batch_time=1, mode='persistent')
         client = Mock()
         client.download.side_effect = AssertionError('drain must not download')
         worker = factordb.Worker(cfg, client)
@@ -343,6 +441,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(factordb.main(), 0)
         self.assertEqual(events, [('submit', ['77']), ('factor', '91'), ('submit', ['91']),
                                   ('factor', '1001'), ('submit', ['1001'])])
+        self.assertEqual(self.trace.read_text().splitlines(), ['msiqs'])
         saved = json.loads(worker.path.read_text())
         self.assertEqual(saved['queue'], [])
         self.assertEqual(saved['pending'], [])
@@ -433,8 +532,11 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(worker.state['reported'], ['77'])
 
     def test_submission_chunks_two_thousand_pending_results(self):
-        cfg = self.configuration(command='submit', batch_size=5000)
-        self.assertEqual(cfg['report_batch_size'], 100)
+        self.config_path.write_text('{}', encoding='utf-8')
+        cfg = factordb.configuration(SimpleNamespace(config=self.config_path, command='submit', compact=True))
+        cfg['work_dir'].mkdir()
+        self.assertEqual(cfg['batch_size'], 160)
+        self.assertEqual(cfg['report_batch_size'], 800)
         pending = [{'n': str(2 * n), 'factors': ['2', str(n)]} for n in range(1000, 3000)]
         targets = [result['n'] for result in pending]
         submitted = []
@@ -445,7 +547,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(saved['pending'], pending[offset:])
             self.assertEqual(saved['reported'], targets[:offset])
             self.assertEqual(saved['queue'], targets[offset:] + ['77'])
-            self.assertEqual(results, pending[offset:offset + 100])
+            self.assertEqual(results, pending[offset:offset + 800])
             submitted.extend(result['n'] for result in results)
 
         worker = factordb.Worker(cfg, SimpleNamespace(submit=submit))
@@ -497,14 +599,35 @@ class WorkerTest(unittest.TestCase):
                 self.configuration(command='submit', report_batch_size=value)
 
     def test_factor_failure_keeps_input_and_saves_pending_results(self):
-        client = Mock(download=lambda digits, count: ['77', '99'] if digits == 2 else [])
-        worker = factordb.Worker(self.configuration(), client)
-        with self.assertRaisesRegex(factordb.Error, '99'):
-            worker.run(once=True)
-        saved = json.loads(worker.path.read_text())
-        self.assertEqual(saved['queue'], ['99'])
-        self.assertEqual(saved['pending'], [{'n': '77', 'factors': FACTORS['77']}])
-        client.submit.assert_not_called()
+        cases = [('msiqs', 'new'), ('msiqs', 'persistent')]
+        if hasattr(os, 'mkfifo'):
+            cases.append(('yafu', 'persistent'))
+        for method, mode in cases:
+            with self.subTest(method=method, mode=mode):
+                # The second response has a valid product but echoes the previous target.
+                client = Mock(download=lambda digits, count: ['77', '99'] if digits == 2 else [])
+                cfg = self.configuration(method, mode=mode, work_dir=f'{method}-{mode}')
+                worker = factordb.Worker(cfg, client)
+                with self.assertRaisesRegex(factordb.Error, '99'):
+                    worker.run(once=True)
+                saved = json.loads(worker.path.read_text())
+                self.assertEqual(saved['queue'], ['99'])
+                self.assertEqual(saved['pending'], [{'n': '77', 'factors': FACTORS['77']}])
+                client.submit.assert_not_called()
+
+    def test_mode_validation_and_cli_override(self):
+        for mode in ('new', 'persistent'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(factordb.Error, 'mpu'):
+                self.configuration('mpu', threads=2, mode=mode)
+        with self.assertRaisesRegex(factordb.Error, 'mode'):
+            self.configuration(mode='unknown')
+        self.configuration(mode='new')
+        argv = ['factordb.py', '--config', str(self.config_path),
+                '--method', 'mpu', '--mode', 'parallel', '--once']
+        with patch.object(sys, 'argv', argv), patch.object(factordb, 'Client'), \
+             patch.object(factordb, 'Worker') as worker:
+            self.assertEqual(factordb.main(), 0)
+            self.assertEqual(worker.call_args.args[0]['mode'], 'parallel')
 
     def test_configuration_only_resolves_the_chosen_backend_in_run_mode(self):
         cfg = self.configuration('yafu', exec_msiqs='missing/msiqs', exec_mpu='missing/mpu')

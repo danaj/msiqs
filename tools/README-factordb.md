@@ -18,16 +18,41 @@ different configuration file with `--config`. Executable paths and `work_dir` in
 the configuration are relative to the configuration file. The example's
 `_comments` object holds notes ignored by the worker.
 
-| `method` | Executable setting | What `threads` controls |
+| `method` | Executable setting | Default `mode` |
 | --- | --- | --- |
-| `msiqs` | `exec_msiqs` | Threads for a single msiqs job |
-| `yafu` | `exec_yafu` | Threads for a single YAFU job |
-| `mpu` | `exec_mpu` | Number of persistent single-threaded workers factoring separate inputs |
+| `msiqs` | `exec_msiqs` | `new` |
+| `yafu` | `exec_yafu` | `new` |
+| `mpu` | `exec_mpu` | `parallel` |
 
-`msiqs` requires a pthread build for more than one thread. YAFU jobs run in
-temporary directories and use `yafu.ini` from beside the executable when present.
-Relative paths to external factoring tools and NFS parameters resolve from that
-file's directory.
+Set `mode` in the JSON configuration or override it with `--mode`. Leaving
+it out selects the default for the method in use, including when you switch
+methods with `--method`.
+
+| `mode` | Behavior with `--threads 8` |
+| --- | --- |
+| `new` | Start a new eight-thread process for each input, one input at a time. |
+| `persistent` | Reuse one eight-thread process for successive inputs. |
+| `parallel` | Run up to eight single-threaded processes, giving the next input to each available worker. |
+
+Persistent processes can handle multiple batches. For `parallel`, queue
+at least as many inputs as workers to keep them busy. MPU handles one
+thread per process, so use `--threads 1` with `new` or `persistent`.
+Only multithreaded msiqs jobs require a pthread build.
+
+Each YAFU process has its own temporary directory and uses `yafu.ini` from
+beside the executable when present. Relative paths to external factoring tools
+and NFS parameters resolve from that file's directory. The worker omits
+`one`, `pretest`, and factor-count and factor-size stop conditions from its
+temporary copy so YAFU can finish factoring. It preserves pretest tuning
+and time limits. The installed file stays unchanged.
+
+YAFU's `persistent` and `parallel` modes read one JSON record per input
+using `-jsonlog` and a POSIX FIFO. On Windows use `new` or run the worker
+and Linux YAFU under WSL. In every mode, the worker sends any remaining
+composite cofactors back to YAFU. It reports the original input only once
+all factors are classified as prime or probable prime and their product
+matches the input. If YAFU cannot split a cofactor, the original input
+stays queued for a later run.
 
 To use `mpu`, build the executable against a Math-Prime-Util-GMP source checkout.
 
@@ -44,6 +69,8 @@ time. Submission output includes RPC calls and HTTP requests.
 
 ```sh
 python3 tools/factordb.py --once
+python3 tools/factordb.py --method yafu --mode parallel --threads 16 --once
+python3 tools/factordb.py --method msiqs --mode persistent --threads 8
 python3 tools/factordb.py --method mpu --compact --threads 8 --min-digits 19 --max-digits 50
 ```
 
@@ -96,9 +123,11 @@ The work directory defaults to `factordb-work`. It stores queued inputs,
 pending factors, and recently acknowledged inputs in `state.json`. The worker
 checks the factor product and retains multiplicities before submission.
 
-`batch_size` controls how much work to queue. `report_batch_size` limits
-the number of factorizations in each HTTP POST and defaults to 100, with
-an allowed range of 1–1,000. The worker closes the HTTP connection before
+`batch_size` controls how much work to queue and defaults to 160.
+`report_batch_size` limits the number of factorizations in each HTTP POST
+and defaults to 800, with an allowed range of 1–1,000. The worker submits
+each completed batch even when it has fewer results than this limit.
+The worker closes the HTTP connection before
 factoring so it cannot go stale during a long job. The first report opens
 a fresh connection that subsequent report chunks reuse when possible.
 The worker sends reports sequentially and saves each acknowledgment before
