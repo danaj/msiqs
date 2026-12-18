@@ -532,7 +532,8 @@ class Client:
 
     def submit(self, results):
         calls = [self.call('report_factors', dict(target={'expr': r['n']}, factors=r['factors'], credit=True)) for r in results]
-        self.exchange(calls, report=True)
+        replies = self.exchange(calls, report=True)
+        return [replies[call['id']] for call in calls]
 
 
 @contextmanager
@@ -552,6 +553,38 @@ def worker_lock(directory):
         except OSError as exc:
             raise Error('Another worker is using this work directory') from exc
         yield
+
+
+class CreditStats:
+    """Count acknowledged inputs across all reports in a factoring batch."""
+
+    def __init__(self):
+        self.small = self.uncredited = self.no_id = self.credited = self.unknown = 0
+
+    def add(self, result, reply):
+        details = reply if isinstance(reply, dict) else {}
+        credit = details.get('credited', 0)
+        if type(credit) is int and credit > 0:
+            self.credited += 1
+            return
+
+        # Any supplied prime could be the smaller side of a qualifying split,
+        # even when the input also has tiny factors.
+        n = int(result['n'])
+        if not any(p >= 10**29 and p * p <= n for p in map(int, result['factors'])):
+            self.small += 1
+        elif type(credit) is int and credit == 0 and isinstance(details.get('created_ids'), list):
+            self.uncredited += 1
+            if not details['created_ids']:
+                self.no_id += 1
+        else:
+            self.unknown += 1
+
+    def summary(self):
+        total = self.small + self.uncredited + self.credited + self.unknown
+        extra = f', {self.unknown} unknown' if self.unknown else ''
+        return (f'{total} total: {self.small} small, {self.uncredited} uncr '
+                f'({self.no_id} noID){extra}, {self.credited} credited.')
 
 
 class Report:
@@ -579,7 +612,7 @@ class Report:
                 extra = f' ({worker.sent_async} sent async)'
             say(f'Submitting {self.count} factorization{plural}{extra}.')
 
-    def acknowledge(self):
+    def acknowledge(self, replies):
         worker = self.worker
         state = worker.state
         acknowledged = {r['n'] for r in self.batch}
@@ -594,6 +627,10 @@ class Report:
         # New completions may have been appended while this POST was in flight.
         state['pending'] = state['pending'][len(self.batch):]
         worker.save()
+        if not isinstance(replies, list) or len(replies) != len(self.batch):
+            replies = [None] * len(self.batch)
+        for result, reply in zip(self.batch, replies):
+            worker.credits.add(result, reply)
         self.batch = next(self.chunks, None)
         if self.batch is not None:
             return
@@ -610,7 +647,9 @@ class Report:
             posts = '1 POST' if worker.batch_posts == 1 else f'{worker.batch_posts} POSTs'
             rpcs = '1 RPC' if worker.batch_rpcs == 1 else f'{worker.batch_rpcs} RPCs'
             say(f'Submitted {self.count} in {elapsed} (batch total {posts}, {rpcs}).')
+            say(worker.credits.summary())
             worker.batch_posts = worker.batch_rpcs = worker.sent_async = 0
+            worker.credits = CreditStats()
 
     def _begin_post(self):
         self.attempts += 1
@@ -627,20 +666,20 @@ class Report:
     def receive(self):
         future, self.future = self.future, None
         try:
-            future.result()
+            replies = future.result()
         except Retryable as exc:
             seconds = self.worker.cfg['sleepseconds']
             say(f'{exc}; retrying in {seconds:g}s')
             self.retry_at = time.monotonic() + seconds
         else:
-            self.acknowledge()
+            self.acknowledge(replies)
 
     def _post_blocking(self):
         delay = self.worker.post_due - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         self._begin_post()
-        self.worker.client.submit(self.batch)
+        return self.worker.client.submit(self.batch)
 
     def finish(self):
         """Finish a background cycle or send a standalone report synchronously."""
@@ -650,8 +689,8 @@ class Report:
             delay = self.retry_at - time.monotonic()
             if delay > 0:
                 self.worker.wait(delay)
-            self.worker.retry(self._post_blocking)
-            self.acknowledge()
+            replies = self.worker.retry(self._post_blocking)
+            self.acknowledge(replies)
 
 
 class Worker:
@@ -662,6 +701,7 @@ class Worker:
         self.download_due = 0.0
         self.post_due = 0.0
         self.batch_posts = self.batch_rpcs = self.sent_async = 0
+        self.credits = CreditStats()
         self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(version=1, queue=[], pending=[])
         if not isinstance(self.state, dict) or self.state.get('version') != 1 or not all(isinstance(self.state.get(k), list) for k in ('queue', 'pending')):
             raise Error('Unrecognized worker state file')

@@ -4,6 +4,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -225,6 +226,41 @@ class WorkerTest(unittest.TestCase):
             dict(jsonrpc='2.0', id=2, method='report_factors',
                  params=dict(target={'expr': '169'}, factors=['13', '13'], credit=True)),
         ], report=True)
+
+    def test_submission_counts_inputs_in_request_order_across_posts(self):
+        cfg = self.configuration(command='submit', report_batch_size=2)
+        client = factordb.Client(cfg)
+        worker = factordb.Worker(cfg, client)
+        # 29, 30, 30 and 32 digits. A tiny factor needn't rule out a later split.
+        a, b, c, d = 10**29 - 27, 10**29 + 319, 10**29 + 1027, 10**31 + 33
+        worker.state['pending'] = [
+            dict(n=str(math.prod(factors)), factors=list(map(str, factors)))
+            for factors in [(a, d), (b, b), (3, b, c), (b, c, d)]
+        ]
+        replies = [
+            {2: dict(id=50, created_ids=[]), 1: dict(id=51, created_ids=[52])},
+            {4: dict(id=60, created_ids=[61, 62, 63], credited=2),
+             3: dict(id=64, created_ids=[65], credited=0)},
+        ]
+        with patch.object(client, 'exchange', side_effect=replies), \
+             patch.object(factordb, 'REPORT_POST_INTERVAL', 0):
+            worker.submit()
+        lines = self.output.getvalue().splitlines()
+        self.assertIn('Submitted 4 ', lines[-2])
+        self.assertTrue(lines[-1].endswith('4 total: 1 small, 2 uncr (1 noID), 1 credited.'))
+        self.assertEqual(worker.state['pending'], [])
+
+    def test_missing_credit_details_do_not_requeue_or_imply_no_id(self):
+        cfg = self.configuration(command='submit')
+        client = Mock()
+        client.submit.return_value = [None, {}, dict(created_ids=[], credited='invalid')]
+        worker = factordb.Worker(cfg, client)
+        p, q = 10**29 + 319, 10**29 + 1027
+        worker.state['pending'] = [dict(n=str(a * b), factors=[str(a), str(b)])
+                                   for a, b in [(p, p), (p, q), (q, q)]]
+        worker.submit()
+        self.assertEqual(worker.state['pending'], [])
+        self.assertIn('3 total: 0 small, 0 uncr (0 noID), 3 unknown, 0 credited.', self.output.getvalue())
 
     def test_report_read_timeout_is_scoped_to_the_response(self):
         cfg = self.configuration(command='submit', api_url='http://example.invalid/rpc',
@@ -507,6 +543,7 @@ class WorkerTest(unittest.TestCase):
                 acknowledged.set()
             else:
                 self.assertEqual(pending, inputs[3:])
+            return [dict(created_ids=[]) for r in results]
 
         client.submit.side_effect = submit
         with patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
@@ -520,6 +557,8 @@ class WorkerTest(unittest.TestCase):
         self.assertIn('Submitting 2 factorizations (3 sent async).', self.output.getvalue())
         self.assertIn('(batch total 3 POSTs, 5 RPCs).', self.output.getvalue())
         self.assertIn('Submitted 2', self.output.getvalue())
+        self.assertEqual(self.output.getvalue().count(' total:'), 1)
+        self.assertIn('5 total: 5 small, 0 uncr (0 noID), 0 credited.', self.output.getvalue())
         client.download.assert_not_called()
 
     def test_background_retry_preserves_start_to_start_interval(self):
@@ -555,6 +594,7 @@ class WorkerTest(unittest.TestCase):
                 raise factordb.Retryable('temporary failure')
             if len(sent) == 2:
                 now = 190
+            return [dict(created_ids=[]) for r in results]
 
         def close():
             if len(sent) == 2:
@@ -577,6 +617,8 @@ class WorkerTest(unittest.TestCase):
         self.assertIn('Submitting 1 factorization (2 sent async).', output)
         self.assertIn('(batch total 4 POSTs, 4 RPCs).', output)
         self.assertEqual(output.count('batch total'), 1)
+        self.assertEqual(output.count(' total:'), 1)
+        self.assertIn('3 total: 3 small, 0 uncr (0 noID), 0 credited.', output)
         self.assertNotIn(' S1', output)
 
     def test_partial_batch_is_processed_before_the_next_delayed_fetch(self):
@@ -752,6 +794,7 @@ class WorkerTest(unittest.TestCase):
         totals = [line.split(' (batch total ')[1] for line in self.output.getvalue().splitlines()
                   if ' (batch total ' in line]
         self.assertEqual(totals, ['3 POSTs, 3 RPCs).', '1 POST, 1 RPC).'])
+        self.assertEqual(self.output.getvalue().count('1 total: 1 small, 0 uncr (0 noID), 0 credited.'), 2)
 
     def test_submission_chunks_two_thousand_pending_results(self):
         self.config_path.write_text('{}', encoding='utf-8')

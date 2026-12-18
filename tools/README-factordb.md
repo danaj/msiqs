@@ -157,6 +157,7 @@ how many FactorDB already acknowledged in the background.
 ```text
 Submitting 127 factorizations (2273 sent async).
 Submitted 127 in 1.8s (batch total 5 POSTs, 2401 RPCs).
+2400 total: 800 small, 513 uncr (24 noID), 1087 credited.
 ```
 
 The time covers the final submission. The totals include all HTTP POSTs and
@@ -164,6 +165,16 @@ RPCs attempted during the batch, including the download, background reports
 and retries. A download counts as one RPC per attempt and a report counts as
 one RPC per result per attempt. If a download feeds several factoring batches,
 only the first includes the download. Counts reset after the final submission.
+
+The last line counts each acknowledged input once, including background
+reports. An input counts as `credited` even if several factors earned credit.
+Under [FactorDB's credit rules](https://factordb.com/api.php), the smaller
+side of a split must be a prime or probable prime of at least 30 digits.
+`small` means none of the supplied factors could meet that size requirement
+as the smaller side. The remaining inputs with no credit count as `uncr`.
+Of those, `noID` counts replies that explicitly list no newly created IDs.
+This alone cannot tell who reported a factor first. If a reply lacks enough
+detail to classify an input, the line also shows an `unknown` count.
 
 Only one HTTP request runs at a time. The worker reuses the connection
 across a report's POSTs and closes it after the background report. It saves
