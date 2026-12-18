@@ -155,8 +155,27 @@ class WorkerTest(unittest.TestCase):
             jsonrpc='2.0', id=1, method='download',
             params=dict(table='C', digits=2, count=5, random_last=True, terms=False)))
         self.assertEqual(json.loads(worker.path.read_text())['queue'], ['77', '91', '1001'])
-        self.assertIn('skipped 1 above max_digits', self.output.getvalue())
-        self.assertIn('rejected 1 invalid items', self.output.getvalue())
+        self.assertIn('Fetched 5, skipped 1 above max_digits, rejected 1 invalid item.  3 queued.', self.output.getvalue())
+
+    def test_fetch_summary_counts_downloaded_inputs_before_filtering(self):
+        cases = [
+            (0, 0, 'Fetched 800.  800 queued.'),
+            (2, 0, 'Fetched 800, skipped 2 already reported.  798 queued.'),
+            (0, 1, 'Fetched 800, skipped 1 duplicate.  799 queued.'),
+            (0, 3, 'Fetched 800, skipped 3 duplicates.  797 queued.'),
+            (2, 3, 'Fetched 800, skipped 2 already reported, 3 duplicates.  795 queued.'),
+        ]
+        for reported, duplicates, expected in cases:
+            with self.subTest(reported=reported, duplicates=duplicates):
+                inputs = [str(1000 + 2*i) for i in range(800 - duplicates)]
+                cfg = self.configuration(command='fetch', max_digits=4, batch_size=800,
+                                         work_dir=f'fetch-{reported}-{duplicates}')
+                client = Mock()
+                client.download.return_value = inputs + inputs[reported:reported + duplicates]
+                worker = factordb.Worker(cfg, client)
+                worker.reported.update(inputs[:reported])
+                worker.fetch()
+                self.assertTrue(self.output.getvalue().splitlines()[-1].endswith(expected))
 
     def test_range_fetch_counts_only_eligible_queue_and_skips_known_inputs(self):
         cfg = self.configuration(command='fetch', batch_size=7)
@@ -168,7 +187,31 @@ class WorkerTest(unittest.TestCase):
         worker.fetch()
         download.assert_called_once_with(2, 6)
         self.assertEqual(worker.state['queue'], ['77', '169', '221', '1001'])
-        self.assertIn('skipped 1 already-reported and 3 duplicate inputs', self.output.getvalue())
+        self.assertIn('Fetched 6, skipped 1 already reported, 3 duplicates.  3 queued (+1 out of range).',
+                      self.output.getvalue())
+
+    def test_fetch_summary_times_only_slow_downloads(self):
+        for seconds, expected in [(2, 'Fetched 1.  1 queued.'), (2.5, 'Fetched 1 in 2.5s.  1 queued.')]:
+            with self.subTest(seconds=seconds):
+                cfg = self.configuration(command='fetch', work_dir=f'fetch-time-{seconds}')
+                client = Mock()
+                worker = factordb.Worker(cfg, client)
+                worker.download_due = 10
+                now = 0
+
+                def advance(delay):
+                    nonlocal now
+                    now += delay
+
+                def download(digits, count):
+                    advance(seconds)
+                    return ['77']
+
+                client.download.side_effect = download
+                with patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
+                     patch.object(worker, 'wait', side_effect=advance):
+                    worker.fetch()
+                self.assertTrue(self.output.getvalue().splitlines()[-1].endswith(expected))
 
     def test_submit_reports_factors_in_one_rpc_batch(self):
         client = factordb.Client(self.configuration(command='submit'))
@@ -376,9 +419,10 @@ class WorkerTest(unittest.TestCase):
                 self.assertCountEqual(worker.state['reported'], FACTORS.keys())
                 output = self.output.getvalue()
                 self.assertIn('Work: C2 C2 C3 C3 C4\n', output)
-                self.assertIn('Fetched 5 inputs; skipped 0 already-reported and 0 duplicate inputs', output)
+                self.assertIn('Fetched 5.  5 queued.', output)
                 self.assertIn('Factored 5', output)
-                self.assertIn('Submitting 5 factorizations (6 RPC calls, 2 HTTP POSTs', output)
+                self.assertIn('Submitting 5 factorizations.', output)
+                self.assertIn('(batch total 2 POSTs, 6 RPCs).', output)
                 self.assertIn('Submitted 5', output)
                 self.assertNotIn('\n\n', output)
                 self.assertNotIn('77 =', output)
@@ -473,6 +517,8 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(worker.state['reported'], inputs)
         self.assertEqual(worker.state['pending'], [])
         self.assertEqual(self.output.getvalue().count(' S3'), 1)
+        self.assertIn('Submitting 2 factorizations (3 sent async).', self.output.getvalue())
+        self.assertIn('(batch total 3 POSTs, 5 RPCs).', self.output.getvalue())
         self.assertIn('Submitted 2', self.output.getvalue())
         client.download.assert_not_called()
 
@@ -528,6 +574,9 @@ class WorkerTest(unittest.TestCase):
         self.assertIn('temporary failure', output)
         self.assertIn('2 POST attempts', output)
         self.assertEqual(output.count('Submitted 1 '), 3)
+        self.assertIn('Submitting 1 factorization (2 sent async).', output)
+        self.assertIn('(batch total 4 POSTs, 4 RPCs).', output)
+        self.assertEqual(output.count('batch total'), 1)
         self.assertNotIn(' S1', output)
 
     def test_partial_batch_is_processed_before_the_next_delayed_fetch(self):
@@ -678,10 +727,31 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(submit.call_count, 2)
         for call in submit.call_args_list:
             self.assertEqual(call.args, (pending,))
-        self.assertIn('Submitting 1 factorizations (2 RPC calls, 2 HTTP POSTs', self.output.getvalue())
-        self.assertIn('(2 POST attempts)', self.output.getvalue())
+        self.assertIn('Submitting 1 factorization.', self.output.getvalue())
+        self.assertIn('(batch total 3 POSTs, 3 RPCs).', self.output.getvalue())
         self.assertEqual(worker.state['pending'], [])
         self.assertEqual(worker.state['reported'], ['77'])
+
+    def test_download_retries_count_only_toward_first_factoring_batch(self):
+        cfg = self.configuration(batch_time=1)
+        client = Mock()
+        client.download.side_effect = [factordb.Retryable('temporary failure'), ['77', '91']]
+        worker = factordb.Worker(cfg, client)
+        now = 100
+
+        def factor(slot, n):
+            nonlocal now
+            now += 2
+            return FACTORS[n], 2
+
+        with patch.object(worker, 'wait'), \
+             patch.object(factordb.time, 'monotonic', side_effect=lambda: now), \
+             patch.object(factordb, 'timed_factor', side_effect=factor):
+            worker.run(once=True)
+            worker.run(once=True)
+        totals = [line.split(' (batch total ')[1] for line in self.output.getvalue().splitlines()
+                  if ' (batch total ' in line]
+        self.assertEqual(totals, ['3 POSTs, 3 RPCs).', '1 POST, 1 RPC).'])
 
     def test_submission_chunks_two_thousand_pending_results(self):
         self.config_path.write_text('{}', encoding='utf-8')
@@ -708,6 +778,8 @@ class WorkerTest(unittest.TestCase):
         with patch.object(factordb.time, 'sleep'):
             worker.submit()
         self.assertEqual(submitted, targets)
+        self.assertIn('Submitting 2000 factorizations.', self.output.getvalue())
+        self.assertIn('(batch total 3 POSTs, 2000 RPCs).', self.output.getvalue())
         saved = json.loads(worker.path.read_text())
         self.assertEqual(saved['pending'], [])
         self.assertEqual(saved['reported'], targets)

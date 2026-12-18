@@ -108,6 +108,11 @@ The worker saves valid, previously unseen inputs in ascending order. If
 FactorDB returns a partial batch, the worker processes the available inputs
 and submits the results before fetching again.
 
+`Fetched` counts inputs returned before filtering. The queue count covers the
+configured digit range. A suffix such as `(+12 out of range)` counts saved
+inputs outside that range. Downloads taking over two seconds show elapsed
+time, including retries and excluding any delay before the first request.
+
 `batch_time` limits how long the worker starts jobs in a factoring batch.
 Jobs already running finish first. Zero allows every job in the batch to start.
 After an underfilled fetch, `short_download_delay` sets the minimum interval
@@ -145,6 +150,20 @@ report starts. Set `report_interval` to zero to disable background reports.
 1–1,000). Reaching this count does not trigger a report. For example, if
 1,500 results are ready at the interval, the worker sends 800 then 700
 while factoring continues. New completions wait for the next report.
+
+The final submission shows how many results remain and, when applicable,
+how many FactorDB already acknowledged in the background.
+
+```text
+Submitting 127 factorizations (2273 sent async).
+Submitted 127 in 1.8s (batch total 5 POSTs, 2401 RPCs).
+```
+
+The time covers the final submission. The totals include all HTTP POSTs and
+RPCs attempted during the batch, including the download, background reports
+and retries. A download counts as one RPC per attempt and a report counts as
+one RPC per result per attempt. If a download feeds several factoring batches,
+only the first includes the download. Counts reset after the final submission.
 
 Only one HTTP request runs at a time. The worker reuses the connection
 across a report's POSTs and closes it after the background report. It saves

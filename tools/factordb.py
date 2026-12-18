@@ -73,8 +73,8 @@ def say(message):
     print(time.strftime('%Y-%m-%d %H:%M:%S'), message, flush=True)
 
 
-def duration(seconds):
-    return f'{seconds * 1000:.3g} ms' if seconds < 1 else f'{seconds:.3g} s'
+def duration(seconds, sep=' '):
+    return f'{seconds * 1000:.3g}{sep}ms' if seconds < 1 else f'{seconds:.3g}{sep}s'
 
 
 def number(value):
@@ -562,18 +562,22 @@ class Report:
         self.background = background
         self.compact = background and worker.cfg['compact']
         self.started = time.monotonic()
-        self.previous_posts = worker.http_posts
+        self.attempts = 0
         self.future = None
         self.retry_at = 0.0
         pending = worker.state['pending'][:]
         self.count = len(pending)
         size = worker.cfg['report_batch_size']
-        self.posts = (self.count + size - 1) // size
         self.chunks = (pending[i:i + size] for i in range(0, self.count, size))
         self.batch = next(self.chunks)
         if not self.compact:
-            say(f'Submitting {self.count} factorizations '
-                f'({worker.rpc_calls + self.count} RPC calls, {worker.http_posts + self.posts} HTTP POSTs including this submission)')
+            plural = 's' if self.count != 1 else ''
+            extra = ''
+            if background:
+                extra = ' in background'
+            elif worker.sent_async:
+                extra = f' ({worker.sent_async} sent async)'
+            say(f'Submitting {self.count} factorization{plural}{extra}.')
 
     def acknowledge(self):
         worker = self.worker
@@ -593,25 +597,31 @@ class Report:
         self.batch = next(self.chunks, None)
         if self.batch is not None:
             return
-        if self.compact:
-            work_progress(f'S{self.count}')
-        else:
-            attempts = worker.http_posts - self.previous_posts
-            summary = ''
-            if attempts > self.posts:
-                summary = f' ({attempts} POST attempts)'
-            elif self.posts > 1:
-                summary = f' ({self.posts} HTTP POSTs)'
-            say(f'Submitted {self.count} factorizations in {duration(time.monotonic() - self.started)}{summary}')
-        worker.rpc_calls = worker.http_posts = 0
+        elapsed = duration(time.monotonic() - self.started, sep='')
         if self.background:
+            worker.sent_async += self.count
+            if self.compact:
+                work_progress(f'S{self.count}')
+            else:
+                attempts = '1 POST attempt' if self.attempts == 1 else f'{self.attempts} POST attempts'
+                say(f'Submitted {self.count} in {elapsed} (background, {attempts}).')
             worker.client.close()
+        else:
+            posts = '1 POST' if worker.batch_posts == 1 else f'{worker.batch_posts} POSTs'
+            rpcs = '1 RPC' if worker.batch_rpcs == 1 else f'{worker.batch_rpcs} RPCs'
+            say(f'Submitted {self.count} in {elapsed} (batch total {posts}, {rpcs}).')
+            worker.batch_posts = worker.batch_rpcs = worker.sent_async = 0
+
+    def _begin_post(self):
+        self.attempts += 1
+        self.worker.count_post(len(self.batch))
+        self.worker.post_due = time.monotonic() + REPORT_POST_INTERVAL
 
     def start_post(self, executor):
         """Schedule at most one request, without sleeping in the factoring loop."""
         if time.monotonic() < max(self.retry_at, self.worker.post_due):
             return
-        self.worker.count_post(len(self.batch))
+        self._begin_post()
         self.future = executor.submit(self.worker.client.submit, self.batch)
 
     def receive(self):
@@ -625,6 +635,13 @@ class Report:
         else:
             self.acknowledge()
 
+    def _post_blocking(self):
+        delay = self.worker.post_due - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        self._begin_post()
+        self.worker.client.submit(self.batch)
+
     def finish(self):
         """Finish a background cycle or send a standalone report synchronously."""
         if self.future is not None:
@@ -633,7 +650,7 @@ class Report:
             delay = self.retry_at - time.monotonic()
             if delay > 0:
                 self.worker.wait(delay)
-            self.worker.retry(self.worker.client.submit, self.batch, rpc_calls=len(self.batch))
+            self.worker.retry(self._post_blocking)
             self.acknowledge()
 
 
@@ -644,7 +661,7 @@ class Worker:
         self.path, self.stop = self.directory / 'state.json', self.directory / 'STOP'
         self.download_due = 0.0
         self.post_due = 0.0
-        self.rpc_calls = self.http_posts = 0
+        self.batch_posts = self.batch_rpcs = self.sent_async = 0
         self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(version=1, queue=[], pending=[])
         if not isinstance(self.state, dict) or self.state.get('version') != 1 or not all(isinstance(self.state.get(k), list) for k in ('queue', 'pending')):
             raise Error('Unrecognized worker state file')
@@ -687,21 +704,16 @@ class Worker:
         if self.stop.exists():
             raise Stopped()
 
-    def count_post(self, rpc_calls):
-        self.http_posts += 1
-        if rpc_calls is None:
-            self.rpc_calls += 1  # download
-        else:
-            self.rpc_calls += rpc_calls
-            self.post_due = time.monotonic() + REPORT_POST_INTERVAL
+    def count_post(self, calls):
+        self.batch_posts += 1
+        self.batch_rpcs += calls
 
-    def retry(self, function, *args, rpc_calls=None):
+    def _download(self, digits, count):
+        self.count_post(1)
+        return self.client.download(digits, count)
+
+    def retry(self, function, *args):
         while True:
-            if rpc_calls is not None:
-                delay = self.post_due - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-            self.count_post(rpc_calls)
             try:
                 return function(*args)
             except Retryable as exc:
@@ -722,10 +734,14 @@ class Worker:
         known = set(self.state['queue']) | {r['n'] for r in self.state['pending']} | self.reported
         minimum, maximum = self.cfg['min_digits'], self.cfg['max_digits']
         have = sum(minimum <= len(n) <= maximum for n in self.state['queue'])
-        added = 0
+        fetched = 0
+        fetch_seconds = 0.0
         skipped_reported = skipped_duplicate = above_maximum = rejected = 0
         if not self.stop.exists() and have < self.cfg['batch_size']:
-            numbers = self.retry(self.client.download, minimum, self.cfg['batch_size'] - have)
+            start = time.monotonic()
+            numbers = self.retry(self._download, minimum, self.cfg['batch_size'] - have)
+            fetch_seconds = time.monotonic() - start
+            fetched = len(numbers)
             for value in numbers:
                 try:
                     n = number(value)
@@ -747,15 +763,30 @@ class Worker:
                     skipped_duplicate += 1
                     continue
                 if have < self.cfg['batch_size']:
-                    self.state['queue'].append(n); known.add(n); have += 1; added += 1
+                    self.state['queue'].append(n)
+                    known.add(n)
+                    have += 1
             self.state['queue'].sort(key=lambda n: (len(n), n))
             self.save()
         if have < self.cfg['batch_size'] and not self.stop.exists():
             self.download_due = time.monotonic() + self.cfg['short_download_delay']
-        oversized = f'; skipped {above_maximum} above max_digits' if above_maximum else ''
-        bad_items = f'; rejected {rejected} invalid items' if rejected else ''
-        say(f'Fetched {added} inputs; skipped {skipped_reported} already-reported and '
-            f'{skipped_duplicate} duplicate inputs{oversized}{bad_items}; {have} queued in the configured range')
+        skipped = []
+        if skipped_reported:
+            skipped.append(f'{skipped_reported} already reported')
+        if skipped_duplicate:
+            skipped.append(f"{skipped_duplicate} duplicate{'s' if skipped_duplicate != 1 else ''}")
+        if above_maximum:
+            skipped.append(f'{above_maximum} above max_digits')
+        message = f'Fetched {fetched}'
+        if fetch_seconds > 2:
+            message += f' in {fetch_seconds:.1f}s'
+        if skipped:
+            message += ', skipped ' + ', '.join(skipped)
+        if rejected:
+            message += f", rejected {rejected} invalid item{'s' if rejected != 1 else ''}"
+        outside = len(self.state['queue']) - have
+        suffix = f' (+{outside} out of range)' if outside else ''
+        say(f'{message}.  {have} queued{suffix}.')
 
     def submit(self):
         if self.state['pending']:
