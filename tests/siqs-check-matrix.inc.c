@@ -235,25 +235,40 @@ static void matrix_kernel_case(unsigned long rows, unsigned long count,
   uint64_t *row_actual = (uint64_t *)check_allocate(rows, sizeof(uint64_t));
   uint64_t *row_input = (uint64_t *)check_allocate(rows, sizeof(uint64_t));
   uint64_t *table = (uint64_t *)check_allocate(8U * 256U, sizeof(uint64_t));
+  int row_split;
   case_name = "original-matrix-kernels";
   nla_matrix_init(&matrix, rows, dense, count, cols, post, setup_threads, 0);
-  CHECK(matrix.packed == (setup_threads <= 1U && active >= NLA_PACK_MIN_ROWS &&
-                         active > post + 64U && count <= NLA_PACK_MAX_COLS));
+  row_split = (active >= NLA_PACK_MIN_ROWS && active > post + 64U);
+  CHECK(matrix.packed == (setup_threads <= 1U && row_split &&
+                         count <= NLA_PACK_MAX_COLS));
+  CHECK((matrix.dense_bits != NULL) == row_split);
+  CHECK(matrix.post_rows == (row_split ? post : 0U));
+  CHECK(matrix.packed_dense_rows == (row_split ? NLA_PACKED_DENSE_ROWS : 0U));
   CHECK(matrix.active_rows == active);
-  if (detailed) printf("  matrix %lu x %lu, dense=%lu post=%u packed=%d\n",
-                       rows, count, dense, matrix.post_rows, matrix.packed);
-  /* Independently check post-row bitmaps (the iterative operator omits them). */
-  if (matrix.packed) {
+  if (detailed) printf("  matrix %lu x %lu, dense=%lu post=%u packed=%d dense_bits=%d\n",
+                       rows, count, dense, matrix.post_rows, matrix.packed,
+                       matrix.dense_bits != NULL);
+  /* Independently check post-row and packed-dense bitmaps. */
+  if (row_split) {
     uint32_t *rank = (uint32_t *)check_allocate(rows, sizeof(uint32_t));
+    unsigned int dense_end = post + matrix.packed_dense_rows;
     for (i = 0; i < active; i++) rank[order[i]] = (uint32_t)i;
     for (c = 0; c < count; c++) {
-      uint64_t bits = 0;
-      for (i = 0; i < cols[c].weight; i++)
-        if (rank[cols[c].data[i]] < post) bits ^= UINT64_C(1) << rank[cols[c].data[i]];
-      for (i = 0; i < dense; i++)
-        if ((cols[c].data[cols[c].weight + i / 32U] & (UINT32_C(1) << (i % 32U))) && rank[i] < post)
-          bits ^= UINT64_C(1) << rank[i];
-      CHECK(matrix.post_bits[c] == bits);
+      uint64_t pbits = 0, dbits = 0;
+      for (i = 0; i < cols[c].weight; i++) {
+        uint32_t r = rank[cols[c].data[i]];
+        if (r < post) pbits ^= UINT64_C(1) << r;
+        else if (r < dense_end) dbits ^= UINT64_C(1) << (r - post);
+      }
+      for (i = 0; i < dense; i++) {
+        if (cols[c].data[cols[c].weight + i / 32U] & (UINT32_C(1) << (i % 32U))) {
+          uint32_t r = rank[i];
+          if (r < post) pbits ^= UINT64_C(1) << r;
+          else if (r < dense_end) dbits ^= UINT64_C(1) << (r - post);
+        }
+      }
+      CHECK(matrix.post_bits[c] == pbits);
+      CHECK(matrix.dense_bits[c] == dbits);
     }
     free(rank);
   }
@@ -262,9 +277,9 @@ static void matrix_kernel_case(unsigned long rows, unsigned long count,
     matrix_reference_mul(rows, count, dense, cols, input, row_values);
     nla_matrix_mul(&matrix, input, row_actual, table);
     for (i = 0; i < matrix.iteration_rows; i++)
-      CHECK(row_actual[i] == row_values[matrix.packed ? order[i + post] : i]);
+      CHECK(row_actual[i] == row_values[row_split ? order[i + post] : i]);
     for (i = 0; i < rows; i++) row_values[i] = matrix_random64();
-    if (matrix.packed) {
+    if (row_split) {
       for (i = 0; i < post; i++) row_values[order[i]] = 0;
       for (i = 0; i < matrix.iteration_rows; i++) row_input[i] = row_values[order[i + post]];
     } else memcpy(row_input, row_values, (size_t)rows * sizeof(uint64_t));
@@ -272,7 +287,7 @@ static void matrix_kernel_case(unsigned long rows, unsigned long count,
     nla_matrix_mul_transpose(&matrix, row_input, got, table);
     CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
     matrix_reference_mul(rows, count, dense, cols, input, row_values);
-    if (matrix.packed) for (i = 0; i < post; i++) row_values[order[i]] = 0;
+    if (row_split) for (i = 0; i < post; i++) row_values[order[i]] = 0;
     matrix_reference_transpose(count, dense, cols, row_values, want);
     nla_matrix_mul_symmetric(&matrix, input, got, row_actual, table);
     CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
@@ -603,11 +618,19 @@ static void matrix_index_limits(void) {
   }
   nla_matrix_init(&matrix, rows, 0, columns, cols, 48, 1U, 0);
   CHECK(matrix.active_rows == rows && !matrix.packed);
-  CHECK(matrix.row_columns == NULL && matrix.post_rows == 0);
+  CHECK(matrix.row_columns == NULL && matrix.post_rows == 48U);
+  CHECK(matrix.packed_dense_rows == NLA_PACKED_DENSE_ROWS);
+  CHECK(matrix.sparse_rows == rows - 48UL - NLA_PACKED_DENSE_ROWS);
+  CHECK(matrix.post_bits[0] == ((UINT64_C(1) << 48) - 1U));
+  CHECK(matrix.dense_bits[0] == UINT64_MAX);
+  for (i = 0; i < 3UL; i++) {
+    CHECK(matrix.post_bits[65535UL + i] == 0);
+    CHECK(matrix.dense_bits[65535UL + i] == 0);
+  }
   nla_matrix_mul(&matrix, input, scratch, table);
-  for (i = 0; i < rows; i++)
-    CHECK(scratch[i] == (i < first_tail ? 8U
-                           : UINT64_C(1) << (i - first_tail)));
+  for (i = 0; i < matrix.iteration_rows; i++)
+    CHECK(scratch[i] == (i < first_tail - 48U ? 8U
+                           : UINT64_C(1) << (i - (first_tail - 48U))));
   nla_matrix_mul_transpose(&matrix, scratch, output, table);
   CHECK(memcmp(input, output, columns * sizeof(*output)) == 0);
   nla_matrix_mul_symmetric(&matrix, input, output, scratch, table);
@@ -711,6 +734,55 @@ static void matrix_final_batch(void) {
   puts("PASS matrix: exhausted sparse batch requires readiness; dense salvage, BIDS and unchanged-batch guards");
 }
 
+#ifdef PSIQS
+static void matrix_threaded_dense_solver_case(unsigned long rows,
+                                              unsigned long count,
+                                              unsigned long dense) {
+  la_col_t *cols = matrix_fixture(rows, count, dense);
+  unsigned int wide;
+  case_name = "pthread-post-and-dense-solver-parity";
+  for (wide = 0; wide < 2; wide++) {
+    unsigned int post = wide ? 0U : NLA_POST_ROWS;
+    uint64_t serial_mask, *serial;
+    uint32_t threads;
+    serial = wide ? la_block_lanczos_wide(rows, dense, count, cols,
+                                          UINT64_C(0x83d2e5b79a4c610f),
+                                          &serial_mask, 0)
+                  : la_block_lanczos(rows, dense, count, cols,
+                                     UINT64_C(0x83d2e5b79a4c610f),
+                                     &serial_mask, 0);
+    matrix_verify_dependencies(rows, count, dense, cols, serial, serial_mask);
+    for (threads = 2; threads <= 4; threads++) {
+      nla_matrix_t matrix;
+      uint64_t rng_state = UINT64_C(0x83d2e5b79a4c610f);
+      uint64_t pool_mask = 0, *pool_deps = NULL;
+      unsigned int attempt;
+      nla_matrix_init(&matrix, rows, dense, count, cols, post, threads, 0);
+      CHECK(!matrix.packed && matrix.dense_bits != NULL);
+      CHECK(matrix.post_rows == post &&
+            matrix.packed_dense_rows == NLA_PACKED_DENSE_ROWS);
+      matrix.pool = nla_pool_create(&matrix, threads);
+      CHECK(matrix.pool != NULL && matrix.pool->nthreads == threads);
+      for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+        pool_deps = nla_block_lanczos_once(&matrix, &rng_state, &pool_mask, 0, NULL);
+        if (pool_deps != NULL && pool_mask != 0)
+          break;
+        free(pool_deps);
+        pool_deps = NULL;
+      }
+      nla_pool_destroy(matrix.pool);
+      nla_matrix_clear(&matrix);
+      matrix_verify_dependencies(rows, count, dense, cols, pool_deps, pool_mask);
+      CHECK(pool_mask == serial_mask);
+      CHECK(memcmp(pool_deps, serial, (size_t)count * sizeof(uint64_t)) == 0);
+      free(pool_deps);
+    }
+    free(serial);
+  }
+  matrix_free(cols, count);
+}
+#endif
+
 static void suite_matrix(void) {
 #ifdef PSIQS
   matrix_thread_policy();
@@ -730,7 +802,10 @@ static void suite_matrix(void) {
   matrix_kernel_case(1024, 32768, 0, 48, 1U);
   matrix_kernel_case(1024, 32769, 37, 48, 1U);
 #ifdef PSIQS
+  matrix_kernel_case(1024, 8192, 37, NLA_POST_ROWS, 4U);
   matrix_kernel_case(1024, 8192, 37, 48, 4U);
+  matrix_kernel_case(1024, 8192, 37, 0, 4U);
+  matrix_threaded_dense_solver_case(1100, 1164, 37);
 #endif
   matrix_solver_case(101, 165, 0);
   matrix_solver_case(1023, 1087, 0);
