@@ -122,10 +122,12 @@ static void policy_table_kernels(void) {
     siqs_resolve_policy(&selected, bits, tlp);
     if (tlp != NULL) {
       assert(selected.max_large_primes == 3);
-      if (bits >= 361U)
-        assert(selected.fb_scale == (bits <= 423U ? 1.0 : 1.20));
+      if (bits >= 361U) {
+        assert(selected.fb_scale == 1.0);
+        assert(selected.lp_scale == 1.2 && selected.r2_scale == 4.0);
+      }
       if (bits >= 401U)
-        assert(selected.q_count == (bits <= 423U ? 12U : 13U));
+        assert(selected.q_count == (bits <= 423U ? 12U : bits <= 512U ? 13U : 14U));
     } else assert(memcmp(&ordinary, &selected, sizeof(ordinary)) == 0);
     if (bits <= MPU_SIQS_MAX_2LP_BITS) {
       siqs_resolve_policy(&again, bits, NULL);

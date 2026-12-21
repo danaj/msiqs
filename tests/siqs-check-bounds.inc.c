@@ -304,15 +304,18 @@ static void check_extended_policy_sweep(void) {
   mpz_inits(ctx.n, ctx.tlp_upper, upper, NULL);
   for (bits = first; bits <= MPU_SIQS_MAX_BITS; bits++) {
     siqs_policy_t policy;
+    double expected_fb_coeff = anchor.fb_coefficient - 0.000171 * (double)(bits - (first - 1U));
     CHECK(siqs_initial_policy_band(bits, 0) == band);
     CHECK(siqs_initial_policy_band(bits, SIQS_OPTION_3LP) == band);
     siqs_resolve_policy(&policy, bits, band);
-    CHECK(policy.max_large_primes == 3 && policy.q_count == anchor.q_count);
-    CHECK(fabs(policy.fb_coefficient - anchor.fb_coefficient) < 1e-12);
+    CHECK(policy.max_large_primes == 3 && policy.q_count == 14U);
+    CHECK(fabs(policy.fb_coefficient - expected_fb_coeff) < 1e-6);
     CHECK(fabs(policy.interval_scale - anchor.interval_scale) < 1e-12);
     CHECK(policy.lp_multiplier == anchor.lp_multiplier);
     CHECK(policy.residual_multiplier == anchor.residual_multiplier);
-    CHECK(policy.fb_scale == anchor.fb_scale && policy.r2_scale == anchor.r2_scale);
+    CHECK(policy.fb_scale == anchor.fb_scale &&
+          policy.lp_scale == anchor.lp_scale &&
+          policy.r2_scale == anchor.r2_scale);
     for (edge = 0; edge < 2; edge++) {
       for (residue = 1; residue < 8; residue += 2) {
         mpz_set_ui(ctx.n, 1);

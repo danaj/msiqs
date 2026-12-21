@@ -479,8 +479,10 @@ static uint32_t siqs_resieve_model_cutoff(const siqs_resieve_model_t *m,
  * Candidate limits grow only where their measured savings repay the fixed
  * selector cost.  Odd/even ceilings are 255/26 at 145--166 bits, 511/26 at
  * 167--200, 1023/26 at 201--221, and 2047/100 from 222 bits.  The first-stage
- * survivor count grows from 8 to 12 at 167 bits.  Below 145 bits retain the
- * old odd <= 255 pool and multiplier 2 alone among the evens. */
+ * survivor count grows from 8 to 12 at 167 bits, and from 300 bits the deep
+ * cascade scores to 256/2048/32768 accepted primes (top 32 -> 4 + 0.10 gap).
+ * Below 145 bits retain the old odd <= 255 pool and multiplier 2 alone among
+ * the evens. */
 #ifndef SIQS_MULTIPLIER_MAX
 # define SIQS_MULTIPLIER_MAX 2047U
 #endif
@@ -520,12 +522,6 @@ static uint32_t siqs_resieve_model_cutoff(const siqs_resieve_model_t *m,
     (((SIQS_MULTIPLIER_MAX + 1U) / 2U) + 1U + \
      SIQS_MULTIPLIER_EVEN_MAX / 2U)
 #define SIQS_MULTIPLIER_REFINE_FINALISTS 5U
-#ifndef SIQS_MULTIPLIER_CASCADE_WIDE_KEEP1
-# define SIQS_MULTIPLIER_CASCADE_WIDE_KEEP1 12U
-#endif
-#if SIQS_MULTIPLIER_CASCADE_WIDE_KEEP1 < 1
-# error "SIQS_MULTIPLIER_CASCADE_WIDE_KEEP1 must be positive"
-#endif
 #if SIQS_MULTIPLIER_CASCADE_FIXED_FIRST_BITS < \
     SIQS_MULTIPLIER_CASCADE_FIRST_BITS
 # error "fixed multiplier cascade must not precede the relative cascade"
@@ -553,6 +549,11 @@ typedef struct {
 #endif
 static const siqs_multiplier_cascade_t siqs_multiplier_cascade = {
   SIQS_MULTIPLIER_CASCADE
+};
+static const siqs_multiplier_cascade_t siqs_multiplier_cascade_deep = {
+  40U, 128U, 256U, 32U,       /* S1:   256 accepted (~p <=   3670), top 32 */
+  12U, 512U, 2048U, 4U, 0.10, /* S2:  2048 accepted (~p <=  38900), top 4 + <= 0.10 */
+  3U, 32768U                  /* S3: 32768 accepted (~p <= 838000) */
 };
 #define SIQS_POSTFILTER_MAX_SMALL  256U
 #define SIQS_HASH_EMPTY        UINT64_C(0)
@@ -949,40 +950,40 @@ static const siqs_policy_band_t siqs_tlp_policy_bands[] = {
     SIQS_POLICY_RAMP(0.5046, 0.4063, 361, 400),              /* M       */
     SIQS_POLICY_RATIO(0.15231778066, -11, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
-    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
+    .fb_scale = 1.00, .lp_scale = 1.20, .r2_scale = 4.0 },
   { "3lp_q12_high_level", 401, 423,
     3, 12, 12, 0, 0,
     SIQS_POLICY_RAMP(384.0, 416.0, 401, 430),                /* K_L     */
     SIQS_POLICY_RAMP(768.0, 1024.0, 401, 430),               /* K_R     */
     16, 1600, 160, 96, 0, 0,
-    SIQS_POLICY_LINEAR(0.32670, -0.000248, 401),             /* FB */
+    SIQS_POLICY_LINEAR(0.327126, -0.000032, 401),            /* FB */
     SIQS_POLICY_RAMP(0.4038, 0.3040, 401, 430),              /* M */
     SIQS_POLICY_RATIO(0.15231778066, -51, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
-    .fb_scale = 1.00, .lp_scale = 1.10, .r2_scale = 4.0 },
-  /* Extend the q13 curves to 424 with rounded lower endpoints. */
+    .fb_scale = 1.00, .lp_scale = 1.20, .r2_scale = 4.0 },
+  /* Extend the q13 curves to 424, FB growth restored */
   { "3lp_q13_vhigh", 424, 512,
     3, 13, 12, 0, 0,
     SIQS_POLICY_RAMP(407.7, 512.0, 424, 512),                /* K_L     */
     SIQS_POLICY_RAMP(979.75, 1536.0, 424, 512),              /* K_R     */
     16, 1600, 160, 96, 0, 0,
-    SIQS_POLICY_LINEAR(0.31926, -0.000248, 431),             /* FB */
+    SIQS_POLICY_LINEAR(0.32579, -0.000086, 431),             /* FB */
     SIQS_POLICY_RAMP(0.268484, 0.11410887, 424, 512),        /* M */
     SIQS_POLICY_RATIO(0.15231778066, -74, -1, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
     /* In 2LP, factor base was low to save memory.  Allow more in 3LP. */
-    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 },
-  { "3lp_q13_extended", 513, 596,
-    3, 13, 12, 0, 0,
-    SIQS_POLICY_LINEAR(512.0, 0.0, 513),                    /* K_L     */
-    SIQS_POLICY_LINEAR(1536.0, 0.0, 513),                   /* K_R     */
+    .fb_scale = 1.00, .lp_scale = 1.20, .r2_scale = 4.0 },
+  { "3lp_q14_extended", 513, 596,
+    3, 14, 12, 0, 0,
+    SIQS_POLICY_LINEAR(512.0, 0.0, 513),                     /* K_L     */
+    SIQS_POLICY_LINEAR(1536.0, 0.0, 513),                    /* K_R     */
     16, 1600, 160, 96, 0, 0,
     /* Hold the 512-bit coefficients while the base and interval grow. */
-    SIQS_POLICY_LINEAR(0.299172, 0.0, 513),                 /* FB */
-    SIQS_POLICY_LINEAR(0.11410887, 0.0, 513),               /* M */
+    SIQS_POLICY_LINEAR(0.318653, -0.000171, 513),            /* FB */
+    SIQS_POLICY_LINEAR(0.11410887, 0.0, 513),                /* M */
     SIQS_POLICY_RATIO(0.15231778066, -162, 0, 50),           /* M ratio */
     SIQS_POLICY_LINEAR(0.18, 0.0003, 150), 0.40, 0,          /* sieve-e */
-    .fb_scale = 1.20, .lp_scale = 1.10, .r2_scale = 4.0 }
+    .fb_scale = 1.00, .lp_scale = 1.20, .r2_scale = 4.0 }
 };
 
 /* Retry low q=1/q=2 failures with q=1 at 8K and 16K.
@@ -2413,32 +2414,47 @@ static uint32_t siqs_multiplier_cascade_depth(uint32_t fb_size,
   return siqs_multiplier_fixed_depth(wanted, fb_size);
 }
 
-/* Select the measured candidate pool and first cascade width for BITS. */
-static void siqs_multiplier_policy(uint32_t bits, uint32_t *odd_max,
-                                   uint32_t *even_max, uint32_t *keep1) {
-  if (bits >= 222) {        /* wide cascade */
+/* Select the measured candidate pool, cascade table, and first-stage width
+ * for BITS.  Returns NULL below SIQS_MULTIPLIER_CASCADE_FIRST_BITS. */
+static const siqs_multiplier_cascade_t *siqs_multiplier_policy(
+    uint32_t bits, uint32_t *odd_max, uint32_t *even_max, uint32_t *keep1) {
+  const siqs_multiplier_cascade_t *cascade = &siqs_multiplier_cascade;
+  if (bits >= 300) {        /* deep cascade */
     *odd_max = 2047;
     *even_max = 100;
+    cascade = &siqs_multiplier_cascade_deep;
+    *keep1 = cascade->keep1;
+  } else if (bits >= 222) { /* wide cascade */
+    *odd_max = 2047;
+    *even_max = 100;
+    *keep1 = 12;
   } else if (bits >= 201) { /* mid cascade */
     *odd_max = 1023;
     *even_max = 26;
+    *keep1 = 12;
   } else if (bits >= 167) { /* small cascade */
     *odd_max = 511;
     *even_max = 26;
+    *keep1 = 12;
   } else {                  /* base pool */
     *odd_max = 255;
     *even_max = bits >= 145 ? 26 : 0;
+    *keep1 = cascade->keep1;
   }
   if (*odd_max > SIQS_MULTIPLIER_MAX)
     *odd_max = SIQS_MULTIPLIER_MAX;
   if (*even_max > SIQS_MULTIPLIER_EVEN_MAX)
     *even_max = SIQS_MULTIPLIER_EVEN_MAX;
-  *keep1 = *odd_max > 255U ? SIQS_MULTIPLIER_CASCADE_WIDE_KEEP1
-                           : siqs_multiplier_cascade.keep1;
+  if (*odd_max <= 255U && cascade == &siqs_multiplier_cascade)
+    *keep1 = cascade->keep1;
+  if (bits < SIQS_MULTIPLIER_CASCADE_FIRST_BITS)
+    cascade = NULL;
+  return cascade;
 }
 
 static unsigned long siqs_choose_multiplier(const mpz_t n, uint32_t fb_size,
                                             uint32_t refine_divisor) {
+  const siqs_multiplier_cascade_t *cascade;
   uint32_t kval[SIQS_MULTIPLIER_CAPACITY];
   double score[SIQS_MULTIPLIER_CAPACITY];
   uint32_t bits = (uint32_t)mpz_sizeinbase(n, 2);
@@ -2446,7 +2462,7 @@ static unsigned long siqs_choose_multiplier(const mpz_t n, uint32_t fb_size,
   uint32_t kcount = 0, k, i, wanted, refine_wanted = 0;
   unsigned long nmod8 = mpz_fdiv_ui(n, 8);
 
-  siqs_multiplier_policy(bits, &odd_max, &even_max, &cascade_keep1);
+  cascade = siqs_multiplier_policy(bits, &odd_max, &even_max, &cascade_keep1);
   kval[kcount++] = 1;
   kval[kcount++] = 2;
   for (k = 3; k <= odd_max; k += 2)
@@ -2456,8 +2472,7 @@ static unsigned long siqs_choose_multiplier(const mpz_t n, uint32_t fb_size,
     if (siqs_squarefree_small(k))
       kval[kcount++] = k;
 
-  if (bits >= SIQS_MULTIPLIER_CASCADE_FIRST_BITS) {
-    const siqs_multiplier_cascade_t *cascade = &siqs_multiplier_cascade;
+  if (cascade != NULL) {
     uint32_t first[SIQS_MULTIPLIER_CAPACITY];
     uint32_t middle_rank[SIQS_MULTIPLIER_CAPACITY];
     uint32_t first_count, minimum_finalists, finalist_count, best_index;
