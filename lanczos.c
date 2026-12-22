@@ -72,6 +72,16 @@
 #endif
 #define NLA_POST_ROWS 32U
 #define NLA_PACKED_DENSE_ROWS 64U
+/* Dynamic multi-slab dense packing beyond the initial 64 rows: pack each
+ * additional 64-row slab whose average occupancy is >= 1/NLA_DENSE_MIN_OCC_DENOM
+ * (~11.1% for 9), up to ncols / NLA_DENSE_COLS_PER_SLAB slabs (keeping
+ * transpose lookup tables <= 4 * ncols bytes at any matrix size). */
+#ifndef NLA_DENSE_MIN_OCC_DENOM
+#define NLA_DENSE_MIN_OCC_DENOM 9U
+#endif
+#ifndef NLA_DENSE_COLS_PER_SLAB
+#define NLA_DENSE_COLS_PER_SLAB 4096UL
+#endif
 #define NLA_DENSE_PANEL_BITS 8U
 #if NLA_DENSE_PANEL_BITS < 2 || NLA_DENSE_PANEL_BITS > 8
 #error "NLA_DENSE_PANEL_BITS must be between 2 and 8"
@@ -100,6 +110,7 @@ typedef struct {
   unsigned long image_rows;
   unsigned int post_rows;
   unsigned int packed_dense_rows;
+  unsigned int dense_slabs;
   unsigned long sparse_rows;
   int packed;
   uint64_t *post_bits;
@@ -672,8 +683,9 @@ static void nla_matrix_append_column_mapped(nla_matrix_t *matrix,
   if (mapped < matrix->post_rows) {
     matrix->post_bits[column] ^= NLA_BIT(mapped);
   } else if (mapped < dense_end) {
-    matrix->dense_bits[column] ^=
-        NLA_BIT(mapped - matrix->post_rows);
+    unsigned int dr = mapped - matrix->post_rows;
+    matrix->dense_bits[(size_t)(dr >> 6) * (size_t)matrix->ncols + column] ^=
+        NLA_BIT(dr & 63U);
   } else {
     if (*position >= limit)
       croak("lanczos: column matrix count mismatch");
@@ -785,17 +797,18 @@ static void nla_matrix_init(nla_matrix_t *matrix,
 #error "packed and post-Lanczos row groups must fit in uint64_t"
 #endif
 
-  /* Extract the densest post_rows (deferred until recovery) and the next
-   * packed_dense_rows (64-bit word per column) for both row-packed serial
-   * CSR and column-major (serial or pthread) storage. */
+  /* Extract the densest post_rows (deferred until recovery) and one or more
+   * 64-row packed-dense slabs (slab-major uint64_t per column).  Packed serial
+   * CSR uses a single 64-row slab; unpacked column-major matrices dynamically
+   * pack additional 64-row slabs while slab occupancy stays >= 1/9 (~11.1%). */
   matrix->packed = (nthreads <= 1U && ncols <= NLA_PACK_MAX_COLS);
   matrix->post_rows = post_rows;
-  matrix->packed_dense_rows = NLA_PACKED_DENSE_ROWS;
-  if (matrix->packed_dense_rows > active - matrix->post_rows)
-    matrix->packed_dense_rows = (unsigned int)(active - matrix->post_rows);
   matrix->iteration_rows = active - matrix->post_rows;
   matrix->image_rows = active;
-  matrix->sparse_rows = matrix->iteration_rows - matrix->packed_dense_rows;
+  matrix->packed_dense_rows = NLA_PACKED_DENSE_ROWS;
+  if (matrix->packed_dense_rows > matrix->iteration_rows)
+    matrix->packed_dense_rows = (unsigned int)matrix->iteration_rows;
+  matrix->dense_slabs = (matrix->packed_dense_rows + 63U) / 64U;
 
   row_info = (nla_row_info_t *)nla_malloc((size_t)active,
                                            sizeof(*row_info));
@@ -811,10 +824,42 @@ static void nla_matrix_init(nla_matrix_t *matrix,
   for (i = 0; i < active; i++)
     row_map[row_info[i].row] = (uint32_t)i;
 
+#if NLA_DENSE_MIN_OCC_DENOM > 0 && NLA_DENSE_COLS_PER_SLAB > 0
+  if (!matrix->packed && matrix->iteration_rows > 128UL) {
+    unsigned long max_slabs = ncols / (unsigned long)NLA_DENSE_COLS_PER_SLAB;
+    if (max_slabs >= 2UL) {
+      unsigned long row_limit = (matrix->iteration_rows - 1UL) / 64UL;
+      size_t mem_limit = ((size_t)-1 / sizeof(uint64_t)) / (size_t)ncols;
+      size_t tbl_limit = ((size_t)-1 / sizeof(uint64_t)) / (8U * 256U);
+      unsigned long s;
+      if (max_slabs > row_limit) max_slabs = row_limit;
+      if (max_slabs > (unsigned long)(UINT32_MAX / 64U))
+        max_slabs = (unsigned long)(UINT32_MAX / 64U);
+      if ((size_t)max_slabs > mem_limit) max_slabs = (unsigned long)mem_limit;
+      if ((size_t)max_slabs > tbl_limit) max_slabs = (unsigned long)tbl_limit;
+      for (s = 1UL; s < max_slabs; s++) {
+        uint64_t slab_entries = 0;
+        unsigned long base = (unsigned long)matrix->post_rows + s * 64UL;
+        unsigned int j;
+        for (j = 0; j < 64U; j++)
+          slab_entries += (uint64_t)row_info[base + j].count;
+        if (slab_entries > UINT64_MAX / (uint64_t)NLA_DENSE_MIN_OCC_DENOM ||
+            slab_entries * (uint64_t)NLA_DENSE_MIN_OCC_DENOM >=
+              UINT64_C(64) * (uint64_t)ncols)
+          matrix->dense_slabs = (unsigned int)(s + 1UL);
+        else
+          break;
+      }
+      matrix->packed_dense_rows = matrix->dense_slabs * 64U;
+    }
+  }
+#endif
+  matrix->sparse_rows = matrix->iteration_rows - matrix->packed_dense_rows;
+
   matrix->post_bits = (uint64_t *)nla_calloc((size_t)ncols,
                                               sizeof(*matrix->post_bits));
-  matrix->dense_bits = (uint64_t *)nla_calloc((size_t)ncols,
-                                               sizeof(*matrix->dense_bits));
+  matrix->dense_bits = (uint64_t *)nla_calloc(
+      (size_t)matrix->dense_slabs * (size_t)ncols, sizeof(*matrix->dense_bits));
 
   if (matrix->packed) {
     matrix->row_offsets = (size_t *)nla_malloc(
@@ -899,13 +944,14 @@ static void nla_matrix_init(nla_matrix_t *matrix,
     if (verbose > 2) {
       double mb = ((double)offset * sizeof(*matrix->owned_entries) +
                    (double)ncols * sizeof(*matrix->owned_cols) +
-                   2.0 * (double)ncols * sizeof(uint64_t)) / 1048576.0;
+                   (1.0 + (double)matrix->dense_slabs) *
+                       (double)ncols * sizeof(uint64_t)) / 1048576.0;
       printf("# siqs Lanczos column %lu x %lu matrix: %u post rows, "
-             "%u packed-dense rows, %lu sparse rows and %lu entries "
+             "%u packed-dense rows (%u slabs), %lu sparse rows and %lu entries "
              "(%.1f MiB)\n",
              matrix->iteration_rows, ncols, matrix->post_rows,
-             matrix->packed_dense_rows, matrix->sparse_rows,
-             (unsigned long)offset, mb);
+             matrix->packed_dense_rows, matrix->dense_slabs,
+             matrix->sparse_rows, (unsigned long)offset, mb);
       fflush(stdout);
     }
   }
@@ -1166,7 +1212,11 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
       const la_col_t *cols = matrix->owned_cols;
       uint64_t *RESTRICT sparse_out = output + matrix->packed_dense_rows;
       unsigned long ncols = matrix->ncols;
-      nla_dense_inner_product(matrix->dense_bits, input, output, ncols, table);
+      unsigned int slab;
+      for (slab = 0; slab < matrix->dense_slabs; slab++)
+        nla_dense_inner_product(
+            matrix->dense_bits + (size_t)slab * (size_t)ncols,
+            input, output + (size_t)slab * 64U, ncols, table);
       memset(sparse_out, 0, (size_t)matrix->sparse_rows * sizeof(*sparse_out));
       for (column = 0; column < ncols; column++) {
         const la_col_t *c = cols + column;
@@ -1248,6 +1298,7 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
       const uint64_t *RESTRICT dense_bits = matrix->dense_bits;
       const uint64_t *RESTRICT sparse_in = input + matrix->packed_dense_rows;
       unsigned long ncols = matrix->ncols;
+      unsigned int slab;
       nla_precompute_small(input, table);
       for (column = 0; column < ncols; column++) {
         const la_col_t *c = cols + column;
@@ -1262,6 +1313,13 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
         for (; i < weight; i++)
           accum ^= sparse_in[data[i]];
         output[column] = accum;
+      }
+      for (slab = 1U; slab < matrix->dense_slabs; slab++) {
+        const uint64_t *RESTRICT slab_bits =
+            dense_bits + (size_t)slab * (size_t)ncols;
+        nla_precompute_small(input + (size_t)slab * 64U, table);
+        for (column = 0; column < ncols; column++)
+          output[column] ^= nla_apply_small(slab_bits[column], table);
       }
       return;
     }
@@ -1724,7 +1782,11 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   initial = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*initial));
   row_scratch = (uint64_t *)nla_malloc((size_t)matrix->iteration_rows,
                                         sizeof(*row_scratch));
-  table = (uint64_t *)nla_malloc(8U * 256U, sizeof(*table));
+  {
+    size_t table_slabs = matrix->dense_slabs != 0 ? (size_t)matrix->dense_slabs
+                                                  : 1U;
+    table = (uint64_t *)nla_malloc(table_slabs * (8U * 256U), sizeof(*table));
+  }
 
   /* Store X-Y directly: start with random Y and XOR in equation (20)'s terms.
    * With A = B^T B, v[0] and initial start as V_0 = AY (Section 7). */

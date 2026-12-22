@@ -3,16 +3,16 @@
  * This is not a separate compilation unit.  The recurrence, random seeds,
  * CSR row-packed matrices, and dependency verification stay in the serial
  * solver.  Column-major parallel solves share deferred post rows (post_bits)
- * and 64 packed dense rows (dense_bits) with the serial solver.
+ * and dynamic 64-row packed dense slabs (dense_bits) with the serial solver.
  *
  * A pool lives for the whole solve, including retries.  The calling thread
- * is worker zero.  Forward multiplication accumulates the 64 packed dense
- * rows into each worker's private product[64] and either scatters sparse
- * rows into private row buffers (followed by a row-partitioned reduction)
- * or, on wider pools where private row buffers would spill L3, gathers
- * sparse rows directly from a transposed CSR copy without a reduce phase.
- * At the forward barrier the coordinator XOR-reduces those 64 words and
- * builds the transpose lookup table before the transpose phase.
+ * is worker zero.  Forward multiplication accumulates the packed dense slabs
+ * over equal column slices into each worker's private dense_product and either
+ * scatters sparse rows into private row buffers (followed by a row-partitioned
+ * reduction) or, on wider pools where private row buffers would spill L3,
+ * gathers sparse rows directly from a transposed CSR copy without a reduce
+ * phase.  At the forward barrier the coordinator XOR-reduces those dense words
+ * and builds the per-slab transpose lookup tables before the transpose phase.
  * Every other kernel writes disjoint ranges or private partial products.
  * No atomics or floating-point reductions change the serial result.
  *
@@ -61,6 +61,7 @@ typedef struct {
   unsigned long csr_row_begin, csr_row_end;
   unsigned long vector_begin, vector_end;
   uint64_t *rows;
+  uint64_t *dense_product;
   uint64_t bins[8U * 256U];
   uint64_t product[64];
 } nla_worker_t;
@@ -68,6 +69,7 @@ typedef struct {
 struct nla_pool_t {
   const nla_matrix_t *matrix;
   nla_worker_t *workers;
+  uint64_t *dense_products;
   size_t *csr_off;
   uint32_t *csr_cols;
   uint32_t nthreads, created, pending;
@@ -91,13 +93,23 @@ static void nla_pool_execute(nla_worker_t *worker) {
     case NLA_JOB_FORWARD: {
       const uint64_t *RESTRICT input = pool->left;
       if (matrix->dense_bits != NULL) {
-        unsigned long length = worker->col_end - worker->col_begin;
-        if (length != 0)
-          nla_dense_inner_product(matrix->dense_bits + worker->col_begin,
-                                  input + worker->col_begin,
-                                  worker->product, length, worker->bins);
-        else
-          memset(worker->product, 0, sizeof(worker->product));
+        unsigned long dbegin = (pool->csr_cols != NULL) ? worker->vector_begin
+                                                        : worker->col_begin;
+        unsigned long dend = (pool->csr_cols != NULL) ? worker->vector_end
+                                                      : worker->col_end;
+        unsigned long dlen = dend - dbegin;
+        unsigned int slab;
+        if (dlen != 0) {
+          for (slab = 0; slab < matrix->dense_slabs; slab++)
+            nla_dense_inner_product(
+                matrix->dense_bits + (size_t)slab * (size_t)matrix->ncols + dbegin,
+                input + dbegin,
+                worker->dense_product + (size_t)slab * 64U,
+                dlen, worker->bins);
+        } else {
+          memset(worker->dense_product, 0,
+                 (size_t)matrix->dense_slabs * 64U * sizeof(uint64_t));
+        }
         if (pool->csr_cols != NULL) {
           const size_t *RESTRICT csr_off = pool->csr_off;
           const uint32_t *RESTRICT csr_cols = pool->csr_cols;
@@ -176,6 +188,7 @@ static void nla_pool_execute(nla_worker_t *worker) {
         const la_col_t *cols = matrix->owned_cols;
         const uint64_t *RESTRICT dense_bits = matrix->dense_bits;
         const uint64_t *RESTRICT table = pool->table;
+        unsigned int slab;
         for (column = worker->col_begin; column < worker->col_end; column++) {
           const la_col_t *c = cols + column;
           const uint32_t *data = c->data;
@@ -188,6 +201,13 @@ static void nla_pool_execute(nla_worker_t *worker) {
           for (; i < weight; i++)
             value ^= input[data[i]];
           output[column] = value;
+        }
+        for (slab = 1U; slab < matrix->dense_slabs; slab++) {
+          const uint64_t *RESTRICT slab_bits =
+              dense_bits + (size_t)slab * (size_t)matrix->ncols;
+          const uint64_t *RESTRICT slab_table = table + (size_t)slab * (8U * 256U);
+          for (column = worker->col_begin; column < worker->col_end; column++)
+            output[column] ^= nla_apply_small(slab_bits[column], slab_table);
         }
       } else {
         for (column = worker->col_begin; column < worker->col_end; column++) {
@@ -265,6 +285,7 @@ static void nla_pool_destroy(nla_pool_t *pool) {
   pthread_mutex_destroy(&pool->mutex);
   for (t = 0; t < pool->nthreads; t++)
     free(pool->workers[t].rows);
+  free(pool->dense_products);
   free(pool->csr_cols);
   free(pool->csr_off);
   free(pool->workers);
@@ -392,8 +413,9 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
     return NULL;
 
   cols = matrix->dense_bits != NULL ? matrix->owned_cols : matrix->cols;
-  dense_cost = matrix->dense_bits != NULL ? UINT64_C(8)
-                                          : matrix->input_dense_rows;
+  dense_cost = matrix->dense_bits != NULL
+                 ? (uint64_t)matrix->dense_slabs * UINT64_C(8)
+                 : matrix->input_dense_rows;
   for (column = 0; column < matrix->ncols; column++) {
     uint64_t cost = (uint64_t)cols[column].weight + dense_cost + 1U;
     if (cost > UINT64_MAX - total)
@@ -431,6 +453,20 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
   }
 #endif
 
+  if (matrix->dense_bits != NULL && matrix->dense_slabs > 1U) {
+    size_t per_worker = (size_t)matrix->dense_slabs * 64U;
+    if (per_worker > ((size_t)-1 / sizeof(uint64_t)) / nthreads) {
+      nla_pool_destroy(pool);
+      return NULL;
+    }
+    pool->dense_products = (uint64_t *)calloc((size_t)nthreads * per_worker,
+                                              sizeof(uint64_t));
+    if (pool->dense_products == NULL) {
+      nla_pool_destroy(pool);
+      return NULL;
+    }
+  }
+
   /* Reduction sorts columns by weight.  Equal column counts would leave the
    * last worker most of the sparse entries; balance cumulative work instead. */
   column = 0;
@@ -439,6 +475,10 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
     uint64_t target = (total / nthreads) * (t + 1U) +
                        ((total % nthreads) * (t + 1U)) / nthreads;
     worker->pool = pool;
+    worker->dense_product = pool->dense_products != NULL
+                              ? pool->dense_products +
+                                (size_t)t * (size_t)matrix->dense_slabs * 64U
+                              : worker->product;
     worker->col_begin = column;
     while (column < matrix->ncols && cumulative < target) {
       cumulative += (uint64_t)cols[column].weight + dense_cost + 1U;
@@ -507,15 +547,17 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
   pool->output = row_scratch + dense_rows;
   nla_pool_dispatch(pool, NLA_JOB_FORWARD);
   if (dense_rows != 0) {
-    unsigned int bit;
+    unsigned int bit, slab;
     uint32_t t;
-    for (bit = 0; bit < 64U; bit++) {
-      uint64_t value = pool->workers[0].product[bit];
+    for (bit = 0; bit < dense_rows; bit++) {
+      uint64_t value = pool->workers[0].dense_product[bit];
       for (t = 1; t < pool->nthreads; t++)
-        value ^= pool->workers[t].product[bit];
+        value ^= pool->workers[t].dense_product[bit];
       row_scratch[bit] = value;
     }
-    nla_precompute_small(row_scratch, table);
+    for (slab = 0; slab < matrix->dense_slabs; slab++)
+      nla_precompute_small(row_scratch + (size_t)slab * 64U,
+                           table + (size_t)slab * (8U * 256U));
     pool->table = table;
   }
   if (pool->csr_cols == NULL)

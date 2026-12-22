@@ -162,8 +162,13 @@ workers; the requested count remains an upper bound. For example, a request
 for 2 can select 2 workers. Worker selection precedes internal format
 selection. Serial packing defaults to disabled on x86 and a cutoff of 18432
 columns otherwise; `-DNLA_PACK_MAX_COLS=N` overrides that cutoff. Parallel
-solves use the unpacked format. Failed pool setup falls back to serial
-execution.
+solves use the unpacked format. For unpacked matrices, the solver also
+dynamically bit-packs additional 64-row dense slabs beyond the first 64
+iteration rows while slab occupancy stays at least
+`1 / NLA_DENSE_MIN_OCC_DENOM` (default 9, ~11.1%), capped at
+`ncols / NLA_DENSE_COLS_PER_SLAB` slabs (default 4096 columns per slab);
+set `-DNLA_DENSE_MIN_OCC_DENOM=0` to keep a single 64-row slab. Failed
+pool setup falls back to serial execution.
 
 The first column counts selecting each cap are:
 
