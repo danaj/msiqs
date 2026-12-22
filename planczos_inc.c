@@ -6,11 +6,13 @@
  * and 64 packed dense rows (dense_bits) with the serial solver.
  *
  * A pool lives for the whole solve, including retries.  The calling thread
- * is worker zero.  Forward multiplication scatters sparse rows into private
- * row buffers and accumulates the 64 packed dense rows into each worker's
- * private product[64]; at the existing forward barrier the coordinator
- * XOR-reduces those 64 words and builds the transpose lookup table before
- * the row-partitioned sparse XOR reduction and transpose.
+ * is worker zero.  Forward multiplication accumulates the 64 packed dense
+ * rows into each worker's private product[64] and either scatters sparse
+ * rows into private row buffers (followed by a row-partitioned reduction)
+ * or, on wider pools where private row buffers would spill L3, gathers
+ * sparse rows directly from a transposed CSR copy without a reduce phase.
+ * At the forward barrier the coordinator XOR-reduces those 64 words and
+ * builds the transpose lookup table before the transpose phase.
  * Every other kernel writes disjoint ranges or private partial products.
  * No atomics or floating-point reductions change the serial result.
  *
@@ -29,6 +31,23 @@
 #error "NLA_MAX_THREADS must be positive"
 #endif
 
+/* Switch forward SpMV from per-worker scatter + reduce to row-partitioned
+ * CSR gather once private row buffers would exceed L3 / bandwidth break-even.
+ * Set NLA_USE_CSR=0 to disable the extra CSR copy (lower memory at the cost
+ * of slower large solves), or NLA_CSR_MAX_BYTES to cap its size. */
+#ifndef NLA_USE_CSR
+#define NLA_USE_CSR 1
+#endif
+#ifndef NLA_CSR_MIN_THREADS
+#define NLA_CSR_MIN_THREADS 8U
+#endif
+#ifndef NLA_CSR_MIN_ROW_BYTES
+#define NLA_CSR_MIN_ROW_BYTES (UINT64_C(24) * 1024U * 1024U)
+#endif
+#ifndef NLA_CSR_MAX_BYTES
+#define NLA_CSR_MAX_BYTES UINT64_C(0)
+#endif
+
 typedef enum {
   NLA_JOB_FORWARD, NLA_JOB_REDUCE, NLA_JOB_TRANSPOSE,
   NLA_JOB_INNER, NLA_JOB_VECTOR
@@ -39,6 +58,7 @@ typedef struct {
   pthread_t thread;
   unsigned long col_begin, col_end;
   unsigned long row_begin, row_end;
+  unsigned long csr_row_begin, csr_row_end;
   unsigned long vector_begin, vector_end;
   uint64_t *rows;
   uint64_t bins[8U * 256U];
@@ -48,6 +68,8 @@ typedef struct {
 struct nla_pool_t {
   const nla_matrix_t *matrix;
   nla_worker_t *workers;
+  size_t *csr_off;
+  uint32_t *csr_cols;
   uint32_t nthreads, created, pending;
   pthread_mutex_t mutex;
   pthread_cond_t work, done;
@@ -68,9 +90,7 @@ static void nla_pool_execute(nla_worker_t *worker) {
   switch (pool->job) {
     case NLA_JOB_FORWARD: {
       const uint64_t *RESTRICT input = pool->left;
-      uint64_t *RESTRICT rows = worker->rows;
       if (matrix->dense_bits != NULL) {
-        const la_col_t *cols = matrix->owned_cols;
         unsigned long length = worker->col_end - worker->col_begin;
         if (length != 0)
           nla_dense_inner_product(matrix->dense_bits + worker->col_begin,
@@ -78,22 +98,43 @@ static void nla_pool_execute(nla_worker_t *worker) {
                                   worker->product, length, worker->bins);
         else
           memset(worker->product, 0, sizeof(worker->product));
-        memset(rows, 0, (size_t)matrix->sparse_rows * sizeof(*rows));
-        for (column = worker->col_begin; column < worker->col_end; column++) {
-          const la_col_t *c = cols + column;
-          const uint32_t *data = c->data;
-          unsigned long weight = c->weight;
-          uint64_t value = input[column];
-          for (i = 0; weight - i >= 4U; i += 4U) {
-            rows[data[i]] ^= value;
-            rows[data[i + 1U]] ^= value;
-            rows[data[i + 2U]] ^= value;
-            rows[data[i + 3U]] ^= value;
+        if (pool->csr_cols != NULL) {
+          const size_t *RESTRICT csr_off = pool->csr_off;
+          const uint32_t *RESTRICT csr_cols = pool->csr_cols;
+          uint64_t *RESTRICT output = pool->output;
+          unsigned long row;
+          for (row = worker->csr_row_begin; row < worker->csr_row_end; row++) {
+            size_t pos = csr_off[row], end = csr_off[row + 1U];
+            uint64_t value = 0;
+            for (; end - pos >= 4U; pos += 4U) {
+              value ^= input[csr_cols[pos]] ^ input[csr_cols[pos + 1U]] ^
+                       input[csr_cols[pos + 2U]] ^ input[csr_cols[pos + 3U]];
+            }
+            for (; pos < end; pos++)
+              value ^= input[csr_cols[pos]];
+            output[row] = value;
           }
-          for (; i < weight; i++)
-            rows[data[i]] ^= value;
+        } else {
+          const la_col_t *cols = matrix->owned_cols;
+          uint64_t *RESTRICT rows = worker->rows;
+          memset(rows, 0, (size_t)matrix->sparse_rows * sizeof(*rows));
+          for (column = worker->col_begin; column < worker->col_end; column++) {
+            const la_col_t *c = cols + column;
+            const uint32_t *data = c->data;
+            unsigned long weight = c->weight;
+            uint64_t value = input[column];
+            for (i = 0; weight - i >= 4U; i += 4U) {
+              rows[data[i]] ^= value;
+              rows[data[i + 1U]] ^= value;
+              rows[data[i + 2U]] ^= value;
+              rows[data[i + 3U]] ^= value;
+            }
+            for (; i < weight; i++)
+              rows[data[i]] ^= value;
+          }
         }
       } else {
+        uint64_t *RESTRICT rows = worker->rows;
         memset(rows, 0, (size_t)matrix->input_rows * sizeof(*rows));
         for (column = worker->col_begin; column < worker->col_end; column++) {
           const la_col_t *c = matrix->cols + column;
@@ -224,9 +265,111 @@ static void nla_pool_destroy(nla_pool_t *pool) {
   pthread_mutex_destroy(&pool->mutex);
   for (t = 0; t < pool->nthreads; t++)
     free(pool->workers[t].rows);
+  free(pool->csr_cols);
+  free(pool->csr_off);
   free(pool->workers);
   free(pool);
 }
+
+#if NLA_USE_CSR
+/* Build a transposed CSR view of the sparse column-major matrix so forward
+ * SpMV gathers disjoint output rows instead of scattering into private
+ * per-thread row buffers.  Returns 1 on success, 0 on OOM/limits (caller
+ * falls back to scatter + reduce). */
+static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
+  const la_col_t *cols = matrix->owned_cols;
+  unsigned long row_count = matrix->sparse_rows;
+  unsigned long ncols = matrix->ncols;
+  unsigned long column, row;
+  size_t *off;
+  uint32_t *csr_cols;
+  size_t total = 0, acc = 0;
+  uint64_t max_bytes = (uint64_t)(NLA_CSR_MAX_BYTES);
+  uint64_t total_cost, cumulative = 0;
+  uint32_t t;
+
+  if (matrix->dense_bits == NULL || cols == NULL ||
+      row_count == 0 || ncols == 0 ||
+      (uint64_t)(ncols - 1UL) > (uint64_t)UINT32_MAX ||
+      row_count >= (size_t)-1 / sizeof(*off))
+    return 0;
+
+  if (max_bytes != 0) {
+    uint64_t off_bytes = ((uint64_t)row_count + 1U) * (uint64_t)sizeof(*off);
+    uint64_t est_total = 0;
+    if (off_bytes > max_bytes)
+      return 0;
+    for (column = 0; column < ncols; column++) {
+      uint64_t w = (uint64_t)cols[column].weight;
+      if (w > UINT64_MAX - est_total)
+        return 0;
+      est_total += w;
+    }
+    if (est_total > (max_bytes - off_bytes) / (uint64_t)sizeof(*csr_cols))
+      return 0;
+  }
+
+  off = (size_t *)calloc((size_t)row_count + 1U, sizeof(*off));
+  if (off == NULL)
+    return 0;
+
+  for (column = 0; column < ncols; column++) {
+    const uint32_t *data = cols[column].data;
+    unsigned long i, weight = cols[column].weight;
+    if (weight > (size_t)-1 - total) {
+      free(off);
+      return 0;
+    }
+    total += (size_t)weight;
+    for (i = 0; i < weight; i++)
+      off[data[i] + 1U]++;
+  }
+  if (total == 0 || total > (size_t)-1 / sizeof(*csr_cols) ||
+      (uint64_t)row_count > UINT64_MAX - (uint64_t)total) {
+    free(off);
+    return 0;
+  }
+
+  csr_cols = (uint32_t *)malloc(total * sizeof(*csr_cols));
+  if (csr_cols == NULL) {
+    free(off);
+    return 0;
+  }
+
+  /* Shift prefix sums by one slot so pass 2 advances off[r + 1] in place into
+   * the final CSR offsets without allocating a separate write-cursor array. */
+  for (row = 0; row < row_count; row++) {
+    size_t deg = off[row + 1U];
+    off[row + 1U] = acc;
+    acc += deg;
+  }
+  for (column = 0; column < ncols; column++) {
+    const uint32_t *data = cols[column].data;
+    unsigned long i, weight = cols[column].weight;
+    uint32_t col32 = (uint32_t)column;
+    for (i = 0; i < weight; i++)
+      csr_cols[off[data[i] + 1U]++] = col32;
+  }
+
+  total_cost = (uint64_t)total + (uint64_t)row_count;
+  row = 0;
+  for (t = 0; t < pool->nthreads; t++) {
+    nla_worker_t *worker = pool->workers + t;
+    uint64_t target = (total_cost / pool->nthreads) * (t + 1U) +
+                       ((total_cost % pool->nthreads) * (t + 1U)) /
+                       pool->nthreads;
+    worker->csr_row_begin = row;
+    while (row < row_count && cumulative < target) {
+      cumulative += (uint64_t)(off[row + 1U] - off[row]) + 1U;
+      row++;
+    }
+    worker->csr_row_end = row;
+  }
+  pool->csr_off = off;
+  pool->csr_cols = csr_cols;
+  return 1;
+}
+#endif
 
 /* Optional resources must fail back to serial, not abort an otherwise valid solve. */
 static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads) {
@@ -274,6 +417,16 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
   pool->matrix = matrix;
   pool->nthreads = nthreads;
 
+#if NLA_USE_CSR
+  if (matrix->dense_bits != NULL && nthreads >= NLA_CSR_MIN_THREADS) {
+    uint64_t bytes_per_row = (uint64_t)nthreads * (uint64_t)sizeof(uint64_t);
+    uint64_t min_rows = (NLA_CSR_MIN_ROW_BYTES + bytes_per_row - 1U) /
+                        bytes_per_row;
+    if ((uint64_t)row_count >= min_rows)
+      (void)nla_pool_build_csr(pool, matrix);
+  }
+#endif
+
   /* Reduction sorts columns by weight.  Equal column counts would leave the
    * last worker most of the sparse entries; balance cumulative work instead. */
   column = 0;
@@ -296,10 +449,12 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
                             ((matrix->ncols % nthreads) * t) / nthreads;
     worker->vector_end = (matrix->ncols / nthreads) * (t + 1U) +
                           ((matrix->ncols % nthreads) * (t + 1U)) / nthreads;
-    worker->rows = (uint64_t *)malloc((size_t)row_count * sizeof(uint64_t));
-    if (worker->rows == NULL) {
-      nla_pool_destroy(pool);
-      return NULL;
+    if (pool->csr_cols == NULL) {
+      worker->rows = (uint64_t *)malloc((size_t)row_count * sizeof(uint64_t));
+      if (worker->rows == NULL) {
+        nla_pool_destroy(pool);
+        return NULL;
+      }
     }
   }
   for (t = 1; t < nthreads; t++) {
@@ -345,6 +500,7 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
   const nla_matrix_t *matrix = pool->matrix;
   unsigned int dense_rows = matrix->packed_dense_rows;
   pool->left = input;
+  pool->output = row_scratch + dense_rows;
   nla_pool_dispatch(pool, NLA_JOB_FORWARD);
   if (dense_rows != 0) {
     unsigned int bit;
@@ -358,8 +514,8 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
     nla_precompute_small(row_scratch, table);
     pool->table = table;
   }
-  pool->output = row_scratch + dense_rows;
-  nla_pool_dispatch(pool, NLA_JOB_REDUCE);
+  if (pool->csr_cols == NULL)
+    nla_pool_dispatch(pool, NLA_JOB_REDUCE);
   pool->left = row_scratch + dense_rows;
   pool->output = output;
   nla_pool_dispatch(pool, NLA_JOB_TRANSPOSE);

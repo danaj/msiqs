@@ -99,12 +99,16 @@ of zero means pool size varied between repeats; consult the per-solve TSV.
 These are solver scaling results, not predictions of overall factoring time.
 Synthetic matrices cannot capture every QS incidence/rank/cache peculiarity.
 For a reliable choice, use several seeds/densities on the target hardware,
-with no competing work. Large thread counts allocate one private row buffer
-per solver worker: at the default size, roughly 1.4 MiB per worker in addition
-to shared matrix/solver storage. Oversubscribed CPUs and NUMA placement can
-strongly change results. The tool does not pin threads. The reported speedup
-uses the serial median, which can use a different format; absolute wall times
-are the primary comparison for choosing the fastest solve.
+with no competing work. On smaller pools, each solver worker allocates a
+private row buffer (at the default size, roughly 1.4 MiB per worker in
+addition to shared matrix/solver storage). Once a pool uses at least 8 threads
+and those private row buffers would reach 24 MiB (e.g., --force-threads at 18+
+threads on the default size, or larger matrices), the solver instead builds a
+transposed uint32_t CSR copy (~4 * nnz + 8 * rows bytes) unless disabled with
+-DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
+NUMA placement can strongly change results. The tool does not pin threads. The
+reported speedup uses the serial median, which can use a different format;
+absolute wall times are the primary comparison for choosing the fastest solve.
 
 Exact reduced matrices
 ----------------------

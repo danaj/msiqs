@@ -777,6 +777,40 @@ static void matrix_threaded_dense_solver_case(unsigned long rows,
       CHECK(memcmp(pool_deps, serial, (size_t)count * sizeof(uint64_t)) == 0);
       free(pool_deps);
     }
+    /* Exercise the gather-only CSR forward path explicitly as well. */
+#if NLA_USE_CSR
+    if ((uint64_t)(NLA_CSR_MAX_BYTES) == 0) {
+      nla_matrix_t matrix;
+      uint64_t rng_state = UINT64_C(0x83d2e5b79a4c610f);
+      uint64_t pool_mask = 0, *pool_deps = NULL;
+      unsigned int attempt;
+      uint32_t t;
+      nla_matrix_init(&matrix, rows, dense, count, cols, post, 8U, 0);
+      matrix.pool = nla_pool_create(&matrix, 8U);
+      CHECK(matrix.pool != NULL && matrix.pool->nthreads == 8U);
+      if (matrix.pool->csr_cols == NULL) {
+        CHECK(nla_pool_build_csr(matrix.pool, &matrix));
+        for (t = 0; t < matrix.pool->nthreads; t++) {
+          free(matrix.pool->workers[t].rows);
+          matrix.pool->workers[t].rows = NULL;
+        }
+      }
+      CHECK(matrix.pool->csr_cols != NULL);
+      for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+        pool_deps = nla_block_lanczos_once(&matrix, &rng_state, &pool_mask, 0, NULL);
+        if (pool_deps != NULL && pool_mask != 0)
+          break;
+        free(pool_deps);
+        pool_deps = NULL;
+      }
+      nla_pool_destroy(matrix.pool);
+      nla_matrix_clear(&matrix);
+      matrix_verify_dependencies(rows, count, dense, cols, pool_deps, pool_mask);
+      CHECK(pool_mask == serial_mask);
+      CHECK(memcmp(pool_deps, serial, (size_t)count * sizeof(uint64_t)) == 0);
+      free(pool_deps);
+    }
+#endif
     free(serial);
   }
   matrix_free(cols, count);

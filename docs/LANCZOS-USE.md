@@ -179,6 +179,21 @@ the larger 16/24-worker steps come from AMD measurements, while the ARM
 measurements covered requests through 8 workers.
 
 The pool's additional hard limit is `NLA_MAX_THREADS`, normally 32; override
-it when compiling the solver if needed. Each pool thread needs roughly
-`8 * nrows` bytes of row scratch plus smaller buffers. For scaling
-measurements, see [the Lanczos benchmark](../tools/README-lanczos-bench.txt).
+it when compiling the solver if needed. On smaller pools, each thread allocates
+roughly `8 * nrows` bytes of private row scratch for scatter-and-reduce forward
+multiplies. Once a pool uses at least `NLA_CSR_MIN_THREADS` (default 8) and
+those private row buffers would reach `NLA_CSR_MIN_ROW_BYTES` (default 24 MiB,
+roughly 200k rows/columns at 16 threads or 393k at 8 threads), the pool instead
+builds a transposed `uint32_t` CSR copy (`~4 * nnz + 8 * nrows` bytes) so
+forward SpMV gathers disjoint rows directly without private row scratch or a
+reduction barrier, falling back to scatter automatically if allocation fails.
+
+Compile with `-DNLA_USE_CSR=0` to disable this CSR copy and keep the lower
+memory footprint on large matrices (at the expense of performance), or set
+`-DNLA_CSR_MAX_BYTES=N` to cap the CSR allocation before falling back to
+scatter. Alternate gather designs could capture most of this speedup with less
+extra RAM: storing the transposed CSR in 64k-column `uint16_t` slabs halves the
+extra CSR memory, and replacing the `uint32_t` column arrays with a matching
+`uint16_t` slab CSC representation makes CSR+CSC roughly RAM-neutral relative
+to scatter. For scaling measurements, see
+[the Lanczos benchmark](../tools/README-lanczos-bench.txt).
