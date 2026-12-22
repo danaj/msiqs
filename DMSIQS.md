@@ -477,19 +477,19 @@ endpoints as ordinary addresses.
 
 ## Distributed benchmark results
 
-This set of runs was started on 11 Dec 2026 using code from commit 4e0abea7.
+This set of runs was started on 22 Dec 2026 using code from commit 6ee7f389.
 Eight Arm64 Axion instances (`n4a-highcpu-64`) each ran 64 sieve threads.
 A MacBook M5 Max ran 16 sieve threads and also acted as the host,
 handling coordination, journaling, and linear algebra.  Host and Axion
-workers were over 13,000 km apart with RTT of about 240-300 ms.
+workers were over 13,000 km apart with RTT of about 200-300 ms.
 
 | Input | Wall time | Core-hours | Matrix columns | Lanczos time <br> (threads) |
 | --- | ---: | ---: | ---: | ---: |
-| RSA-100 |        9.33s |     0.93 |  82,044 |      1.26 s (16) |
-| RSA-110 |     1m 10.7s |     7.69 | 154,690 |     11.31 s (16) |
-| RSA-120 |     7m 25.0s |    48.91 | 376,334 |  1m 39.9s   (16) |
-| RSA-130 |    39m 17.4s |   274.16 | 626,735 |  7m 39.2s   (18) |
-| RSA-140 | 5h 32m  6.1s |  2704.61 | 790,591 | 22m 27.9s   (18) |
+| RSA-100 |        9.12s |     0.85 |    81,994 |      1.22 s (16) |
+| RSA-110 |     1m  2.8s |     7.26 |   154,693 |      8.62 s (18) |
+| RSA-120 |     6m 29.6s |    46.35 |   376,347 |  1m  1.6s   (18) |
+| RSA-130 |    35m  2.1s |   259.59 |   678,932 |  4m 57.5s   (18) |
+| RSA-140 | 4h 22m 55.8s |  2115.62 | 1,090,555 | 20m 33.1s   (18) |
 
 For each run, dmsiqs used its built-in policies (same as msiqs) to
 select SIQS parameters automatically based on input bit size.

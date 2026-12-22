@@ -130,7 +130,7 @@ multiple balanced semiprimes and a December 2026 SIQS build.
 
 With 8 threads on a 2021 MacBook M1 Pro, RSA-100 completed in 4m 3.8s,
 RSA-110 in 36m 46s.  With 18 threads on a 2026 MacBook M5 Max they are
-respectively 2m 5.7s and 17m 58s.
+respectively 1m 53.1s and 17m 48s.
 
 December 2026 timing results on two larger configurations:
 
@@ -142,11 +142,11 @@ handling coordination, journaling, and linear algebra.
 
 | Input    | Bits  | AMD 48T<br>wall | AMD 48T<br>Core-hours | Distributed<br>wall | Distributed<br>Core-hours |
 | :---:    | ---:  | ---:            | ---:                  | ---:                | ---: |
-| RSA-100  |  330  |           31.7s |       0.40            |               9.33s |     0.93 |
-| RSA-110  |  364  |        5m 10s   |       3.8             |           1m 10.7s  |     7.69 |
-| RSA-120  |  397  |       32m  6s   |      24.5             |           7m 25.0s  |    48.91 |
-| RSA-130  |  430  |    3h 41m       |     175               |          39m 17.4s  |   274.16 |
-| RSA-140  |  463  |             —   |         —             |       5h 32m 6s     |  2704.61 |
+| RSA-100  |  330  |           31.7s |       0.40            |               9.12s |     0.85 |
+| RSA-110  |  364  |        5m 10s   |       3.8             |           1m  2.8s  |     7.3 |
+| RSA-120  |  397  |       32m  6s   |      24.5             |           6m 29.6s  |    46.4 |
+| RSA-130  |  430  |    3h 41m       |     175               |          35m  2.1s  |   259.6 |
+| RSA-140  |  463  |             —   |         —             |       4h 22m 56s    |  2115.6 |
 
 On 48-core AMD EPYC 9B45 instances, msiqs had shorter wall times than
 YAFU main (Nov 20, Dec 4) on RSA-100 through RSA-130.
