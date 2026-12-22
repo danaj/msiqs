@@ -157,33 +157,33 @@ Set `retain_all_rows = 1` for the wide behavior. The count includes the
 calling thread; workers are joined before the call returns. Each call owns
 its pool, so concurrent calls can oversubscribe CPU and memory.
 
-The size/entry-count policy caps requests at 1, 4, 8, 16, or 24 workers;
-the requested count remains an upper bound. For example, a request for 2
-can select 2 workers. Worker selection precedes internal format selection.
-Serial packing defaults to disabled on x86 and a cutoff of 18432 columns
-otherwise; `-DNLA_PACK_MAX_COLS=N` overrides that cutoff. Parallel solves use
-the unpacked format. Failed pool setup falls back to serial execution.
+The size/entry-count policy caps requests at 1, 4, 8, 16, 32, 48, or 64
+workers; the requested count remains an upper bound. For example, a request
+for 2 can select 2 workers. Worker selection precedes internal format
+selection. Serial packing defaults to disabled on x86 and a cutoff of 18432
+columns otherwise; `-DNLA_PACK_MAX_COLS=N` overrides that cutoff. Parallel
+solves use the unpacked format. Failed pool setup falls back to serial
+execution.
 
 The first column counts selecting each cap are:
 
-| Default | 4 workers | 8 workers | 16 workers | 24 workers |
-| --- | ---: | ---: | ---: | ---: |
-| x86 | 6144 | 12288 | 49152 | 393216 |
-| Other | 6144 | 24576 | 49152 | 393216 |
+| Default | 4 workers | 8 workers | 16 workers | 32 workers | 48 workers | 64 workers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86 | 6144 | 12288 | 49152 | 131072 | 327680 | 524288 |
+| Other | 6144 | 24576 | 49152 | 131072 | 327680 | 524288 |
 
 Smaller matrices select one worker. Other targets also select one worker
 at 450000 entries or fewer. On x86, matrices with 8192–12287 columns and
 at least 900000 entries select the 8-worker cap early. Entries count original
 sparse indices and set dense-head bits. These are coarse measured defaults;
-the larger 16/24-worker steps come from AMD measurements, while the ARM
-measurements covered requests through 8 workers.
+the larger 16/32/48/64-worker steps come from AMD/ARM large-matrix measurements.
 
-The pool's additional hard limit is `NLA_MAX_THREADS`, normally 32; override
+The pool's additional hard limit is `NLA_MAX_THREADS`, normally 64; override
 it when compiling the solver if needed. On smaller pools, each thread allocates
 roughly `8 * nrows` bytes of private row scratch for scatter-and-reduce forward
 multiplies. Once a pool uses at least `NLA_CSR_MIN_THREADS` (default 8) and
-those private row buffers would reach `NLA_CSR_MIN_ROW_BYTES` (default 24 MiB,
-roughly 200k rows/columns at 16 threads or 393k at 8 threads), the pool instead
+those private row buffers would reach `NLA_CSR_MIN_ROW_BYTES` (default 16 MiB,
+roughly 131k rows/columns at 16 threads or 262k at 8 threads), the pool instead
 builds a transposed `uint32_t` CSR copy (`~4 * nnz + 8 * nrows` bytes) so
 forward SpMV gathers disjoint rows directly without private row scratch or a
 reduction barrier, falling back to scatter automatically if allocation fails.
@@ -191,9 +191,10 @@ reduction barrier, falling back to scatter automatically if allocation fails.
 Compile with `-DNLA_USE_CSR=0` to disable this CSR copy and keep the lower
 memory footprint on large matrices (at the expense of performance), or set
 `-DNLA_CSR_MAX_BYTES=N` to cap the CSR allocation before falling back to
-scatter. Alternate gather designs could capture most of this speedup with less
-extra RAM: storing the transposed CSR in 64k-column `uint16_t` slabs halves the
-extra CSR memory, and replacing the `uint32_t` column arrays with a matching
-`uint16_t` slab CSC representation makes CSR+CSC roughly RAM-neutral relative
-to scatter. For scaling measurements, see
+scatter. Both paths cap scatter fallback at 24 workers so private row buffers
+stay bounded. Alternate gather designs could capture most of this speedup with
+less extra RAM: storing the transposed CSR in 64k-column `uint16_t` slabs
+halves the extra CSR memory, and replacing the `uint32_t` column arrays with a
+matching `uint16_t` slab CSC representation makes CSR+CSC roughly RAM-neutral
+relative to scatter. For scaling measurements, see
 [the Lanczos benchmark](../tools/README-lanczos-bench.txt).

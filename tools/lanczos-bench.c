@@ -661,7 +661,7 @@ static void bench_usage(void) {
     "  --seed N         Nonzero matrix seed (default 1).\n"
     "  --output FILE    Write per-solve TSV; refuses to overwrite a file.\n"
     "  --verbose        Also print the solver's iteration diagnostics.\n"
-    "Build thread cap: %u (production policy normally selects at most 24).\n",
+    "Build thread cap: %u (production policy normally selects at most 64).\n",
     (unsigned int)NLA_MAX_THREADS);
 }
 

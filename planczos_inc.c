@@ -24,8 +24,8 @@
 /* Sparse gathers/scatters soon become bandwidth limited.  Bound the initial
  * pool and its per-worker row storage independently of the sieve threads. */
 #ifndef NLA_MAX_THREADS
-/* Allocation limit; the measured size policy selects at most 24 workers. */
-#define NLA_MAX_THREADS 32U
+/* Allocation limit; the measured size policy selects at most 64 workers. */
+#define NLA_MAX_THREADS 64U
 #endif
 #if NLA_MAX_THREADS < 1
 #error "NLA_MAX_THREADS must be positive"
@@ -42,7 +42,7 @@
 #define NLA_CSR_MIN_THREADS 8U
 #endif
 #ifndef NLA_CSR_MIN_ROW_BYTES
-#define NLA_CSR_MIN_ROW_BYTES (UINT64_C(24) * 1024U * 1024U)
+#define NLA_CSR_MIN_ROW_BYTES (UINT64_C(16) * 1024U * 1024U)
 #endif
 #ifndef NLA_CSR_MAX_BYTES
 #define NLA_CSR_MAX_BYTES UINT64_C(0)
@@ -422,8 +422,12 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
     uint64_t bytes_per_row = (uint64_t)nthreads * (uint64_t)sizeof(uint64_t);
     uint64_t min_rows = (NLA_CSR_MIN_ROW_BYTES + bytes_per_row - 1U) /
                         bytes_per_row;
-    if ((uint64_t)row_count >= min_rows)
-      (void)nla_pool_build_csr(pool, matrix);
+    if ((uint64_t)row_count >= min_rows && !nla_pool_build_csr(pool, matrix) &&
+        nthreads > 24U) {
+      /* Scatter + reduce becomes bandwidth- and memory-bound past 24 threads. */
+      nthreads = 24U;
+      pool->nthreads = nthreads;
+    }
   }
 #endif
 

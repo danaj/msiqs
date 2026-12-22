@@ -82,13 +82,13 @@ The harness includes lanczos.c to observe actual thread count and execute its
 unchanged private recurrence. Its small setup/retry wrapper mirrors the public
 entry point. No production sources, algorithms, or pool policies are changed.
 By default the harness applies the production size/entry-count policy, which
-selects at most 24 workers. --force-threads bypasses that policy and selects
+selects at most 64 workers. --force-threads bypasses that policy and selects
 unpacked format for parallel solves, including matrices below the serial
 packing cutoff. Serial solves use the architecture's normal packing cutoff:
 zero on x86 and 18432 columns otherwise, overrideable at compilation with
 -DNLA_PACK_MAX_COLS=N. Small matrices also avoid conversion overhead.
 The harness defaults NLA_MAX_THREADS to 256 so --force-threads can explore
-higher counts; the production pool's configurable hard limit remains 32.
+higher counts; the production pool's configurable hard limit remains 64.
 Override the harness cap at compilation with -DNLA_MAX_THREADS=N if desired.
 Out-of-range requests are rejected. Actual pool size is recorded. A request
 limited to one worker is marked serial, and a lower parallel count is marked
@@ -101,9 +101,9 @@ For a reliable choice, use several seeds/densities on the target hardware,
 with no competing work. On smaller pools, each solver worker allocates a
 private row buffer (at the default size, roughly 1.4 MiB per worker in
 addition to shared matrix/solver storage). Once a pool uses at least 8 threads
-and those private row buffers would reach 24 MiB (e.g., --force-threads at 18+
-threads on the default size, or larger matrices), the solver instead builds a
-transposed uint32_t CSR copy (~4 * nnz + 8 * rows bytes) unless disabled with
+and those private row buffers would reach 16 MiB (e.g., 12+ threads on the
+default size, or larger matrices), the solver instead builds a transposed
+uint32_t CSR copy (~4 * nnz + 8 * rows bytes) unless disabled with
 -DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
 NUMA placement can strongly change results. The tool does not pin threads. The
 reported speedup uses the serial median, which can use a different format;

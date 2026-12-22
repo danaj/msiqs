@@ -1340,8 +1340,8 @@ static uint64_t nla_input_entries(unsigned long ncols,
   return total;
 }
 
-/* Full-solve wall-time defaults from ARM and 48-core AMD measurements.
- * The 16/24-worker tail is shared; ARM measurements covered budgets to 8.
+/* Full-solve wall-time defaults from ARM (up to 64 cores) and 48-core AMD
+ * measurements.  The 16/32/48/64-worker tail is shared.
  * These are coarse crossovers, independent of the serial packing cutoff. */
 static uint32_t nla_max_threads_for_size(unsigned long ncols, uint64_t entries,
                                           uint32_t requested) {
@@ -1352,8 +1352,12 @@ static uint32_t nla_max_threads_for_size(unsigned long ncols, uint64_t entries,
   if (entries <= UINT64_C(450000))
     return 1U;
 #endif
-  if (ncols >= 393216UL)
-    cap = 24U;
+  if      (ncols >= 524288UL)
+    cap = 64U;
+  else if (ncols >= 327680UL)
+    cap = 48U;
+  else if (ncols >= 131072UL)
+    cap = 32U;
   else if (ncols >= 49152UL)
     cap = 16U;
 #if NLA_X86_DEFAULTS
@@ -1365,6 +1369,10 @@ static uint32_t nla_max_threads_for_size(unsigned long ncols, uint64_t entries,
     cap = 8U;
   else
     cap = 4U;
+#if !NLA_USE_CSR
+  if (cap > 24U)
+    cap = 24U;
+#endif
   if (cap > NLA_MAX_THREADS)
     cap = NLA_MAX_THREADS;
   return requested < cap ? requested : cap;

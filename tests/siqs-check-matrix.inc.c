@@ -188,13 +188,16 @@ static void matrix_thread_policy(void) {
 #endif
     {49151UL, UINT64_C(600000), 8U},
     {49152UL, UINT64_C(600000), 16U},
-    {393215UL, UINT64_C(600000), 16U},
-    {393216UL, UINT64_C(600000), 24U},
-    {524288UL, UINT64_C(600000), 24U},
-    {UINT32_MAX, UINT64_MAX, 24U}
+    {131071UL, UINT64_C(600000), 16U},
+    {131072UL, UINT64_C(600000), 32U},
+    {327679UL, UINT64_C(600000), 32U},
+    {327680UL, UINT64_C(600000), 48U},
+    {524287UL, UINT64_C(600000), 48U},
+    {524288UL, UINT64_C(600000), 64U},
+    {UINT32_MAX, UINT64_MAX, 64U}
   };
   static const uint32_t budgets[] = {0U, 1U, 2U, 3U, 4U, 8U, 16U, 24U,
-                                      32U, UINT32_MAX};
+                                      32U, 48U, 64U, UINT32_MAX};
   uint32_t dense0[] = {37U, 99U, UINT32_C(0x80000001), UINT32_C(0xffffffe3)};
   uint32_t dense1[] = {UINT32_MAX, UINT32_MAX};
   la_col_t cols[2];
@@ -205,6 +208,9 @@ static void matrix_thread_policy(void) {
       uint32_t expected = cases[i].cap;
       if (budgets[j] == 0U) expected = 1U;
       else if (expected > budgets[j]) expected = budgets[j];
+#if !NLA_USE_CSR
+      if (expected > 24U) expected = 24U;
+#endif
       if (expected > NLA_MAX_THREADS) expected = NLA_MAX_THREADS;
       CHECK(nla_max_threads_for_size(cases[i].columns, cases[i].entries,
                                     budgets[j]) == expected);
