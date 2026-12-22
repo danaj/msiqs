@@ -20,54 +20,53 @@ Example full-size run using the production thread policy:
 To measure forced worker counts beyond the policy's selected limits:
   ./bench-lanczos --force-threads --max-threads 64 --repeat 3 --output lanczos-forced.tsv
 
+To run exact thread counts on a realistic preset (no serial solve required):
+  ./bench-lanczos --preset rsa120 --threads 8,16 --repeat 3
+
 Quick functional/small scaling check:
   ./bench-lanczos --rows 33000 --max-threads 8 --output lanczos-small.tsv
 
-Sweep: 1, 2, 4, 8, ... up to the maximum, including the exact maximum if not
-a power of two (e.g. --max-threads 10 includes 10). Counts include the caller,
-as in the production solver. The first solve is serial. Repeated sweeps
-alternate ascending/descending order; the summary gives median, min/max,
-median CPU, and wall speedup against the serial median. TSV records every
-solve and is flushed after each result. Existing output files are not replaced.
+Thread selection: --max-threads N sweeps 1, 2, 4, 8, ... up to N (including
+the exact maximum if not a power of two). Alternatively, --threads LIST runs
+exact comma-separated thread counts (e.g. --threads 16 or --threads 8,16);
+it cannot be combined with --max-threads. Counts include the caller, as in
+the production solver. Repeated sweeps alternate ascending/descending order;
+the summary gives median, min/max, median CPU, and wall speedup against the
+serial median (or "-" if 1 thread was not run). TSV records every solve and
+is flushed after each result. Existing output files are not replaced.
 --verbose adds the solver's iteration diagnostics. --help lists all options.
 
-The tool defaults to 183590 rows and 183654 columns: the reduced RSA-110
-dimensions recorded in misc/siqs-timing-info.txt. Generator v2 uses a broad
-frequent head and approximately inverse-row tail incidence. Its rounded head
-probabilities follow the captured d70/d80/RSA100 row profiles: 50% for rows 0..3,
-30% for 4..15, 15% for 16..31, 13% for 32..63, 12% for 64..111, 10% for 112..191,
-and 6% thereafter. The default head is min(256, rows/4). This gives materially
-occupied rows beyond the first 48 deferred rows, so the packed dense group
-represents useful work. The old head64 generator left mostly sparse rows
-there and understated packing's benefit.
+The tool defaults to 183590 rows and 183654 columns (with --weight fitted to
+--rows automatically when omitted). Named presets (--preset rsa100, rsa110,
+rsa120, rsa130, rsa140, rsa150) select observed reduced-matrix dimensions and
+mean entries/column; explicit --rows, --weight, or --head override a preset.
 
-Each column has one shared, right-skewed intensity: approximately
-3/8 + (5/2)*U*V for independent uniform U,V. It scales both the tail target
-and head probabilities; the first four head rows retain 50% incidence. Thus
-heavy columns tend to have denser heads too. The tail mean is approximately
---weight (default 50), with possible targets from roughly 3/8 to 23/8 of it,
-rounded and bounded below by two. Default columns average about 80 entries,
-with a broader weight distribution than the old 50+/-16 tail. The head profile,
-weight spread and correlations approximate the captured matrices; these are
-generated workloads, not actual relations or exact rank-structure models.
+Generator v3 models real SIQS 2LP and 3LP reduced matrices observed in the
+captured RSA-100..140 matrices:
+  - Ultra-dense head rows 0..47 tapering from 50% down to the plateau level.
+  - A flat A-factor prime plateau on rows 48..head-1, with default width
+    ~1.7*sqrt(rows) (~500 at RSA-100, ~1050 at RSA-120, ~1300 at RSA-130,
+    ~1550 at RSA-140) and mod-2 parity saturation p(m) = 0.5*(1 - exp(-l*m))
+    holding roughly 40-55% of all nonzeros.
+  - A 1/r logarithmic-bucket sparse tail on rows head..rows-1 (with 1/16
+    uniform hits and two deterministic coverage hits per column so every tail
+    row has degree >= 2).
+  - Column-weight skew blending 2LP (SD/mean ~0.57 at weight <= 100) into
+    heavy-tailed 3LP cycle lengths (SD/mean ~1.15 at weight >= 250).
 
-Tail hits choose logarithmic row buckets, with one eighth uniform sampling.
-Two distinct coverage hits per column ensure each tail row occurs at least
-twice. Entries are distinct within each column and stored in exact-size
-allocations; columns are ordered as after production's reduction. Matrix
-dimensions remain rows+64 columns, and no dependencies are planted. All
-sampling uses integer arithmetic and is deterministic for a given seed.
---weight changes tail density, --head overrides the frequent-head size, and
---seed generates another matrix. For example, compare --weight 35, 50, 70 to
-test density sensitivity. The requested mean must fit the tail; sampled
-targets are capped at the tail size for small or unusually dense matrices.
-Generation is not timed.
+--weight specifies the target mean total entries per column; when omitted
+without a preset, it is piecewise-linearly fitted from --rows against captured
+2LP/3LP matrices (40 at 10k, 58 at 33k, 74 at 83k, 210 at 155k, 372 at 377k,
+520 at 627k, 800 at 791k, 870 at 1.44M). --head overrides the head+plateau
+width, and --seed generates another matrix. Columns are generated in parallel
+using independent per-column SplitMix64 streams and sorted identically to
+la_reduce_matrix, so output is deterministic for a given seed regardless of
+generation thread count. Generation is not timed.
 
-The log identifies generator v2 and reports the column-weight range/standard
-deviation and actual ranked incidence in rows 0..47 and 48..111. The latter
-64-row band contributes about 7.8 entries/column by default, compared with
-6.6, 13.3, 7.3 in the three captures. Synthetic results remain a useful size
-sweep; --matrix supplies exact real workloads for checking conclusions.
+The log identifies generator v3 and reports generation time, column-weight
+range and SD/mean, and ranked incidence in rows 0..47, 48..111, and 48..head-1.
+Synthetic results track real solver wall times closely across 2LP and 3LP
+sizes; --matrix supplies exact real workloads for checking conclusions.
 
 Timed work includes the normal matrix conversion, pool creation, complete
 block-Lanczos iteration, dependency extraction/verification inside the solver,
@@ -116,8 +115,9 @@ Exact reduced matrices
 Use --matrix FILE to benchmark actual reduced columns without generation:
   ./bench-lanczos --matrix /private/tmp/d80-s1.matrix --max-threads 8 --repeat 3 --output real-matrix.tsv
 
---matrix rejects explicit --rows, --weight, --head, and --seed. Existing
---max-threads, --force-threads, --repeat, --output, and --verbose options remain available.
+--matrix rejects explicit --preset, --rows, --weight, --head, and --seed.
+Existing --max-threads, --threads, --force-threads, --repeat, --output, and
+--verbose options remain available.
 The stored row and column counts are used exactly, including empty rows and
 column counts that differ from rows + 64. Columns retain their supplied order,
 weights, original identifiers, and repeated indices. The solver still uses
@@ -134,6 +134,5 @@ SIQS work is performed by this benchmark.
 
 Loading and hashing happen before solver timers. The log records the path,
 exact dimensions, entry count, and FNV-1a 64-bit hash of every input byte.
-TSV tail_weight, head, and seed are zero for --matrix inputs because these
-synthetic-generation parameters do not apply. The TSV columns are unchanged.
-The default synthetic generator and its options retain their existing behavior.
+TSV target_weight, head, and seed are zero for --matrix inputs because these
+synthetic-generation parameters do not apply.
