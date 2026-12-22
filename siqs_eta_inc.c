@@ -42,9 +42,9 @@ static const struct {
   { "3lp_q12_safety_bridge", 3, 300, 310, 300, 15.565211, .101868 },
   { "3lp_high_q12_interval_rise", 3, 311, 330, 311, 17.851609, .041218 },
   { "3lp_high_q12_interval_bridge", 3, 331, 360, 331, 19.520300, .076022 },
-  { "3lp_high_q12_interval_finish", 3, 361, 400, 361, 23.436704, .060158 },
-  { "3lp_q12_high_level", 3, 401, 430, 430, 27.161420, .047243 },
-  { "3lp_q13_vhigh", 3, 431, 512, 463, 28.382285, .036996 },
+  { "3lp_high_q12_interval_finish", 3, 361, 400, 364, 24.226783, .050787 },
+  { "3lp_q12_high_level", 3, 401, 430, 430, 27.519448, .047243 },
+  { "3lp_q13_vhigh", 3, 431, 512, 430, 27.519448, .036996 },
 };
 
 static double siqs_eta_history_ratio(unsigned mode, unsigned bits,

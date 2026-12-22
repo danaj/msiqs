@@ -112,9 +112,9 @@ ETA_HISTORY = {
     '3lp_q12_safety_bridge': (3, 300, 310, 300, 310, 15.565211, .101868, 11),
     '3lp_high_q12_interval_rise': (3, 311, 330, 311, 330, 17.851609, .041218, 20),
     '3lp_high_q12_interval_bridge': (3, 331, 360, 331, 342, 19.520300, .076022, 12),
-    '3lp_high_q12_interval_finish': (3, 361, 400, 361, 397, 23.436704, .060158, 8),
-    '3lp_q12_high_level': (3, 401, 430, 430, 430, 27.161420, .047243, 1),
-    '3lp_q13_vhigh': (3, 431, 512, 463, 463, 28.382285, .036996, 1),
+    '3lp_high_q12_interval_finish': (3, 361, 400, 364, 397, 24.226783, .050787, 2),
+    '3lp_q12_high_level': (3, 401, 430, 430, 430, 27.519448, .047243, 1),
+    '3lp_q13_vhigh': (3, 431, 512, 430, 430, 27.519448, .036996, 1),
 }
 # Use the original fits for both generations of these policy bands.
 ETA_HISTORY_BAND_ALIASES = {
