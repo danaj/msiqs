@@ -54,13 +54,13 @@ typedef struct {
 } bench_preset_t;
 
 /* Observed reduced-matrix dimensions and mean total entries/column from real
- * SIQS captures (rsa100/120/130/140) and 3LP runs (rsa110, rsa150). */
+ * SIQS captures (rsa100..rsa140) and a 3LP rsa150 run. */
 static const bench_preset_t bench_presets[] = {
-  { "rsa100",   83406U,  74U },
-  { "rsa110",  155000U, 210U },
-  { "rsa120",  376598U, 372U },
-  { "rsa130",  626920U, 520U },
-  { "rsa140",  790652U, 800U },
+  { "rsa100",   81930U,  72U },
+  { "rsa110",  154629U, 306U },
+  { "rsa120",  376283U, 360U },
+  { "rsa130",  678868U, 502U },
+  { "rsa140", 1090491U, 661U },
   { "rsa150", 1440000U, 870U }
 };
 
@@ -114,10 +114,10 @@ static unsigned int bench_log2(uint32_t value) {
  * (RSA-110 through RSA-150) SIQS reduced matrices. */
 static uint32_t bench_default_weight(uint32_t rows) {
   static const uint32_t anchor_rows[] = {
-    10000U, 33000U, 83406U, 155000U, 376598U, 626920U, 790652U, 1440000U
+    10000U, 33000U, 81930U, 154629U, 376283U, 678868U, 1090491U, 1440000U
   };
   static const double anchor_weight[] = {
-    40.0,   58.0,   74.0,   210.0,   372.0,   520.0,   800.0,   870.0
+    40.0,   58.0,   72.0,   306.0,   360.0,   502.0,   661.0,   870.0
   };
   const size_t n = sizeof(anchor_rows) / sizeof(anchor_rows[0]);
   double w;
@@ -148,7 +148,7 @@ static uint32_t bench_default_weight(uint32_t rows) {
 }
 
 /* Default dense head + SIQS A-factor plateau width (~1.7 * sqrt(rows),
- * matching the measured ~500/1050/1300/1550 cliffs on RSA-100..140). */
+ * matching the measured ~488/678/1025/1362/1736 cliffs on RSA-100..140). */
 static uint32_t bench_default_head(uint32_t rows) {
   uint32_t limit = rows / 4U;
   uint32_t h = (uint32_t)(1.7 * sqrt((double)rows) + 0.5);
@@ -349,7 +349,7 @@ static la_col_t *bench_matrix(uint32_t rows, uint32_t count, uint32_t weight,
   uint32_t min_weight = UINT32_MAX, max_weight = 0;
   uint64_t post_entries = 0, dense_entries = 0, plateau_entries = 0;
   double weight_squares = 0.0;
-  double mult_sample[1024];
+  double mult_sample[4096];
   double head_budget, raw_head48, actual_head48, actual_plat, tail_target;
   double t0 = bench_wall();
   uint32_t row, t;
@@ -368,18 +368,21 @@ static la_col_t *bench_matrix(uint32_t rows, uint32_t count, uint32_t weight,
               weight >= 250U ? 1.0 :
               (double)(weight - 100U) / 150.0;
 
-  /* Calibrate head48_scale, plat_lambda, and tail_coeff on 1024 deterministic
+  /* Calibrate head48_scale, plat_lambda, and tail_coeff on 4096 deterministic
    * multiplier samples so actual mean entries/col matches --weight closely. */
   {
     uint64_t cal_rng = UINT64_C(0x243f6a8885a308d3) ^ (uint64_t)seed;
     unsigned int s;
-    for (s = 0; s < 1024U; s++)
+    for (s = 0; s < 4096U; s++)
       mult_sample[s] = bench_col_multiplier(&cal_rng, cfg.alpha);
   }
 
   head_budget = 0.0;
   if (head > 0U && weight > 4U) {
-    head_budget = 0.55 * (double)weight;
+    /* 2LP (~72/col) places ~62% of entries in [0..head); 3LP (~306..661/col)
+     * places ~48% in [0..head), matching multi-slab dense packing shares. */
+    double head_frac = 0.62 - 0.14 * cfg.alpha;
+    head_budget = head_frac * (double)weight;
     if (head_budget > 0.21 * (double)head + 10.0)
       head_budget = 0.21 * (double)head + 10.0;
     if (head_budget > 0.45 * (double)head)
@@ -391,20 +394,20 @@ static la_col_t *bench_matrix(uint32_t rows, uint32_t count, uint32_t weight,
   raw_head48 = 0.0;
   for (row = 0; row < cfg.head48; row++) {
     unsigned int s;
-    for (s = 0; s < 1024U; s++)
+    for (s = 0; s < 4096U; s++)
       raw_head48 += bench_head48_prob(row, mult_sample[s], 1.0);
   }
-  raw_head48 /= 1024.0;
+  raw_head48 /= 4096.0;
   cfg.head48_scale = (raw_head48 > 0.0 && head_budget < raw_head48)
                        ? head_budget / raw_head48 : 1.0;
 
   actual_head48 = 0.0;
   for (row = 0; row < cfg.head48; row++) {
     unsigned int s;
-    for (s = 0; s < 1024U; s++)
+    for (s = 0; s < 4096U; s++)
       actual_head48 += bench_head48_prob(row, mult_sample[s], cfg.head48_scale);
   }
-  actual_head48 /= 1024.0;
+  actual_head48 /= 4096.0;
 
   actual_plat = 0.0;
   if (cfg.plat_span > 0U && head_budget > actual_head48) {
@@ -416,15 +419,15 @@ static la_col_t *bench_matrix(uint32_t rows, uint32_t count, uint32_t weight,
       double mid = 0.5 * (lo + hi);
       double occ = 0.0;
       unsigned int s;
-      for (s = 0; s < 1024U; s++)
+      for (s = 0; s < 4096U; s++)
         occ += 0.5 * (1.0 - exp(-mid * mult_sample[s]));
-      occ /= 1024.0;
+      occ /= 4096.0;
       if (occ < target_occ) lo = mid; else hi = mid;
     }
     cfg.plat_lambda = 0.5 * (lo + hi);
-    for (iter = 0; iter < 1024; iter++)
+    for (iter = 0; iter < 4096; iter++)
       actual_plat += 0.5 * (1.0 - exp(-cfg.plat_lambda * mult_sample[iter]));
-    actual_plat = (actual_plat / 1024.0) * (double)cfg.plat_span;
+    actual_plat = (actual_plat / 4096.0) * (double)cfg.plat_span;
   }
 
   tail_target = (double)weight - actual_head48 - actual_plat;
@@ -437,13 +440,13 @@ static la_col_t *bench_matrix(uint32_t rows, uint32_t count, uint32_t weight,
       double mid = 0.5 * (lo + hi);
       double mean_t = 0.0;
       unsigned int s;
-      for (s = 0; s < 1024U; s++) {
+      for (s = 0; s < 4096U; s++) {
         double v = mid * mult_sample[s];
         if (v < 2.0) v = 2.0;
         else if (v > (double)cfg.tail) v = (double)cfg.tail;
         mean_t += v;
       }
-      mean_t /= 1024.0;
+      mean_t /= 4096.0;
       if (mean_t < tail_target) lo = mid; else hi = mid;
     }
     cfg.tail_coeff = 0.5 * (lo + hi);

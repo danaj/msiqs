@@ -93,11 +93,11 @@ def collection_eta(samples, remaining, window=300, model='quadratic', horizon=No
     return result
 
 
-# Originals per target relation, fitted to first crossings in the December 2
-# journal corpus with one observation per modulus and policy. Each row gives
-# the declared band, observed bit range, ratio at the first observed bit,
-# slope per bit, and number of distinct moduli. The two singleton default
-# 3-LP bands borrow a slope from the adjacent default bands.
+# Originals per target relation, fitted to first crossings in the journal
+# corpus with one observation per modulus and policy. Each row gives the
+# declared band, observed bit range, ratio at the first observed bit, slope
+# per bit, and number of distinct moduli. The singleton default 3-LP band
+# borrows a slope from the adjacent default bands.
 ETA_HISTORY = {
     'one_lp_q9_upper_ramp': (1, 198, 218, 199, 218, 4.065466, .003325, 20),
     'one_lp_k48_q10_geometry_ramp': (1, 219, 236, 219, 236, 4.818518, -.000514, 18),
@@ -114,7 +114,7 @@ ETA_HISTORY = {
     '3lp_high_q12_interval_bridge': (3, 331, 360, 331, 342, 19.520300, .076022, 12),
     '3lp_high_q12_interval_finish': (3, 361, 400, 364, 397, 24.226783, .050787, 2),
     '3lp_q12_high_level': (3, 401, 430, 430, 430, 27.519448, .047243, 1),
-    '3lp_q13_vhigh': (3, 431, 512, 430, 430, 27.519448, .036996, 1),
+    '3lp_q13_vhigh': (3, 431, 512, 430, 463, 27.519448, .034793, 2),
 }
 # Use the original fits for both generations of these policy bands.
 ETA_HISTORY_BAND_ALIASES = {

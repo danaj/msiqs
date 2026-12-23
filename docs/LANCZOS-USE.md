@@ -189,17 +189,20 @@ roughly `8 * nrows` bytes of private row scratch for scatter-and-reduce forward
 multiplies. Once a pool uses at least `NLA_CSR_MIN_THREADS` (default 8) and
 those private row buffers would reach `NLA_CSR_MIN_ROW_BYTES` (default 16 MiB,
 roughly 131k rows/columns at 16 threads or 262k at 8 threads), the pool instead
-builds a transposed `uint32_t` CSR copy (`~4 * nnz + 8 * nrows` bytes) so
-forward SpMV gathers disjoint rows directly without private row scratch or a
-reduction barrier, falling back to scatter automatically if allocation fails.
+builds a transposed CSR copy so forward SpMV gathers disjoint rows directly
+without private row scratch or a reduction barrier, falling back to scatter
+automatically if allocation fails.
 
-Compile with `-DNLA_USE_CSR=0` to disable this CSR copy and keep the lower
-memory footprint on large matrices (at the expense of performance), or set
+For large unpacked matrices (`sparse_rows > 65535`), the solver automatically
+uses 65535-row `uint16_t` slab CSC when average sparse entries per `(slab,
+column)` reach `NLA_U16_CSC_MIN_AVG` (default 4), and builds a hybrid CSR copy
+putting high-degree rows (`degree >= NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs`,
+default 16 entries per 65535-column slab) into `uint16_t` column slabs while
+keeping low-degree sparse tail rows in `uint32_t` CSR. Both keep active vector
+slices at 512 KiB (L2-resident) while cutting sparse CSR+CSC memory by ~40%
+(roughly RAM-neutral or smaller than scatter-only `uint32_t` CSC). Compile with
+`-DNLA_USE_U16_SLABS=0` to keep plain `uint32_t` CSC/CSR, `-DNLA_USE_CSR=0` to
+disable the CSR copy (scatter fallback is capped at 24 workers), or
 `-DNLA_CSR_MAX_BYTES=N` to cap the CSR allocation before falling back to
-scatter. Both paths cap scatter fallback at 24 workers so private row buffers
-stay bounded. Alternate gather designs could capture most of this speedup with
-less extra RAM: storing the transposed CSR in 64k-column `uint16_t` slabs
-halves the extra CSR memory, and replacing the `uint32_t` column arrays with a
-matching `uint16_t` slab CSC representation makes CSR+CSC roughly RAM-neutral
-relative to scatter. For scaling measurements, see
+scatter. For scaling measurements, see
 [the Lanczos benchmark](../tools/README-lanczos-bench.txt).

@@ -45,9 +45,10 @@ Generator v3 models real SIQS 2LP and 3LP reduced matrices observed in the
 captured RSA-100..140 matrices:
   - Ultra-dense head rows 0..47 tapering from 50% down to the plateau level.
   - A flat A-factor prime plateau on rows 48..head-1, with default width
-    ~1.7*sqrt(rows) (~500 at RSA-100, ~1050 at RSA-120, ~1300 at RSA-130,
-    ~1550 at RSA-140) and mod-2 parity saturation p(m) = 0.5*(1 - exp(-l*m))
-    holding roughly 40-55% of all nonzeros.
+    ~1.7*sqrt(rows) (~487 at RSA-100, ~668 at RSA-110, ~1043 at RSA-120,
+    ~1401 at RSA-130, ~1775 at RSA-140) and mod-2 parity saturation
+    p(m) = 0.5*(1 - exp(-l*m)), placing ~62% of entries in [0..head) for 2LP
+    and ~48% for 3LP so multi-slab dense packing ratios match real solves.
   - A 1/r logarithmic-bucket sparse tail on rows head..rows-1 (with 1/16
     uniform hits and two deterministic coverage hits per column so every tail
     row has degree >= 2).
@@ -56,8 +57,8 @@ captured RSA-100..140 matrices:
 
 --weight specifies the target mean total entries per column; when omitted
 without a preset, it is piecewise-linearly fitted from --rows against captured
-2LP/3LP matrices (40 at 10k, 58 at 33k, 74 at 83k, 210 at 155k, 372 at 377k,
-520 at 627k, 800 at 791k, 870 at 1.44M). --head overrides the head+plateau
+2LP/3LP matrices (40 at 10k, 58 at 33k, 72 at 82k, 306 at 155k, 360 at 376k,
+502 at 679k, 661 at 1.09M, 870 at 1.44M). --head overrides the head+plateau
 width, and --seed generates another matrix. Columns are generated in parallel
 using independent per-column SplitMix64 streams and sorted identically to
 la_reduce_matrix, so output is deterministic for a given seed regardless of
@@ -102,9 +103,10 @@ with no competing work. On smaller pools, each solver worker allocates a
 private row buffer (at the default size, roughly 1.4 MiB per worker in
 addition to shared matrix/solver storage). Once a pool uses at least 8 threads
 and those private row buffers would reach 16 MiB (e.g., 12+ threads on the
-default size, or larger matrices), the solver instead builds a transposed
-uint32_t CSR copy (~4 * nnz + 8 * rows bytes) unless disabled with
--DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
+default size, or larger matrices), the solver instead builds a transposed CSR
+copy (using 65535-entry uint16_t slab CSC and hybrid uint16_t/uint32_t CSR on
+large matrices unless disabled with -DNLA_USE_U16_SLABS=0) unless CSR is
+disabled with -DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
 NUMA placement can strongly change results. The tool does not pin threads. The
 reported speedup uses the serial median, which can use a different format;
 absolute wall times are the primary comparison for choosing the fastest solve.

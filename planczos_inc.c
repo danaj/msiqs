@@ -47,6 +47,12 @@
 #ifndef NLA_CSR_MAX_BYTES
 #define NLA_CSR_MAX_BYTES UINT64_C(0)
 #endif
+/* Hybrid CSR: rows with degree >= NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs
+ * use 65535-column u16 slabs (512 KiB L2-resident input slice); lower-degree
+ * sparse tail rows stay in u32 CSR to avoid scanning empty slabs. */
+#ifndef NLA_U16_CSR_MIN_SLAB_ENTRIES
+#define NLA_U16_CSR_MIN_SLAB_ENTRIES 16U
+#endif
 
 typedef enum {
   NLA_JOB_FORWARD, NLA_JOB_REDUCE, NLA_JOB_TRANSPOSE,
@@ -58,8 +64,11 @@ typedef struct {
   pthread_t thread;
   unsigned long col_begin, col_end;
   unsigned long row_begin, row_end;
+  unsigned long csr_u16_r0, csr_u16_r1;
   unsigned long csr_row_begin, csr_row_end;
   unsigned long vector_begin, vector_end;
+  size_t *csc_slab_off;
+  size_t *csr_u16_off;
   uint64_t *rows;
   uint64_t *dense_product;
   uint64_t bins[8U * 256U];
@@ -70,6 +79,13 @@ struct nla_pool_t {
   const nla_matrix_t *matrix;
   nla_worker_t *workers;
   uint64_t *dense_products;
+  size_t *csc_worker_off;
+  int has_csr;
+  unsigned long csr_nslabs;
+  unsigned long csr_split_row;
+  uint16_t *csr_u16_counts;
+  uint16_t *csr_u16_cols;
+  size_t *csr_u16_worker_off;
   size_t *csr_off;
   uint32_t *csr_cols;
   uint32_t nthreads, created, pending;
@@ -93,10 +109,10 @@ static void nla_pool_execute(nla_worker_t *worker) {
     case NLA_JOB_FORWARD: {
       const uint64_t *RESTRICT input = pool->left;
       if (matrix->dense_bits != NULL) {
-        unsigned long dbegin = (pool->csr_cols != NULL) ? worker->vector_begin
-                                                        : worker->col_begin;
-        unsigned long dend = (pool->csr_cols != NULL) ? worker->vector_end
-                                                      : worker->col_end;
+        unsigned long dbegin = pool->has_csr ? worker->vector_begin
+                                             : worker->col_begin;
+        unsigned long dend = pool->has_csr ? worker->vector_end
+                                           : worker->col_end;
         unsigned long dlen = dend - dbegin;
         unsigned int slab;
         if (dlen != 0) {
@@ -110,21 +126,81 @@ static void nla_pool_execute(nla_worker_t *worker) {
           memset(worker->dense_product, 0,
                  (size_t)matrix->dense_slabs * 64U * sizeof(uint64_t));
         }
-        if (pool->csr_cols != NULL) {
-          const size_t *RESTRICT csr_off = pool->csr_off;
-          const uint32_t *RESTRICT csr_cols = pool->csr_cols;
+        if (pool->has_csr) {
           uint64_t *RESTRICT output = pool->output;
-          unsigned long row;
-          for (row = worker->csr_row_begin; row < worker->csr_row_end; row++) {
-            size_t pos = csr_off[row], end = csr_off[row + 1U];
-            uint64_t value = 0;
-            for (; end - pos >= 4U; pos += 4U) {
-              value ^= input[csr_cols[pos]] ^ input[csr_cols[pos + 1U]] ^
-                       input[csr_cols[pos + 2U]] ^ input[csr_cols[pos + 3U]];
+          unsigned long r0 = worker->csr_u16_r0, r1 = worker->csr_u16_r1;
+          unsigned long nr = r1 - r0;
+          if (nr != 0) {
+            unsigned long s, r;
+            unsigned long split = pool->csr_split_row;
+            memset(output + r0, 0, (size_t)nr * sizeof(*output));
+            for (s = 0; s < pool->csr_nslabs; s++) {
+              const uint64_t *RESTRICT in_s =
+                  input + (size_t)s * NLA_U16_SLAB_SIZE;
+              const uint16_t *RESTRICT cnt =
+                  pool->csr_u16_counts + (size_t)s * (size_t)split + r0;
+              const uint16_t *RESTRICT p =
+                  pool->csr_u16_cols + worker->csr_u16_off[s];
+              for (r = 0; r < nr; r++) {
+                uint32_t w = cnt[r];
+                if (w != 0) {
+                  uint64_t value = 0;
+                  const uint16_t *RESTRICT end = p + w;
+                  for (; (size_t)(end - p) >= 4U; p += 4U) {
+                    value ^= in_s[p[0]] ^ in_s[p[1]] ^
+                             in_s[p[2]] ^ in_s[p[3]];
+                  }
+                  for (; p < end; p++)
+                    value ^= in_s[*p];
+                  output[r0 + r] ^= value;
+                }
+              }
             }
-            for (; pos < end; pos++)
-              value ^= input[csr_cols[pos]];
-            output[row] = value;
+          }
+          if (worker->csr_row_begin < worker->csr_row_end) {
+            const size_t *RESTRICT csr_off = pool->csr_off;
+            const uint32_t *RESTRICT csr_cols = pool->csr_cols;
+            unsigned long split = pool->csr_split_row;
+            unsigned long row;
+            for (row = worker->csr_row_begin; row < worker->csr_row_end; row++) {
+              size_t idx = (size_t)(row - split);
+              size_t pos = csr_off[idx], end = csr_off[idx + 1U];
+              uint64_t value = 0;
+              for (; end - pos >= 4U; pos += 4U) {
+                value ^= input[csr_cols[pos]] ^ input[csr_cols[pos + 1U]] ^
+                         input[csr_cols[pos + 2U]] ^ input[csr_cols[pos + 3U]];
+              }
+              for (; pos < end; pos++)
+                value ^= input[csr_cols[pos]];
+              output[row] = value;
+            }
+          }
+        } else if (matrix->csc_rows != NULL) {
+          uint64_t *RESTRICT rows = worker->rows;
+          unsigned long cb = worker->col_begin, wc = worker->col_end - cb;
+          unsigned long sl;
+          memset(rows, 0, (size_t)matrix->sparse_rows * sizeof(*rows));
+          for (sl = 0; sl < matrix->csc_nslabs; sl++) {
+            uint64_t *RESTRICT out_s = rows + (size_t)sl * NLA_U16_SLAB_SIZE;
+            const uint16_t *RESTRICT cnt =
+                matrix->csc_counts + (size_t)sl * (size_t)matrix->ncols + cb;
+            const uint16_t *RESTRICT p =
+                matrix->csc_rows + worker->csc_slab_off[sl];
+            for (i = 0; i < wc; i++) {
+              uint32_t w = cnt[i];
+              if (w != 0) {
+                uint64_t value = input[cb + i];
+                const uint16_t *RESTRICT end = p + w;
+                for (; (size_t)(end - p) >= 4U; p += 4U) {
+                  out_s[p[0]] ^= value;
+                  out_s[p[1]] ^= value;
+                  out_s[p[2]] ^= value;
+                  out_s[p[3]] ^= value;
+                }
+                for (; p < end; p++)
+                  out_s[*p] ^= value;
+              }
+            }
           }
         } else {
           const la_col_t *cols = matrix->owned_cols;
@@ -185,29 +261,69 @@ static void nla_pool_execute(nla_worker_t *worker) {
       const uint64_t *RESTRICT input = pool->left;
       uint64_t *RESTRICT output = pool->output;
       if (matrix->dense_bits != NULL) {
-        const la_col_t *cols = matrix->owned_cols;
         const uint64_t *RESTRICT dense_bits = matrix->dense_bits;
         const uint64_t *RESTRICT table = pool->table;
         unsigned int slab;
-        for (column = worker->col_begin; column < worker->col_end; column++) {
-          const la_col_t *c = cols + column;
-          const uint32_t *data = c->data;
-          unsigned long weight = c->weight;
-          uint64_t value = nla_apply_small(dense_bits[column], table);
-          for (i = 0; weight - i >= 4U; i += 4U) {
-            value ^= input[data[i]] ^ input[data[i + 1U]] ^
-                     input[data[i + 2U]] ^ input[data[i + 3U]];
+        if (matrix->csc_rows != NULL) {
+          unsigned long cb = worker->col_begin, wc = worker->col_end - cb;
+          uint64_t *RESTRICT out_s = output + cb;
+          const uint64_t *RESTRICT db0 = dense_bits + cb;
+          unsigned long sl;
+          for (i = 0; i < wc; i++)
+            out_s[i] = nla_apply_small(db0[i], table);
+          for (slab = 1U; slab < matrix->dense_slabs; slab++) {
+            const uint64_t *RESTRICT slab_bits =
+                dense_bits + (size_t)slab * (size_t)matrix->ncols + cb;
+            const uint64_t *RESTRICT slab_table =
+                table + (size_t)slab * (8U * 256U);
+            for (i = 0; i < wc; i++)
+              out_s[i] ^= nla_apply_small(slab_bits[i], slab_table);
           }
-          for (; i < weight; i++)
-            value ^= input[data[i]];
-          output[column] = value;
-        }
-        for (slab = 1U; slab < matrix->dense_slabs; slab++) {
-          const uint64_t *RESTRICT slab_bits =
-              dense_bits + (size_t)slab * (size_t)matrix->ncols;
-          const uint64_t *RESTRICT slab_table = table + (size_t)slab * (8U * 256U);
-          for (column = worker->col_begin; column < worker->col_end; column++)
-            output[column] ^= nla_apply_small(slab_bits[column], slab_table);
+          for (sl = 0; sl < matrix->csc_nslabs; sl++) {
+            const uint64_t *RESTRICT in_s =
+                input + (size_t)sl * NLA_U16_SLAB_SIZE;
+            const uint16_t *RESTRICT cnt =
+                matrix->csc_counts + (size_t)sl * (size_t)matrix->ncols + cb;
+            const uint16_t *RESTRICT p =
+                matrix->csc_rows + worker->csc_slab_off[sl];
+            for (i = 0; i < wc; i++) {
+              uint32_t w = cnt[i];
+              if (w != 0) {
+                uint64_t value = 0;
+                const uint16_t *RESTRICT end = p + w;
+                for (; (size_t)(end - p) >= 4U; p += 4U) {
+                  value ^= in_s[p[0]] ^ in_s[p[1]] ^
+                           in_s[p[2]] ^ in_s[p[3]];
+                }
+                for (; p < end; p++)
+                  value ^= in_s[*p];
+                out_s[i] ^= value;
+              }
+            }
+          }
+        } else {
+          const la_col_t *cols = matrix->owned_cols;
+          for (column = worker->col_begin; column < worker->col_end; column++) {
+            const la_col_t *c = cols + column;
+            const uint32_t *data = c->data;
+            unsigned long weight = c->weight;
+            uint64_t value = nla_apply_small(dense_bits[column], table);
+            for (i = 0; weight - i >= 4U; i += 4U) {
+              value ^= input[data[i]] ^ input[data[i + 1U]] ^
+                       input[data[i + 2U]] ^ input[data[i + 3U]];
+            }
+            for (; i < weight; i++)
+              value ^= input[data[i]];
+            output[column] = value;
+          }
+          for (slab = 1U; slab < matrix->dense_slabs; slab++) {
+            const uint64_t *RESTRICT slab_bits =
+                dense_bits + (size_t)slab * (size_t)matrix->ncols;
+            const uint64_t *RESTRICT slab_table =
+                table + (size_t)slab * (8U * 256U);
+            for (column = worker->col_begin; column < worker->col_end; column++)
+              output[column] ^= nla_apply_small(slab_bits[column], slab_table);
+          }
         }
       } else {
         for (column = worker->col_begin; column < worker->col_end; column++) {
@@ -285,7 +401,11 @@ static void nla_pool_destroy(nla_pool_t *pool) {
   pthread_mutex_destroy(&pool->mutex);
   for (t = 0; t < pool->nthreads; t++)
     free(pool->workers[t].rows);
+  free(pool->csc_worker_off);
   free(pool->dense_products);
+  free(pool->csr_u16_worker_off);
+  free(pool->csr_u16_cols);
+  free(pool->csr_u16_counts);
   free(pool->csr_cols);
   free(pool->csr_off);
   free(pool->workers);
@@ -293,102 +413,341 @@ static void nla_pool_destroy(nla_pool_t *pool) {
 }
 
 #if NLA_USE_CSR
-/* Build a transposed CSR view of the sparse column-major matrix so forward
- * SpMV gathers disjoint output rows instead of scattering into private
- * per-thread row buffers.  Returns 1 on success, 0 on OOM/limits (caller
- * falls back to scatter + reduce). */
+/* Build a transposed hybrid u16/u32 CSR view of the sparse matrix so forward
+ * SpMV gathers disjoint output rows without private per-thread row buffers.
+ * High-degree rows (deg >= NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs) use
+ * 65535-column u16 slabs (512 KiB L2-resident input slice); lower-degree tail
+ * rows use u32 CSR.  Returns 1 on success, 0 on OOM/limits (caller falls back
+ * to scatter + reduce). */
 static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
-  const la_col_t *cols = matrix->owned_cols;
   unsigned long row_count = matrix->sparse_rows;
   unsigned long ncols = matrix->ncols;
-  unsigned long column, row;
-  size_t *off;
-  uint32_t *csr_cols;
-  size_t total = 0, acc = 0;
+  unsigned long csr_nslabs, split_row = 0, u32_rows;
+  unsigned long column, row, cs;
+  uint32_t *row_deg = NULL;
+  uint16_t *u16_counts = NULL, *u16_cols = NULL;
+  size_t *u16_worker_off = NULL, *u16_cursor = NULL, *rs_pos = NULL;
+  size_t *u32_off = NULL;
+  uint32_t *u32_cols = NULL;
+  size_t total = 0, u16_nnz = 0, u32_nnz = 0;
   uint64_t max_bytes = (uint64_t)(NLA_CSR_MAX_BYTES);
-  uint64_t total_cost, cumulative = 0;
   uint32_t t;
 
-  if (matrix->dense_bits == NULL || cols == NULL ||
+  if (matrix->dense_bits == NULL ||
+      (matrix->csc_rows == NULL && matrix->owned_cols == NULL) ||
       row_count == 0 || ncols == 0 ||
       (uint64_t)(ncols - 1UL) > (uint64_t)UINT32_MAX ||
-      row_count >= (size_t)-1 / sizeof(*off))
+      row_count >= (size_t)-1 / sizeof(size_t))
     return 0;
 
-  if (max_bytes != 0) {
-    uint64_t off_bytes = ((uint64_t)row_count + 1U) * (uint64_t)sizeof(*off);
-    uint64_t est_total = 0;
-    if (off_bytes > max_bytes)
-      return 0;
+  if (max_bytes != 0 && matrix->csc_rows != NULL &&
+      (uint64_t)matrix->csc_slab_off[matrix->csc_nslabs] >
+        max_bytes / (uint64_t)sizeof(uint16_t))
+    return 0;
+
+  row_deg = (uint32_t *)calloc((size_t)row_count, sizeof(*row_deg));
+  if (row_deg == NULL)
+    return 0;
+
+  /* Pass 1: count exact per-row sparse degrees. */
+  if (matrix->csc_rows != NULL) {
+    unsigned long sl;
+    total = matrix->csc_slab_off[matrix->csc_nslabs];
+    for (sl = 0; sl < matrix->csc_nslabs; sl++) {
+      unsigned long rbase = sl * NLA_U16_SLAB_SIZE;
+      size_t pos = matrix->csc_slab_off[sl];
+      size_t end = matrix->csc_slab_off[sl + 1U];
+      const uint16_t *RESTRICT csc_rows = matrix->csc_rows;
+      for (; pos < end; pos++)
+        row_deg[rbase + csc_rows[pos]]++;
+    }
+  } else {
+    const la_col_t *cols = matrix->owned_cols;
     for (column = 0; column < ncols; column++) {
-      uint64_t w = (uint64_t)cols[column].weight;
-      if (w > UINT64_MAX - est_total)
-        return 0;
-      est_total += w;
+      const uint32_t *data = cols[column].data;
+      unsigned long i, weight = cols[column].weight;
+      if (weight > (size_t)-1 - total)
+        goto fail;
+      total += (size_t)weight;
+      for (i = 0; i < weight; i++)
+        row_deg[data[i]]++;
     }
-    if (est_total > (max_bytes - off_bytes) / (uint64_t)sizeof(*csr_cols))
-      return 0;
   }
+  if (total == 0)
+    goto fail;
 
-  off = (size_t *)calloc((size_t)row_count + 1U, sizeof(*off));
-  if (off == NULL)
-    return 0;
+  csr_nslabs = (ncols - 1UL) / NLA_U16_SLAB_SIZE + 1UL;
+#if NLA_USE_U16_SLABS
+  if (ncols > NLA_U16_SLAB_SIZE &&
+      (uint64_t)NLA_U16_CSR_MIN_SLAB_ENTRIES <= UINT64_MAX / (uint64_t)csr_nslabs) {
+    uint64_t min_deg = (uint64_t)NLA_U16_CSR_MIN_SLAB_ENTRIES *
+                       (uint64_t)csr_nslabs;
+    while (split_row < row_count && (uint64_t)row_deg[split_row] >= min_deg)
+      split_row++;
+    if (split_row != 0 &&
+        ((size_t)csr_nslabs > ((size_t)-1 / sizeof(uint16_t)) / (size_t)split_row ||
+         (size_t)csr_nslabs > ((size_t)-1 / sizeof(size_t)) / (size_t)pool->nthreads))
+      split_row = 0;
+  }
+#endif
 
-  for (column = 0; column < ncols; column++) {
-    const uint32_t *data = cols[column].data;
-    unsigned long i, weight = cols[column].weight;
-    if (weight > (size_t)-1 - total) {
-      free(off);
-      return 0;
+  for (row = 0; row < split_row; row++)
+    u16_nnz += (size_t)row_deg[row];
+  u32_nnz = total - u16_nnz;
+  u32_rows = row_count - split_row;
+
+  /* Check size_t overflows and optional NLA_CSR_MAX_BYTES before allocating. */
+  if ((u16_nnz != 0 && u16_nnz > (size_t)-1 / sizeof(*u16_cols)) ||
+      (u32_nnz != 0 && u32_nnz > (size_t)-1 / sizeof(*u32_cols)))
+    goto fail;
+  if (max_bytes != 0) {
+    uint64_t bytes = 0;
+    if (split_row != 0) {
+      uint64_t b1 = (uint64_t)csr_nslabs * (uint64_t)split_row * sizeof(*u16_counts);
+      uint64_t b2 = (uint64_t)u16_nnz * sizeof(*u16_cols);
+      uint64_t b3 = (uint64_t)pool->nthreads * (uint64_t)csr_nslabs * sizeof(*u16_worker_off);
+      if (b1 > max_bytes || b2 > max_bytes - b1 || b3 > max_bytes - b1 - b2)
+        goto fail;
+      bytes = b1 + b2 + b3;
     }
-    total += (size_t)weight;
-    for (i = 0; i < weight; i++)
-      off[data[i] + 1U]++;
-  }
-  if (total == 0 || total > (size_t)-1 / sizeof(*csr_cols) ||
-      (uint64_t)row_count > UINT64_MAX - (uint64_t)total) {
-    free(off);
-    return 0;
-  }
-
-  csr_cols = (uint32_t *)malloc(total * sizeof(*csr_cols));
-  if (csr_cols == NULL) {
-    free(off);
-    return 0;
-  }
-
-  /* Shift prefix sums by one slot so pass 2 advances off[r + 1] in place into
-   * the final CSR offsets without allocating a separate write-cursor array. */
-  for (row = 0; row < row_count; row++) {
-    size_t deg = off[row + 1U];
-    off[row + 1U] = acc;
-    acc += deg;
-  }
-  for (column = 0; column < ncols; column++) {
-    const uint32_t *data = cols[column].data;
-    unsigned long i, weight = cols[column].weight;
-    uint32_t col32 = (uint32_t)column;
-    for (i = 0; i < weight; i++)
-      csr_cols[off[data[i] + 1U]++] = col32;
-  }
-
-  total_cost = (uint64_t)total + (uint64_t)row_count;
-  row = 0;
-  for (t = 0; t < pool->nthreads; t++) {
-    nla_worker_t *worker = pool->workers + t;
-    uint64_t target = (total_cost / pool->nthreads) * (t + 1U) +
-                       ((total_cost % pool->nthreads) * (t + 1U)) /
-                       pool->nthreads;
-    worker->csr_row_begin = row;
-    while (row < row_count && cumulative < target) {
-      cumulative += (uint64_t)(off[row + 1U] - off[row]) + 1U;
-      row++;
+    if (u32_rows != 0) {
+      uint64_t b4 = ((uint64_t)u32_rows + 1U) * sizeof(*u32_off);
+      uint64_t b5 = (uint64_t)u32_nnz * sizeof(*u32_cols);
+      if (b4 > max_bytes - bytes || b5 > max_bytes - bytes - b4)
+        goto fail;
     }
-    worker->csr_row_end = row;
   }
-  pool->csr_off = off;
-  pool->csr_cols = csr_cols;
+
+  if (split_row != 0) {
+    u16_counts = (uint16_t *)calloc((size_t)csr_nslabs * (size_t)split_row,
+                                    sizeof(*u16_counts));
+    u16_cols = (uint16_t *)malloc((u16_nnz != 0 ? u16_nnz : 1U) * sizeof(*u16_cols));
+    u16_worker_off = (size_t *)calloc((size_t)pool->nthreads * (size_t)csr_nslabs,
+                                      sizeof(*u16_worker_off));
+    u16_cursor = (size_t *)malloc((size_t)split_row * sizeof(*u16_cursor));
+    if (u16_counts == NULL || u16_cols == NULL ||
+        u16_worker_off == NULL || u16_cursor == NULL)
+      goto fail;
+  }
+  if (u32_rows != 0) {
+    size_t acc = 0;
+    u32_off = (size_t *)malloc(((size_t)u32_rows + 1U) * sizeof(*u32_off));
+    if (u32_off == NULL)
+      goto fail;
+    if (u32_nnz != 0) {
+      u32_cols = (uint32_t *)malloc(u32_nnz * sizeof(*u32_cols));
+      if (u32_cols == NULL)
+        goto fail;
+    }
+    /* Shifted prefix sums: pass 2 advances u32_off[r + 1] in place. */
+    u32_off[0] = 0;
+    for (row = 0; row < u32_rows; row++) {
+      u32_off[row + 1U] = acc;
+      acc += (size_t)row_deg[split_row + row];
+    }
+  }
+
+  /* Populate u16 slab CSR (rows < split_row) and u32 CSR (rows >= split_row). */
+  if (matrix->csc_rows != NULL) {
+    unsigned long rs_max = split_row != 0
+                             ? (split_row - 1UL) / NLA_U16_SLAB_SIZE + 1UL
+                             : 0UL;
+    unsigned long rs;
+    if (split_row != 0) {
+      size_t slab_pos = 0;
+      rs_pos = (size_t *)malloc((size_t)rs_max * sizeof(*rs_pos));
+      if (rs_pos == NULL)
+        goto fail;
+      memcpy(rs_pos, matrix->csc_slab_off, (size_t)rs_max * sizeof(*rs_pos));
+      for (cs = 0; cs < csr_nslabs; cs++) {
+        unsigned long c_begin = cs * NLA_U16_SLAB_SIZE;
+        unsigned long c_end = (ncols - c_begin > NLA_U16_SLAB_SIZE)
+                                ? c_begin + NLA_U16_SLAB_SIZE : ncols;
+        uint16_t *cnt_row = u16_counts + (size_t)cs * (size_t)split_row;
+        for (rs = 0; rs < rs_max; rs++) {
+          unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
+          size_t pos = rs_pos[rs];
+          const uint16_t *csc_cnt =
+              matrix->csc_counts + (size_t)rs * (size_t)ncols;
+          const uint16_t *csc_rows = matrix->csc_rows;
+          for (column = c_begin; column < c_end; column++) {
+            uint32_t k, w = csc_cnt[column];
+            for (k = 0; k < w; k++) {
+              unsigned long r = rbase + csc_rows[pos++];
+              if (r < split_row) {
+                if (cnt_row[r] == 65535U)
+                  goto fail;
+                cnt_row[r]++;
+              }
+            }
+          }
+        }
+        for (row = 0; row < split_row; row++) {
+          u16_cursor[row] = slab_pos;
+          slab_pos += (size_t)cnt_row[row];
+        }
+        for (rs = 0; rs < rs_max; rs++) {
+          unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
+          size_t pos = rs_pos[rs];
+          const uint16_t *csc_cnt =
+              matrix->csc_counts + (size_t)rs * (size_t)ncols;
+          const uint16_t *csc_rows = matrix->csc_rows;
+          for (column = c_begin; column < c_end; column++) {
+            uint32_t k, w = csc_cnt[column];
+            uint16_t col_lo = (uint16_t)(column - c_begin);
+            uint32_t col32 = (uint32_t)column;
+            for (k = 0; k < w; k++) {
+              unsigned long r = rbase + csc_rows[pos++];
+              if (r < split_row)
+                u16_cols[u16_cursor[r]++] = col_lo;
+              else
+                u32_cols[u32_off[r - split_row + 1U]++] = col32;
+            }
+          }
+          rs_pos[rs] = pos;
+        }
+      }
+      free(rs_pos);
+      rs_pos = NULL;
+    }
+    for (rs = rs_max; rs < matrix->csc_nslabs; rs++) {
+      unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
+      size_t pos = matrix->csc_slab_off[rs];
+      const uint16_t *csc_cnt =
+          matrix->csc_counts + (size_t)rs * (size_t)ncols;
+      const uint16_t *csc_rows = matrix->csc_rows;
+      for (column = 0; column < ncols; column++) {
+        uint32_t k, w = csc_cnt[column];
+        uint32_t col32 = (uint32_t)column;
+        for (k = 0; k < w; k++) {
+          unsigned long r = rbase + csc_rows[pos++];
+          u32_cols[u32_off[r - split_row + 1U]++] = col32;
+        }
+      }
+    }
+  } else {
+    const la_col_t *cols = matrix->owned_cols;
+    if (split_row != 0) {
+      size_t slab_pos = 0;
+      for (cs = 0; cs < csr_nslabs; cs++) {
+        unsigned long c_begin = cs * NLA_U16_SLAB_SIZE;
+        unsigned long c_end = (ncols - c_begin > NLA_U16_SLAB_SIZE)
+                                ? c_begin + NLA_U16_SLAB_SIZE : ncols;
+        uint16_t *cnt_row = u16_counts + (size_t)cs * (size_t)split_row;
+        for (column = c_begin; column < c_end; column++) {
+          const uint32_t *data = cols[column].data;
+          unsigned long i, weight = cols[column].weight;
+          for (i = 0; i < weight; i++) {
+            unsigned long r = data[i];
+            if (r < split_row) {
+              if (cnt_row[r] == 65535U)
+                goto fail;
+              cnt_row[r]++;
+            }
+          }
+        }
+        for (row = 0; row < split_row; row++) {
+          u16_cursor[row] = slab_pos;
+          slab_pos += (size_t)cnt_row[row];
+        }
+        for (column = c_begin; column < c_end; column++) {
+          const uint32_t *data = cols[column].data;
+          unsigned long i, weight = cols[column].weight;
+          uint16_t col_lo = (uint16_t)(column - c_begin);
+          uint32_t col32 = (uint32_t)column;
+          for (i = 0; i < weight; i++) {
+            unsigned long r = data[i];
+            if (r < split_row)
+              u16_cols[u16_cursor[r]++] = col_lo;
+            else
+              u32_cols[u32_off[r - split_row + 1U]++] = col32;
+          }
+        }
+      }
+    } else {
+      for (column = 0; column < ncols; column++) {
+        const uint32_t *data = cols[column].data;
+        unsigned long i, weight = cols[column].weight;
+        uint32_t col32 = (uint32_t)column;
+        for (i = 0; i < weight; i++)
+          u32_cols[u32_off[data[i] + 1U]++] = col32;
+      }
+    }
+  }
+
+  /* Partition workers across u16 rows and u32 rows by balanced work cost. */
+  if (split_row != 0) {
+    uint64_t u16_cost = (uint64_t)u16_nnz + (uint64_t)split_row * (uint64_t)csr_nslabs;
+    uint64_t cum = 0;
+    size_t pos = 0;
+    row = 0;
+    for (t = 0; t < pool->nthreads; t++) {
+      nla_worker_t *worker = pool->workers + t;
+      uint64_t target = (u16_cost / pool->nthreads) * (t + 1U) +
+                        ((u16_cost % pool->nthreads) * (t + 1U)) /
+                        pool->nthreads;
+      worker->csr_u16_r0 = row;
+      worker->csr_u16_off = u16_worker_off + (size_t)t * (size_t)csr_nslabs;
+      while (row < split_row && cum < target) {
+        cum += (uint64_t)row_deg[row] + (uint64_t)csr_nslabs;
+        row++;
+      }
+      if (t + 1U == pool->nthreads)
+        row = split_row;
+      worker->csr_u16_r1 = row;
+    }
+    for (cs = 0; cs < csr_nslabs; cs++) {
+      const uint16_t *cnt_row = u16_counts + (size_t)cs * (size_t)split_row;
+      for (t = 0; t < pool->nthreads; t++) {
+        nla_worker_t *worker = pool->workers + t;
+        worker->csr_u16_off[cs] = pos;
+        for (row = worker->csr_u16_r0; row < worker->csr_u16_r1; row++)
+          pos += (size_t)cnt_row[row];
+      }
+    }
+  }
+  if (u32_rows != 0) {
+    uint64_t u32_cost = (uint64_t)u32_nnz + (uint64_t)u32_rows;
+    uint64_t cum = 0;
+    row = split_row;
+    for (t = 0; t < pool->nthreads; t++) {
+      nla_worker_t *worker = pool->workers + t;
+      uint64_t target = (u32_cost / pool->nthreads) * (t + 1U) +
+                        ((u32_cost % pool->nthreads) * (t + 1U)) /
+                        pool->nthreads;
+      worker->csr_row_begin = row;
+      while (row < row_count && cum < target) {
+        cum += (uint64_t)row_deg[row] + 1U;
+        row++;
+      }
+      if (t + 1U == pool->nthreads)
+        row = row_count;
+      worker->csr_row_end = row;
+    }
+  }
+
+  free(u16_cursor);
+  free(row_deg);
+  pool->csr_nslabs = csr_nslabs;
+  pool->csr_split_row = split_row;
+  pool->csr_u16_counts = u16_counts;
+  pool->csr_u16_cols = u16_cols;
+  pool->csr_u16_worker_off = u16_worker_off;
+  pool->csr_off = u32_off;
+  pool->csr_cols = u32_cols;
+  pool->has_csr = 1;
   return 1;
+
+fail:
+  free(rs_pos);
+  free(u16_cursor);
+  free(u16_worker_off);
+  free(u16_cols);
+  free(u16_counts);
+  free(u32_cols);
+  free(u32_off);
+  free(row_deg);
+  return 0;
 }
 #endif
 
@@ -417,7 +776,10 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
                  ? (uint64_t)matrix->dense_slabs * UINT64_C(8)
                  : matrix->input_dense_rows;
   for (column = 0; column < matrix->ncols; column++) {
-    uint64_t cost = (uint64_t)cols[column].weight + dense_cost + 1U;
+    uint64_t w = matrix->csc_rows != NULL
+                   ? (uint64_t)matrix->col_weights[column]
+                   : (uint64_t)cols[column].weight;
+    uint64_t cost = w + dense_cost + 1U;
     if (cost > UINT64_MAX - total)
       return NULL;
     total += cost;
@@ -453,6 +815,19 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
   }
 #endif
 
+  if (matrix->csc_rows != NULL) {
+    if ((size_t)matrix->csc_nslabs > ((size_t)-1 / sizeof(size_t)) / nthreads) {
+      nla_pool_destroy(pool);
+      return NULL;
+    }
+    pool->csc_worker_off = (size_t *)calloc(
+        (size_t)nthreads * (size_t)matrix->csc_nslabs, sizeof(size_t));
+    if (pool->csc_worker_off == NULL) {
+      nla_pool_destroy(pool);
+      return NULL;
+    }
+  }
+
   if (matrix->dense_bits != NULL && matrix->dense_slabs > 1U) {
     size_t per_worker = (size_t)matrix->dense_slabs * 64U;
     if (per_worker > ((size_t)-1 / sizeof(uint64_t)) / nthreads) {
@@ -481,9 +856,14 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
                               : worker->product;
     worker->col_begin = column;
     while (column < matrix->ncols && cumulative < target) {
-      cumulative += (uint64_t)cols[column].weight + dense_cost + 1U;
+      uint64_t w = matrix->csc_rows != NULL
+                     ? (uint64_t)matrix->col_weights[column]
+                     : (uint64_t)cols[column].weight;
+      cumulative += w + dense_cost + 1U;
       column++;
     }
+    if (t + 1U == nthreads)
+      column = matrix->ncols;
     worker->col_end = column;
     worker->row_begin = (row_count / nthreads) * t +
                          ((row_count % nthreads) * t) / nthreads;
@@ -493,11 +873,28 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
                             ((matrix->ncols % nthreads) * t) / nthreads;
     worker->vector_end = (matrix->ncols / nthreads) * (t + 1U) +
                           ((matrix->ncols % nthreads) * (t + 1U)) / nthreads;
-    if (pool->csr_cols == NULL) {
+    if (!pool->has_csr) {
       worker->rows = (uint64_t *)malloc((size_t)row_count * sizeof(uint64_t));
       if (worker->rows == NULL) {
         nla_pool_destroy(pool);
         return NULL;
+      }
+    }
+  }
+  if (matrix->csc_rows != NULL) {
+    unsigned long sl;
+    for (t = 0; t < nthreads; t++)
+      pool->workers[t].csc_slab_off =
+          pool->csc_worker_off + (size_t)t * (size_t)matrix->csc_nslabs;
+    for (sl = 0; sl < matrix->csc_nslabs; sl++) {
+      const uint16_t *cnt =
+          matrix->csc_counts + (size_t)sl * (size_t)matrix->ncols;
+      size_t pos = matrix->csc_slab_off[sl];
+      for (t = 0; t < nthreads; t++) {
+        nla_worker_t *worker = pool->workers + t;
+        worker->csc_slab_off[sl] = pos;
+        for (column = worker->col_begin; column < worker->col_end; column++)
+          pos += (size_t)cnt[column];
       }
     }
   }
@@ -560,7 +957,7 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
                            table + (size_t)slab * (8U * 256U));
     pool->table = table;
   }
-  if (pool->csr_cols == NULL)
+  if (!pool->has_csr)
     nla_pool_dispatch(pool, NLA_JOB_REDUCE);
   pool->left = row_scratch + dense_rows;
   pool->output = output;
