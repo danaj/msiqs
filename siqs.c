@@ -122,9 +122,17 @@ static void siqs_log_duration(char *buf, size_t size, double seconds) {
 #  define SIQS_RESIDUAL_FIRST 0
 # endif
 #endif
-/* An explicit counter choice takes precedence over the build probe. */
+/* Default to GCC/Clang __atomic_* counters in pthread builds unless disabled
+ * by the build probe (-DSIQS_HAVE_RF_ATOMICS=0) or explicitly overridden. */
+#ifndef SIQS_HAVE_RF_ATOMICS
+# if defined(PSIQS)
+#  define SIQS_HAVE_RF_ATOMICS 1
+# else
+#  define SIQS_HAVE_RF_ATOMICS 0
+# endif
+#endif
 #ifndef SIQS_RF_ATOMICS
-# if defined(SIQS_HAVE_RF_ATOMICS) && SIQS_HAVE_RF_ATOMICS
+# if defined(PSIQS) && SIQS_HAVE_RF_ATOMICS
 #  define SIQS_RF_ATOMICS 1
 # else
 #  define SIQS_RF_ATOMICS 0

@@ -53,7 +53,7 @@ if (grep { /\A-DDMSIQS(?:=|\z)/ } @flags) {
   push @command, '-DDMSIQS_GIT_INFO="' . $info . '"' if defined $info;
 }
 push @command, $threaded ? @thread_flags : '-UPSIQS';
-push @command, '-DSIQS_HAVE_RF_ATOMICS=1' if $threaded && $atomics;
+push @command, '-DSIQS_HAVE_RF_ATOMICS=0' if $threaded && !$atomics;
 push @command, @link_flags, '-o', $output, @ARGV, @libraries;
 print join(' ', map {shell_quote($_)} @command), "\n";
 system(@command);

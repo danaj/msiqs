@@ -81,7 +81,7 @@ if ($score_bits != 8) {
 }
 push @command, '-DSIQS_DEBUG' if $debug;
 push @command, @thread_flags if $threaded;
-push @command, '-DSIQS_HAVE_RF_ATOMICS=1' if $threaded && $atomics;
+push @command, '-DSIQS_HAVE_RF_ATOMICS=0' if $threaded && !$atomics;
 push @command, "-DSIQS_SIEVE_BLOCK_SIZE=$block" if defined $block;
 push @command, '-o', $binary, map {File::Spec->catfile($root, $_)}
   qw(tests/siqs-check.c pr32_iter.c tinyecm64.c);
