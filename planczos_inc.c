@@ -48,8 +48,8 @@
 #define NLA_CSR_MAX_BYTES UINT64_C(0)
 #endif
 /* Hybrid CSR: rows with degree >= NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs
- * use 65535-column u16 slabs (512 KiB L2-resident input slice); lower-degree
- * sparse tail rows stay in u32 CSR to avoid scanning empty slabs. */
+ * use NLA_U16_SLAB_SIZE-column u16 slabs (~512 KiB L2-resident input slice);
+ * lower-degree sparse tail rows stay in u32 CSR to avoid scanning empty slabs. */
 #ifndef NLA_U16_CSR_MIN_SLAB_ENTRIES
 #define NLA_U16_CSR_MIN_SLAB_ENTRIES 16U
 #endif
@@ -69,16 +69,16 @@ typedef struct {
   unsigned long vector_begin, vector_end;
   size_t *csc_slab_off;
   size_t *csr_u16_off;
-  uint64_t *rows;
-  uint64_t *dense_product;
-  uint64_t bins[8U * 256U];
-  uint64_t product[64];
+  nla_vec_t *rows;
+  nla_vec_t *dense_product;
+  nla_vec_t bins[8U * 256U];
+  nla_vec_t product[NLA_VBITS];
 } nla_worker_t;
 
 struct nla_pool_t {
   const nla_matrix_t *matrix;
   nla_worker_t *workers;
-  uint64_t *dense_products;
+  nla_vec_t *dense_products;
   size_t *csc_worker_off;
   int has_csr;
   unsigned long csr_nslabs;
@@ -94,9 +94,9 @@ struct nla_pool_t {
   uint64_t generation;
   int stop;
   nla_job_t job;
-  const uint64_t *left, *right, *table;
-  uint64_t *output;
-  uint64_t mask;
+  const nla_vec_t *left, *right, *table;
+  nla_vec_t *output;
+  nla_vec_t mask;
 };
 
 /* Execute one phase; all job inputs remain immutable until every worker ends. */
@@ -107,7 +107,7 @@ static void nla_pool_execute(nla_worker_t *worker) {
 
   switch (pool->job) {
     case NLA_JOB_FORWARD: {
-      const uint64_t *RESTRICT input = pool->left;
+      const nla_vec_t *RESTRICT input = pool->left;
       if (matrix->dense_bits != NULL) {
         unsigned long dbegin = pool->has_csr ? worker->vector_begin
                                              : worker->col_begin;
@@ -124,10 +124,10 @@ static void nla_pool_execute(nla_worker_t *worker) {
                 dlen, worker->bins);
         } else {
           memset(worker->dense_product, 0,
-                 (size_t)matrix->dense_slabs * 64U * sizeof(uint64_t));
+                 (size_t)matrix->dense_slabs * 64U * sizeof(*worker->dense_product));
         }
         if (pool->has_csr) {
-          uint64_t *RESTRICT output = pool->output;
+          nla_vec_t *RESTRICT output = pool->output;
           unsigned long r0 = worker->csr_u16_r0, r1 = worker->csr_u16_r1;
           unsigned long nr = r1 - r0;
           if (nr != 0) {
@@ -135,7 +135,7 @@ static void nla_pool_execute(nla_worker_t *worker) {
             unsigned long split = pool->csr_split_row;
             memset(output + r0, 0, (size_t)nr * sizeof(*output));
             for (s = 0; s < pool->csr_nslabs; s++) {
-              const uint64_t *RESTRICT in_s =
+              const nla_vec_t *RESTRICT in_s =
                   input + (size_t)s * NLA_U16_SLAB_SIZE;
               const uint16_t *RESTRICT cnt =
                   pool->csr_u16_counts + (size_t)s * (size_t)split + r0;
@@ -144,15 +144,16 @@ static void nla_pool_execute(nla_worker_t *worker) {
               for (r = 0; r < nr; r++) {
                 uint32_t w = cnt[r];
                 if (w != 0) {
-                  uint64_t value = 0;
+                  nla_vec_t value = nla_vec_zero();
                   const uint16_t *RESTRICT end = p + w;
                   for (; (size_t)(end - p) >= 4U; p += 4U) {
-                    value ^= in_s[p[0]] ^ in_s[p[1]] ^
-                             in_s[p[2]] ^ in_s[p[3]];
+                    value = nla_vec_xor(value,
+                        nla_vec_xor(nla_vec_xor(in_s[p[0]], in_s[p[1]]),
+                                    nla_vec_xor(in_s[p[2]], in_s[p[3]])));
                   }
                   for (; p < end; p++)
-                    value ^= in_s[*p];
-                  output[r0 + r] ^= value;
+                    value = nla_vec_xor(value, in_s[*p]);
+                  output[r0 + r] = nla_vec_xor(output[r0 + r], value);
                 }
               }
             }
@@ -165,23 +166,24 @@ static void nla_pool_execute(nla_worker_t *worker) {
             for (row = worker->csr_row_begin; row < worker->csr_row_end; row++) {
               size_t idx = (size_t)(row - split);
               size_t pos = csr_off[idx], end = csr_off[idx + 1U];
-              uint64_t value = 0;
+              nla_vec_t value = nla_vec_zero();
               for (; end - pos >= 4U; pos += 4U) {
-                value ^= input[csr_cols[pos]] ^ input[csr_cols[pos + 1U]] ^
-                         input[csr_cols[pos + 2U]] ^ input[csr_cols[pos + 3U]];
+                value = nla_vec_xor(value,
+                    nla_vec_xor(nla_vec_xor(input[csr_cols[pos]], input[csr_cols[pos + 1U]]),
+                                nla_vec_xor(input[csr_cols[pos + 2U]], input[csr_cols[pos + 3U]])));
               }
               for (; pos < end; pos++)
-                value ^= input[csr_cols[pos]];
+                value = nla_vec_xor(value, input[csr_cols[pos]]);
               output[row] = value;
             }
           }
         } else if (matrix->csc_rows != NULL) {
-          uint64_t *RESTRICT rows = worker->rows;
+          nla_vec_t *RESTRICT rows = worker->rows;
           unsigned long cb = worker->col_begin, wc = worker->col_end - cb;
           unsigned long sl;
           memset(rows, 0, (size_t)matrix->sparse_rows * sizeof(*rows));
           for (sl = 0; sl < matrix->csc_nslabs; sl++) {
-            uint64_t *RESTRICT out_s = rows + (size_t)sl * NLA_U16_SLAB_SIZE;
+            nla_vec_t *RESTRICT out_s = rows + (size_t)sl * NLA_U16_SLAB_SIZE;
             const uint16_t *RESTRICT cnt =
                 matrix->csc_counts + (size_t)sl * (size_t)matrix->ncols + cb;
             const uint16_t *RESTRICT p =
@@ -189,40 +191,40 @@ static void nla_pool_execute(nla_worker_t *worker) {
             for (i = 0; i < wc; i++) {
               uint32_t w = cnt[i];
               if (w != 0) {
-                uint64_t value = input[cb + i];
+                nla_vec_t value = input[cb + i];
                 const uint16_t *RESTRICT end = p + w;
                 for (; (size_t)(end - p) >= 4U; p += 4U) {
-                  out_s[p[0]] ^= value;
-                  out_s[p[1]] ^= value;
-                  out_s[p[2]] ^= value;
-                  out_s[p[3]] ^= value;
+                  out_s[p[0]] = nla_vec_xor(out_s[p[0]], value);
+                  out_s[p[1]] = nla_vec_xor(out_s[p[1]], value);
+                  out_s[p[2]] = nla_vec_xor(out_s[p[2]], value);
+                  out_s[p[3]] = nla_vec_xor(out_s[p[3]], value);
                 }
                 for (; p < end; p++)
-                  out_s[*p] ^= value;
+                  out_s[*p] = nla_vec_xor(out_s[*p], value);
               }
             }
           }
         } else {
           const la_col_t *cols = matrix->owned_cols;
-          uint64_t *RESTRICT rows = worker->rows;
+          nla_vec_t *RESTRICT rows = worker->rows;
           memset(rows, 0, (size_t)matrix->sparse_rows * sizeof(*rows));
           for (column = worker->col_begin; column < worker->col_end; column++) {
             const la_col_t *c = cols + column;
             const uint32_t *data = c->data;
             unsigned long weight = c->weight;
-            uint64_t value = input[column];
+            nla_vec_t value = input[column];
             for (i = 0; weight - i >= 4U; i += 4U) {
-              rows[data[i]] ^= value;
-              rows[data[i + 1U]] ^= value;
-              rows[data[i + 2U]] ^= value;
-              rows[data[i + 3U]] ^= value;
+              rows[data[i]] = nla_vec_xor(rows[data[i]], value);
+              rows[data[i + 1U]] = nla_vec_xor(rows[data[i + 1U]], value);
+              rows[data[i + 2U]] = nla_vec_xor(rows[data[i + 2U]], value);
+              rows[data[i + 3U]] = nla_vec_xor(rows[data[i + 3U]], value);
             }
             for (; i < weight; i++)
-              rows[data[i]] ^= value;
+              rows[data[i]] = nla_vec_xor(rows[data[i]], value);
           }
         }
       } else {
-        uint64_t *RESTRICT rows = worker->rows;
+        nla_vec_t *RESTRICT rows = worker->rows;
         memset(rows, 0, (size_t)matrix->input_rows * sizeof(*rows));
         for (column = worker->col_begin; column < worker->col_end; column++) {
           const la_col_t *c = matrix->cols + column;
@@ -230,57 +232,58 @@ static void nla_pool_execute(nla_worker_t *worker) {
           unsigned long weight = c->weight;
           const uint32_t *dense = matrix->input_dense_rows != 0 ?
                                    data + weight : NULL;
-          uint64_t value = input[column];
+          nla_vec_t value = input[column];
           for (i = 0; weight - i >= 4U; i += 4U) {
-            rows[data[i]] ^= value;
-            rows[data[i + 1U]] ^= value;
-            rows[data[i + 2U]] ^= value;
-            rows[data[i + 3U]] ^= value;
+            rows[data[i]] = nla_vec_xor(rows[data[i]], value);
+            rows[data[i + 1U]] = nla_vec_xor(rows[data[i + 1U]], value);
+            rows[data[i + 2U]] = nla_vec_xor(rows[data[i + 2U]], value);
+            rows[data[i + 3U]] = nla_vec_xor(rows[data[i + 3U]], value);
           }
           for (; i < weight; i++)
-            rows[data[i]] ^= value;
+            rows[data[i]] = nla_vec_xor(rows[data[i]], value);
           for (i = 0; i < matrix->input_dense_rows; i++)
             if (dense[i >> 5] & ((uint32_t)1U << (i & 31UL)))
-              rows[i] ^= value;
+              rows[i] = nla_vec_xor(rows[i], value);
         }
       }
       break;
     }
     case NLA_JOB_REDUCE: {
-      uint64_t *RESTRICT output = pool->output;
+      nla_vec_t *RESTRICT output = pool->output;
       for (i = worker->row_begin; i < worker->row_end; i++) {
         uint32_t t;
-        uint64_t value = pool->workers[0].rows[i];
+        nla_vec_t value = pool->workers[0].rows[i];
         for (t = 1; t < pool->nthreads; t++)
-          value ^= pool->workers[t].rows[i];
+          value = nla_vec_xor(value, pool->workers[t].rows[i]);
         output[i] = value;
       }
       break;
     }
     case NLA_JOB_TRANSPOSE: {
-      const uint64_t *RESTRICT input = pool->left;
-      uint64_t *RESTRICT output = pool->output;
+      const nla_vec_t *RESTRICT input = pool->left;
+      nla_vec_t *RESTRICT output = pool->output;
       if (matrix->dense_bits != NULL) {
         const uint64_t *RESTRICT dense_bits = matrix->dense_bits;
-        const uint64_t *RESTRICT table = pool->table;
+        const nla_vec_t *RESTRICT table = pool->table;
         unsigned int slab;
         if (matrix->csc_rows != NULL) {
           unsigned long cb = worker->col_begin, wc = worker->col_end - cb;
-          uint64_t *RESTRICT out_s = output + cb;
+          nla_vec_t *RESTRICT out_s = output + cb;
           const uint64_t *RESTRICT db0 = dense_bits + cb;
           unsigned long sl;
           for (i = 0; i < wc; i++)
-            out_s[i] = nla_apply_small(db0[i], table);
+            out_s[i] = nla_apply_u64(db0[i], table);
           for (slab = 1U; slab < matrix->dense_slabs; slab++) {
             const uint64_t *RESTRICT slab_bits =
                 dense_bits + (size_t)slab * (size_t)matrix->ncols + cb;
-            const uint64_t *RESTRICT slab_table =
+            const nla_vec_t *RESTRICT slab_table =
                 table + (size_t)slab * (8U * 256U);
             for (i = 0; i < wc; i++)
-              out_s[i] ^= nla_apply_small(slab_bits[i], slab_table);
+              out_s[i] = nla_vec_xor(out_s[i],
+                                     nla_apply_u64(slab_bits[i], slab_table));
           }
           for (sl = 0; sl < matrix->csc_nslabs; sl++) {
-            const uint64_t *RESTRICT in_s =
+            const nla_vec_t *RESTRICT in_s =
                 input + (size_t)sl * NLA_U16_SLAB_SIZE;
             const uint16_t *RESTRICT cnt =
                 matrix->csc_counts + (size_t)sl * (size_t)matrix->ncols + cb;
@@ -289,15 +292,16 @@ static void nla_pool_execute(nla_worker_t *worker) {
             for (i = 0; i < wc; i++) {
               uint32_t w = cnt[i];
               if (w != 0) {
-                uint64_t value = 0;
+                nla_vec_t value = nla_vec_zero();
                 const uint16_t *RESTRICT end = p + w;
                 for (; (size_t)(end - p) >= 4U; p += 4U) {
-                  value ^= in_s[p[0]] ^ in_s[p[1]] ^
-                           in_s[p[2]] ^ in_s[p[3]];
+                  value = nla_vec_xor(value,
+                      nla_vec_xor(nla_vec_xor(in_s[p[0]], in_s[p[1]]),
+                                  nla_vec_xor(in_s[p[2]], in_s[p[3]])));
                 }
                 for (; p < end; p++)
-                  value ^= in_s[*p];
-                out_s[i] ^= value;
+                  value = nla_vec_xor(value, in_s[*p]);
+                out_s[i] = nla_vec_xor(out_s[i], value);
               }
             }
           }
@@ -307,22 +311,24 @@ static void nla_pool_execute(nla_worker_t *worker) {
             const la_col_t *c = cols + column;
             const uint32_t *data = c->data;
             unsigned long weight = c->weight;
-            uint64_t value = nla_apply_small(dense_bits[column], table);
+            nla_vec_t value = nla_apply_u64(dense_bits[column], table);
             for (i = 0; weight - i >= 4U; i += 4U) {
-              value ^= input[data[i]] ^ input[data[i + 1U]] ^
-                       input[data[i + 2U]] ^ input[data[i + 3U]];
+              value = nla_vec_xor(value,
+                  nla_vec_xor(nla_vec_xor(input[data[i]], input[data[i + 1U]]),
+                              nla_vec_xor(input[data[i + 2U]], input[data[i + 3U]])));
             }
             for (; i < weight; i++)
-              value ^= input[data[i]];
+              value = nla_vec_xor(value, input[data[i]]);
             output[column] = value;
           }
           for (slab = 1U; slab < matrix->dense_slabs; slab++) {
             const uint64_t *RESTRICT slab_bits =
                 dense_bits + (size_t)slab * (size_t)matrix->ncols;
-            const uint64_t *RESTRICT slab_table =
+            const nla_vec_t *RESTRICT slab_table =
                 table + (size_t)slab * (8U * 256U);
             for (column = worker->col_begin; column < worker->col_end; column++)
-              output[column] ^= nla_apply_small(slab_bits[column], slab_table);
+              output[column] = nla_vec_xor(
+                  output[column], nla_apply_u64(slab_bits[column], slab_table));
           }
         }
       } else {
@@ -332,16 +338,17 @@ static void nla_pool_execute(nla_worker_t *worker) {
           unsigned long weight = c->weight;
           const uint32_t *dense = matrix->input_dense_rows != 0 ?
                                    data + weight : NULL;
-          uint64_t value = 0;
+          nla_vec_t value = nla_vec_zero();
           for (i = 0; weight - i >= 4U; i += 4U) {
-            value ^= input[data[i]] ^ input[data[i + 1U]] ^
-                     input[data[i + 2U]] ^ input[data[i + 3U]];
+            value = nla_vec_xor(value,
+                nla_vec_xor(nla_vec_xor(input[data[i]], input[data[i + 1U]]),
+                            nla_vec_xor(input[data[i + 2U]], input[data[i + 3U]])));
           }
           for (; i < weight; i++)
-            value ^= input[data[i]];
+            value = nla_vec_xor(value, input[data[i]]);
           for (i = 0; i < matrix->input_dense_rows; i++)
             if (dense[i >> 5] & ((uint32_t)1U << (i & 31UL)))
-              value ^= input[i];
+              value = nla_vec_xor(value, input[i]);
           output[column] = value;
         }
       }
@@ -416,9 +423,9 @@ static void nla_pool_destroy(nla_pool_t *pool) {
 /* Build a transposed hybrid u16/u32 CSR view of the sparse matrix so forward
  * SpMV gathers disjoint output rows without private per-thread row buffers.
  * High-degree rows (deg >= NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs) use
- * 65535-column u16 slabs (512 KiB L2-resident input slice); lower-degree tail
- * rows use u32 CSR.  Returns 1 on success, 0 on OOM/limits (caller falls back
- * to scatter + reduce). */
+ * NLA_U16_SLAB_SIZE-column u16 slabs (~512 KiB L2-resident input slice);
+ * lower-degree tail rows use u32 CSR.  Returns 1 on success, 0 on OOM/limits
+ * (caller falls back to scatter + reduce). */
 static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
   unsigned long row_count = matrix->sparse_rows;
   unsigned long ncols = matrix->ncols;
@@ -767,7 +774,7 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
     return NULL;
   if (nthreads > NLA_MAX_THREADS)
     nthreads = NLA_MAX_THREADS;
-  if (nthreads < 2U || row_count > (size_t)-1 / sizeof(uint64_t) ||
+  if (nthreads < 2U || row_count > (size_t)-1 / sizeof(nla_vec_t) ||
       sizeof(nla_worker_t) > (size_t)-1 / nthreads)
     return NULL;
 
@@ -803,7 +810,7 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
 
 #if NLA_USE_CSR
   if (matrix->dense_bits != NULL && nthreads >= NLA_CSR_MIN_THREADS) {
-    uint64_t bytes_per_row = (uint64_t)nthreads * (uint64_t)sizeof(uint64_t);
+    uint64_t bytes_per_row = (uint64_t)nthreads * (uint64_t)sizeof(nla_vec_t);
     uint64_t min_rows = (NLA_CSR_MIN_ROW_BYTES + bytes_per_row - 1U) /
                         bytes_per_row;
     if ((uint64_t)row_count >= min_rows && !nla_pool_build_csr(pool, matrix) &&
@@ -830,12 +837,12 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
 
   if (matrix->dense_bits != NULL && matrix->dense_slabs > 1U) {
     size_t per_worker = (size_t)matrix->dense_slabs * 64U;
-    if (per_worker > ((size_t)-1 / sizeof(uint64_t)) / nthreads) {
+    if (per_worker > ((size_t)-1 / sizeof(nla_vec_t)) / nthreads) {
       nla_pool_destroy(pool);
       return NULL;
     }
-    pool->dense_products = (uint64_t *)calloc((size_t)nthreads * per_worker,
-                                              sizeof(uint64_t));
+    pool->dense_products = (nla_vec_t *)calloc((size_t)nthreads * per_worker,
+                                               sizeof(nla_vec_t));
     if (pool->dense_products == NULL) {
       nla_pool_destroy(pool);
       return NULL;
@@ -874,7 +881,7 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
     worker->vector_end = (matrix->ncols / nthreads) * (t + 1U) +
                           ((matrix->ncols % nthreads) * (t + 1U)) / nthreads;
     if (!pool->has_csr) {
-      worker->rows = (uint64_t *)malloc((size_t)row_count * sizeof(uint64_t));
+      worker->rows = (nla_vec_t *)malloc((size_t)row_count * sizeof(nla_vec_t));
       if (worker->rows == NULL) {
         nla_pool_destroy(pool);
         return NULL;
@@ -934,10 +941,10 @@ static void nla_pool_dispatch(nla_pool_t *pool, nla_job_t job) {
 }
 
 static void nla_pool_mul_symmetric(nla_pool_t *pool,
-                                    const uint64_t *RESTRICT input,
-                                    uint64_t *RESTRICT output,
-                                    uint64_t *RESTRICT row_scratch,
-                                    uint64_t *RESTRICT table) {
+                                    const nla_vec_t *RESTRICT input,
+                                    nla_vec_t *RESTRICT output,
+                                    nla_vec_t *RESTRICT row_scratch,
+                                    nla_vec_t *RESTRICT table) {
   const nla_matrix_t *matrix = pool->matrix;
   unsigned int dense_rows = matrix->packed_dense_rows;
   pool->left = input;
@@ -947,14 +954,14 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
     unsigned int bit, slab;
     uint32_t t;
     for (bit = 0; bit < dense_rows; bit++) {
-      uint64_t value = pool->workers[0].dense_product[bit];
+      nla_vec_t value = pool->workers[0].dense_product[bit];
       for (t = 1; t < pool->nthreads; t++)
-        value ^= pool->workers[t].dense_product[bit];
+        value = nla_vec_xor(value, pool->workers[t].dense_product[bit]);
       row_scratch[bit] = value;
     }
     for (slab = 0; slab < matrix->dense_slabs; slab++)
-      nla_precompute_small(row_scratch + (size_t)slab * 64U,
-                           table + (size_t)slab * (8U * 256U));
+      nla_precompute_u64(row_scratch + (size_t)slab * 64U,
+                         table + (size_t)slab * (8U * 256U));
     pool->table = table;
   }
   if (!pool->has_csr)
@@ -964,26 +971,26 @@ static void nla_pool_mul_symmetric(nla_pool_t *pool,
   nla_pool_dispatch(pool, NLA_JOB_TRANSPOSE);
 }
 
-static void nla_pool_inner_product(nla_pool_t *pool, const uint64_t *left,
-                                    const uint64_t *right,
-                                    uint64_t *RESTRICT product) {
+static void nla_pool_inner_product(nla_pool_t *pool, const nla_vec_t *left,
+                                    const nla_vec_t *right,
+                                    nla_vec_t *RESTRICT product) {
   unsigned int bit;
   uint32_t t;
   pool->left = left;
   pool->right = right;
   nla_pool_dispatch(pool, NLA_JOB_INNER);
-  for (bit = 0; bit < 64U; bit++) {
-    uint64_t value = pool->workers[0].product[bit];
+  for (bit = 0; bit < NLA_VBITS; bit++) {
+    nla_vec_t value = pool->workers[0].product[bit];
     for (t = 1; t < pool->nthreads; t++)
-      value ^= pool->workers[t].product[bit];
+      value = nla_vec_xor(value, pool->workers[t].product[bit]);
     product[bit] = value;
   }
 }
 
 static void nla_pool_vector_acc(nla_pool_t *pool,
-                                 const uint64_t *RESTRICT vector,
-                                 uint64_t *RESTRICT output, uint64_t mask,
-                                 const uint64_t *RESTRICT table) {
+                                 const nla_vec_t *RESTRICT vector,
+                                 nla_vec_t *RESTRICT output, nla_vec_t mask,
+                                 const nla_vec_t *RESTRICT table) {
   pool->left = vector;
   pool->output = output;
   pool->mask = mask;

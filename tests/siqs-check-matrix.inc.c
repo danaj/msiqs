@@ -31,6 +31,33 @@ static uint64_t matrix_random64(void) {
   return (high << 32) | matrix_random();
 }
 
+static nla_vec_t matrix_random_vec(void) {
+#if NLA_VBITS == 64
+  return matrix_random64();
+#else
+  uint64_t lo = matrix_random64();
+  uint64_t hi = matrix_random64();
+  return nla_vec_make(lo, hi);
+#endif
+}
+
+static nla_vec_t matrix_vec_u64(uint64_t x) {
+#if NLA_VBITS == 64
+  return x;
+#else
+  return nla_vec_make(x, UINT64_C(0));
+#endif
+}
+
+static int matrix_vec_eq(nla_vec_t a, nla_vec_t b) {
+  return nla_vec_is_zero(nla_vec_xor(a, b));
+}
+
+static size_t matrix_table_slabs(unsigned int dense_slabs) {
+  size_t s = dense_slabs != 0 ? (size_t)dense_slabs : 1U;
+  return s < (size_t)NLA_VWORDS ? (size_t)NLA_VWORDS : s;
+}
+
 static void matrix_free(la_col_t *cols, unsigned long count) {
   unsigned long i;
   for (i = 0; i < count; i++) free(cols[i].data);
@@ -98,15 +125,32 @@ static void matrix_reference_mul(unsigned long rows, unsigned long count,
   }
 }
 
-static void matrix_reference_transpose(unsigned long count, unsigned long dense,
-    const la_col_t *cols, const uint64_t *input, uint64_t *output) {
+static void matrix_reference_mul_vec(unsigned long rows, unsigned long count,
+    unsigned long dense, const la_col_t *cols, const nla_vec_t *input,
+    nla_vec_t *output) {
   unsigned long c, i;
+  memset(output, 0, (size_t)rows * sizeof(*output));
   for (c = 0; c < count; c++) {
-    uint64_t value = 0;
-    for (i = 0; i < cols[c].weight; i++) value ^= input[cols[c].data[i]];
+    for (i = 0; i < cols[c].weight; i++) {
+      CHECK(cols[c].data[i] >= dense && cols[c].data[i] < rows);
+      output[cols[c].data[i]] = nla_vec_xor(output[cols[c].data[i]], input[c]);
+    }
     for (i = 0; i < dense; i++)
       if (cols[c].data[cols[c].weight + i / 32U] & (UINT32_C(1) << (i % 32U)))
-        value ^= input[i];
+        output[i] = nla_vec_xor(output[i], input[c]);
+  }
+}
+
+static void matrix_reference_transpose_vec(unsigned long count, unsigned long dense,
+    const la_col_t *cols, const nla_vec_t *input, nla_vec_t *output) {
+  unsigned long c, i;
+  for (c = 0; c < count; c++) {
+    nla_vec_t value = nla_vec_zero();
+    for (i = 0; i < cols[c].weight; i++)
+      value = nla_vec_xor(value, input[cols[c].data[i]]);
+    for (i = 0; i < dense; i++)
+      if (cols[c].data[cols[c].weight + i / 32U] & (UINT32_C(1) << (i % 32U)))
+        value = nla_vec_xor(value, input[i]);
     output[c] = value;
   }
 }
@@ -234,19 +278,19 @@ static void matrix_kernel_case(unsigned long rows, unsigned long count,
   nla_matrix_t matrix;
   unsigned long active, i, c, trial;
   uint32_t *order = matrix_reference_order(rows, count, dense, cols, &active);
-  uint64_t *input = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  uint64_t *want = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  uint64_t *got = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  uint64_t *row_values = (uint64_t *)check_allocate(rows, sizeof(uint64_t));
-  uint64_t *row_actual = (uint64_t *)check_allocate(rows, sizeof(uint64_t));
-  uint64_t *row_input = (uint64_t *)check_allocate(rows, sizeof(uint64_t));
-  uint64_t *table;
+  nla_vec_t *input = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  nla_vec_t *want = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  nla_vec_t *got = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  nla_vec_t *row_values = (nla_vec_t *)check_allocate(rows, sizeof(nla_vec_t));
+  nla_vec_t *row_actual = (nla_vec_t *)check_allocate(rows, sizeof(nla_vec_t));
+  nla_vec_t *row_input = (nla_vec_t *)check_allocate(rows, sizeof(nla_vec_t));
+  nla_vec_t *table;
   int row_split;
   case_name = "original-matrix-kernels";
   nla_matrix_init(&matrix, rows, dense, count, cols, post, setup_threads, 0);
-  table = (uint64_t *)check_allocate(
-      (size_t)(matrix.dense_slabs != 0 ? matrix.dense_slabs : 1U) * (8U * 256U),
-      sizeof(uint64_t));
+  table = (nla_vec_t *)check_allocate(
+      matrix_table_slabs(matrix.dense_slabs) * (8U * 256U),
+      sizeof(nla_vec_t));
   row_split = (active >= NLA_PACK_MIN_ROWS && active > post + 64U);
   CHECK(matrix.packed == (setup_threads <= 1U && row_split &&
                          count <= NLA_PACK_MAX_COLS));
@@ -295,54 +339,58 @@ static void matrix_kernel_case(unsigned long rows, unsigned long count,
     free(rank);
   }
   for (trial = 0; trial < (extended ? 5U : 2U); trial++) {
-    for (c = 0; c < count; c++) input[c] = matrix_random64();
-    matrix_reference_mul(rows, count, dense, cols, input, row_values);
+    for (c = 0; c < count; c++) input[c] = matrix_random_vec();
+    matrix_reference_mul_vec(rows, count, dense, cols, input, row_values);
     nla_matrix_mul(&matrix, input, row_actual, table);
     for (i = 0; i < matrix.iteration_rows; i++)
-      CHECK(row_actual[i] == row_values[row_split ? order[i + post] : i]);
-    for (i = 0; i < rows; i++) row_values[i] = matrix_random64();
+      CHECK(matrix_vec_eq(row_actual[i], row_values[row_split ? order[i + post] : i]));
+    for (i = 0; i < rows; i++) row_values[i] = matrix_random_vec();
     if (row_split) {
-      for (i = 0; i < post; i++) row_values[order[i]] = 0;
+      for (i = 0; i < post; i++) row_values[order[i]] = nla_vec_zero();
       for (i = 0; i < matrix.iteration_rows; i++) row_input[i] = row_values[order[i + post]];
-    } else memcpy(row_input, row_values, (size_t)rows * sizeof(uint64_t));
-    matrix_reference_transpose(count, dense, cols, row_values, want);
+    } else memcpy(row_input, row_values, (size_t)rows * sizeof(nla_vec_t));
+    matrix_reference_transpose_vec(count, dense, cols, row_values, want);
     nla_matrix_mul_transpose(&matrix, row_input, got, table);
-    CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
-    matrix_reference_mul(rows, count, dense, cols, input, row_values);
-    if (row_split) for (i = 0; i < post; i++) row_values[order[i]] = 0;
-    matrix_reference_transpose(count, dense, cols, row_values, want);
+    CHECK(memcmp(want, got, (size_t)count * sizeof(nla_vec_t)) == 0);
+    matrix_reference_mul_vec(rows, count, dense, cols, input, row_values);
+    if (row_split) for (i = 0; i < post; i++) row_values[order[i]] = nla_vec_zero();
+    matrix_reference_transpose_vec(count, dense, cols, row_values, want);
     nla_matrix_mul_symmetric(&matrix, input, got, row_actual, table);
-    CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
+    CHECK(memcmp(want, got, (size_t)count * sizeof(nla_vec_t)) == 0);
 #ifdef PSIQS
     if (!matrix.packed) {
       uint32_t threads;
       for (threads = 2; threads <= 4; threads++) {
-        uint64_t small[64], inner[64] = {0}, actual_inner[64];
-        uint64_t keep = threads == 2 ? 0 : threads == 3 ? UINT64_MAX
-                                                        : UINT64_C(0x55aaff00aa55ff00);
+        nla_vec_t small[NLA_VBITS], inner[NLA_VBITS], actual_inner[NLA_VBITS];
+        nla_vec_t keep = threads == 2 ? nla_vec_zero()
+                       : threads == 3 ? nla_vec_ones()
+                                      : matrix_random_vec();
         unsigned int bit;
+        memset(inner, 0, sizeof(inner));
         matrix.pool = nla_pool_create(&matrix, threads);
         CHECK(matrix.pool != NULL && matrix.pool->nthreads == threads);
         nla_matrix_mul_symmetric(&matrix, input, got, row_actual, table);
-        CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
-        for (bit = 0; bit < 64; bit++) small[bit] = matrix_random64();
+        CHECK(memcmp(want, got, (size_t)count * sizeof(nla_vec_t)) == 0);
+        for (bit = 0; bit < NLA_VBITS; bit++) small[bit] = matrix_random_vec();
         for (c = 0; c < count; c++) {
-          uint64_t value = 0, bits = input[c];
-          for (bit = 0; bit < 64; bit++) {
-            if (bits & (UINT64_C(1) << bit)) value ^= small[bit];
-            if (input[c] & (UINT64_C(1) << bit)) inner[bit] ^= want[c];
+          nla_vec_t value = nla_vec_zero();
+          for (bit = 0; bit < NLA_VBITS; bit++) {
+            if (nla_vec_test_bit(input[c], bit)) {
+              value = nla_vec_xor(value, small[bit]);
+              inner[bit] = nla_vec_xor(inner[bit], want[c]);
+            }
           }
-          got[c] = (input[c] & keep) ^ value;
+          got[c] = nla_vec_xor(nla_vec_and(input[c], keep), value);
         }
         nla_solver_inner_product(&matrix, input, want, actual_inner, table);
         CHECK(memcmp(inner, actual_inner, sizeof(inner)) == 0);
         /* Seed the distinct destination before masked accumulation. */
-        memcpy(want, input, (size_t)count * sizeof(uint64_t));
+        memcpy(want, input, (size_t)count * sizeof(nla_vec_t));
         nla_solver_vector_acc(&matrix, input, small, want, keep, table);
-        CHECK(memcmp(want, got, (size_t)count * sizeof(uint64_t)) == 0);
+        CHECK(memcmp(want, got, (size_t)count * sizeof(nla_vec_t)) == 0);
         nla_pool_destroy(matrix.pool); matrix.pool = NULL;
         /* Restore the symmetric reference for the next thread count. */
-        matrix_reference_transpose(count, dense, cols, row_values, want);
+        matrix_reference_transpose_vec(count, dense, cols, row_values, want);
       }
     }
 #endif
@@ -549,7 +597,7 @@ static void matrix_rng(void) {
     for (j = 0; j < 2; j++) {
       uint64_t mask, *deps = nla_block_lanczos_once(&matrix, &state, &mask, 0, NULL);
       CHECK(state == vectors[i].seed +
-            (uint64_t)(j + 1U) * matrix.ncols * increment);
+            (uint64_t)(j + 1U) * (uint64_t)NLA_VWORDS * matrix.ncols * increment);
       if (deps != NULL)
         matrix_verify_dependencies(101, 165, 0, cols, deps, mask);
       free(deps);
@@ -613,6 +661,79 @@ static void matrix_degenerate(void) {
   cols[0].weight = 1; cols[0].data = &row;
   nullrows = la_dense_nullspace(1, 1, cols, &mask);
   CHECK(nullrows == NULL && mask == 0);
+  nullrows = la_block_lanczos(1, 0, 1, cols, 0, &mask, 0);
+  CHECK(nullrows == NULL && mask == 0);
+  cols[0].weight = 0; cols[0].data = NULL;
+  nullrows = la_block_lanczos(0, 0, 3, cols, 0, &mask, 0);
+  CHECK(mask == UINT64_C(7));
+  matrix_verify_dependencies(0, 3, 0, cols, nullrows, mask); free(nullrows);
+
+  /* Uncompacted sparse matrix (active < NLA_PACK_MIN_ROWS with nrows, ncols > active):
+   * rank_bound must use active_rows - post_rows, not uncompacted iteration_rows. */
+  {
+    const unsigned long nrows = 2000UL, active = 129UL, ncols = 300UL;
+    la_col_t *ucols = (la_col_t *)check_allocate(ncols, sizeof(*ucols));
+    la_lanczos_stats_t stats;
+    unsigned long c, k;
+    case_name = "uncompacted-active-rank-bound";
+    for (c = 0; c < ncols; c++) {
+      uint32_t buf[6], w = 0, r;
+      buf[w++] = (uint32_t)((c % active) * 15UL);
+      for (k = 0; k < 5UL; k++) {
+        uint32_t cand = (uint32_t)((matrix_random() % active) * 15UL);
+        int dup = 0;
+        for (r = 0; r < w; r++) if (buf[r] == cand) { dup = 1; break; }
+        if (!dup) buf[w++] = cand;
+      }
+      ucols[c].orig = (uint32_t)c;
+      ucols[c].weight = w;
+      ucols[c].data = (uint32_t *)check_allocate(w, sizeof(uint32_t));
+      memcpy(ucols[c].data, buf, (size_t)w * sizeof(uint32_t));
+    }
+    nullrows = la_block_lanczos_report(nrows, 0, ncols, ucols,
+                                       UINT64_C(0x13579bdf2468ace0), &mask,
+                                       0, 0, 1U, &stats);
+    matrix_verify_dependencies(nrows, ncols, 0, ucols, nullrows, mask);
+    CHECK(stats.attempts == 1U);
+    free(nullrows);
+    matrix_free(ucols, ncols);
+  }
+
+  /* Tall matrix (ncols < active_rows) with dependent columns in the kernel. */
+  {
+    const unsigned long nrows = 200UL, ncols = 140UL, basis_cols = 120UL;
+    la_col_t *tcols = (la_col_t *)check_allocate(ncols, sizeof(*tcols));
+    unsigned long c, k;
+    case_name = "tall-matrix-dependent-columns";
+    for (c = 0; c < basis_cols; c++) {
+      uint32_t buf[8], w = 0, r;
+      buf[w++] = (uint32_t)c;
+      if (c < nrows - basis_cols)
+        buf[w++] = (uint32_t)(basis_cols + c);
+      for (k = 0; k < 5UL; k++) {
+        uint32_t cand = (uint32_t)(matrix_random() % nrows);
+        int dup = 0;
+        for (r = 0; r < w; r++) if (buf[r] == cand) { dup = 1; break; }
+        if (!dup) buf[w++] = cand;
+      }
+      tcols[c].orig = (uint32_t)c;
+      tcols[c].weight = w;
+      tcols[c].data = (uint32_t *)check_allocate(w, sizeof(uint32_t));
+      memcpy(tcols[c].data, buf, (size_t)w * sizeof(uint32_t));
+    }
+    for (c = basis_cols; c < ncols; c++) {
+      unsigned long src = c - basis_cols;
+      tcols[c].orig = (uint32_t)c;
+      tcols[c].weight = tcols[src].weight;
+      tcols[c].data = (uint32_t *)check_allocate(tcols[c].weight, sizeof(uint32_t));
+      memcpy(tcols[c].data, tcols[src].data, tcols[c].weight * sizeof(uint32_t));
+    }
+    nullrows = la_block_lanczos(nrows, 0, ncols, tcols,
+                                UINT64_C(0x2468ace013579bdf), &mask, 0);
+    matrix_verify_dependencies(nrows, ncols, 0, tcols, nullrows, mask);
+    free(nullrows);
+    matrix_free(tcols, ncols);
+  }
 }
 
 /* Thin matrices exercise real wide indices without allocating an FB-sized
@@ -623,24 +744,24 @@ static void matrix_index_limits(void) {
   const uint32_t first_tail = 1021U;
   uint32_t prefix[1021], tail[3] = {1021U, 1022U, 1023U};
   la_col_t *cols = (la_col_t *)check_allocate(columns, sizeof(*cols));
-  uint64_t *input = (uint64_t *)check_allocate(columns, sizeof(*input));
-  uint64_t *output = (uint64_t *)check_allocate(columns, sizeof(*output));
-  uint64_t *scratch = (uint64_t *)check_allocate(rows, sizeof(*scratch));
-  uint64_t *table;
+  nla_vec_t *input = (nla_vec_t *)check_allocate(columns, sizeof(*input));
+  nla_vec_t *output = (nla_vec_t *)check_allocate(columns, sizeof(*output));
+  nla_vec_t *scratch = (nla_vec_t *)check_allocate(rows, sizeof(*scratch));
+  nla_vec_t *table;
   nla_matrix_t matrix;
   unsigned long i;
   case_name = "wide-column-and-22-bit-row-indices";
   for (i = 0; i < first_tail; i++) prefix[i] = (uint32_t)i;
-  cols[0].data = prefix; cols[0].weight = first_tail; input[0] = 8U;
+  cols[0].data = prefix; cols[0].weight = first_tail; input[0] = matrix_vec_u64(8U);
   for (i = 0; i < 3UL; i++) {
     unsigned long column = 65535UL + i;
     cols[column].orig = (uint32_t)column;
     cols[column].weight = 1; cols[column].data = tail + i;
-    input[column] = UINT64_C(1) << i;
+    input[column] = matrix_vec_u64(UINT64_C(1) << i);
   }
   nla_matrix_init(&matrix, rows, 0, columns, cols, 48, 1U, 0);
-  table = (uint64_t *)check_allocate(
-      (size_t)(matrix.dense_slabs != 0 ? matrix.dense_slabs : 1U) * (8U * 256U),
+  table = (nla_vec_t *)check_allocate(
+      matrix_table_slabs(matrix.dense_slabs) * (8U * 256U),
       sizeof(*table));
   CHECK(matrix.active_rows == rows && !matrix.packed);
   CHECK(matrix.row_columns == NULL && matrix.post_rows == 48U);
@@ -654,8 +775,9 @@ static void matrix_index_limits(void) {
   }
   nla_matrix_mul(&matrix, input, scratch, table);
   for (i = 0; i < matrix.iteration_rows; i++)
-    CHECK(scratch[i] == (i < first_tail - 48U ? 8U
-                           : UINT64_C(1) << (i - (first_tail - 48U))));
+    CHECK(matrix_vec_eq(scratch[i],
+                        matrix_vec_u64(i < first_tail - 48U ? 8U
+                           : UINT64_C(1) << (i - (first_tail - 48U)))));
   nla_matrix_mul_transpose(&matrix, scratch, output, table);
   CHECK(memcmp(input, output, columns * sizeof(*output)) == 0);
   nla_matrix_mul_symmetric(&matrix, input, output, scratch, table);
@@ -674,9 +796,12 @@ static void matrix_index_limits(void) {
         (unsigned long)SIQS_PACKED_FACTOR_ROW_MASK + 1UL;
     uint32_t indices[3] = {0U, 65536U, SIQS_PACKED_FACTOR_ROW_MASK};
     la_col_t thin[3];
-    uint64_t values[3] = {1U, 2U, 4U}, actual[3];
+    nla_vec_t values[3], actual[3];
+    values[0] = matrix_vec_u64(1U);
+    values[1] = matrix_vec_u64(2U);
+    values[2] = matrix_vec_u64(4U);
     memset(thin, 0, sizeof(thin));
-    scratch = (uint64_t *)check_allocate(maximum_rows, sizeof(*scratch));
+    scratch = (nla_vec_t *)check_allocate(maximum_rows, sizeof(*scratch));
     for (i = 0; i < 3UL; i++) {
       thin[i].orig = (uint32_t)i;
       thin[i].weight = 1; thin[i].data = indices + i;
@@ -686,9 +811,10 @@ static void matrix_index_limits(void) {
     CHECK(!matrix.packed && matrix.iteration_rows == maximum_rows);
     nla_matrix_mul(&matrix, values, scratch, table);
     for (i = 0; i < maximum_rows; i++)
-      CHECK(scratch[i] == (i == indices[0] ? values[0]
+      CHECK(matrix_vec_eq(scratch[i],
+                          i == indices[0] ? values[0]
                           : i == indices[1] ? values[1]
-                          : i == indices[2] ? values[2] : 0U));
+                          : i == indices[2] ? values[2] : nla_vec_zero()));
     nla_matrix_mul_transpose(&matrix, scratch, actual, table);
     CHECK(memcmp(values, actual, sizeof(actual)) == 0);
     nla_matrix_mul_symmetric(&matrix, values, actual, scratch, table);
@@ -846,7 +972,8 @@ static void matrix_threaded_dense_solver_case(unsigned long rows,
  * across serial unpacked, pthread scatter, and pthread CSR gather solves. */
 static void matrix_multislab_dense_case(void) {
   const unsigned long rows = 1088UL;   /* >= NLA_PACK_MIN_ROWS (1024) */
-  const unsigned long count = 20544UL; /* > NLA_PACK_MAX_COLS (18432), max_slabs = 5 */
+  const unsigned long count = 24640UL; /* > NLA_PACK_MAX_COLS (18432), cap >= 3 at 8192/slab */
+  const unsigned long dense_head = (unsigned long)NLA_POST_ROWS + 192UL;
   la_col_t *cols = (la_col_t *)check_allocate(count, sizeof(la_col_t));
   uint32_t *scratch = (uint32_t *)check_allocate(rows, sizeof(uint32_t));
   unsigned long c, r;
@@ -862,15 +989,15 @@ static void matrix_multislab_dense_case(void) {
   case_name = "multislab-dense-packing";
   for (c = 0; c < count; c++) {
     uint32_t w = 0;
-    /* Rows 0..223 (~25% occupancy) -> 32 post + 3*64 = 192 packed dense rows. */
-    for (r = 0; r < 224UL; r++)
+    /* Rows 0..dense_head-1 (~25% occupancy) -> post rows + 3*64 = 192 packed dense rows. */
+    for (r = 0; r < dense_head; r++)
       if ((matrix_random64() & 3U) == 0U)
         scratch[w++] = (uint32_t)r;
-    /* Sparse tail rows 224..1087 (~1.5% occupancy + 1 coverage hit). */
-    scratch[w++] = (uint32_t)(224UL + (c % (rows - 224UL)));
+    /* Sparse tail rows dense_head..1087 (~1.5% occupancy + 1 coverage hit). */
+    scratch[w++] = (uint32_t)(dense_head + (c % (rows - dense_head)));
     for (r = 0; r < 12UL; r++) {
-      uint32_t sr = (uint32_t)(224UL + (matrix_random64() % (rows - 224UL)));
-      if (sr != (uint32_t)(224UL + (c % (rows - 224UL)))) {
+      uint32_t sr = (uint32_t)(dense_head + (matrix_random64() % (rows - dense_head)));
+      if (sr != (uint32_t)(dense_head + (c % (rows - dense_head)))) {
         uint32_t k, dup = 0;
         for (k = 0; k < w; k++)
           if (scratch[k] == sr) { dup = 1; break; }
@@ -966,34 +1093,34 @@ static void matrix_multislab_dense_case(void) {
   matrix_free(cols, count);
 }
 
-/* Explicitly exercise 65535-row u16 slab CSC and hybrid u16/u32 CSR across
- * serial, pthread scatter, and pthread hybrid CSR gather kernels. */
+/* Explicitly exercise u16 slab CSC and hybrid u16/u32 CSR across serial,
+ * pthread scatter, and pthread hybrid CSR gather kernels. */
 static void matrix_u16_slab_case(void) {
-  const unsigned long rows = 70000UL;      /* > 65535 -> 2 row slabs at default */
-  const unsigned long count = rows + 64UL; /* 70064 -> 2 col slabs at default */
+  const unsigned long rows = 70000UL;      /* > 65535 (2 slabs at 64-bit, 3 at 128-bit) */
+  const unsigned long count = rows + 64UL; /* 70064 -> 2 or 3 col slabs */
   la_col_t *cols = (la_col_t *)check_allocate(count, sizeof(la_col_t));
   uint32_t *scratch = (uint32_t *)check_allocate(64U, sizeof(uint32_t));
   uint32_t *rcounts = (uint32_t *)check_allocate(rows, sizeof(uint32_t));
   uint32_t *rmap = (uint32_t *)check_allocate(rows, sizeof(uint32_t));
   nla_row_info_t *rinfo = (nla_row_info_t *)check_allocate(rows, sizeof(*rinfo));
   unsigned long active = 0, c, r;
-  uint64_t *input = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  uint64_t *ref_y, *ref_out, *got_y, *got_out, *table;
+  nla_vec_t *input = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  nla_vec_t *ref_y, *ref_out, *got_y, *got_out, *table;
   nla_matrix_t matrix;
 
   case_name = "u16-slab-csc-and-hybrid-csr";
   for (c = 0; c < count; c++) {
     uint32_t w = 0, k;
-    /* Dense head rows 0..95 (~40% occupancy -> 32 post + 64 dense). */
+    /* Top-128 highest-incidence head rows 0..127 -> post + dense slabs. */
     for (r = 0; r < 4U; r++)
-      scratch[w++] = (uint32_t)((c * 7UL + r * 23UL) % 96UL);
-    /* 1200 high-degree sparse rows 96..1295 (~4 entries/col -> deg ~230 >= 32 -> u16 CSR). */
+      scratch[w++] = (uint32_t)((c * 7UL + r * 23UL) % 128UL);
+    /* 1200 high-degree sparse rows 128..1327 (~4 entries/col -> deg ~230 -> u16 CSR). */
     for (r = 0; r < 4U; r++)
-      scratch[w++] = (uint32_t)(96UL + ((c * 13UL + r * 293UL) % 1200UL));
-    /* Tail sparse rows 1296..rows-1 (~6 entries/col -> deg ~6 < 32 -> u32 CSR). */
-    scratch[w++] = (uint32_t)(1296UL + (c % (rows - 1296UL)));
+      scratch[w++] = (uint32_t)(128UL + ((c * 13UL + r * 293UL) % 1200UL));
+    /* Tail sparse rows 1328..rows-1 (~6 entries/col -> deg ~6 -> u32 CSR). */
+    scratch[w++] = (uint32_t)(1328UL + (c % (rows - 1328UL)));
     for (r = 0; r < 5U; r++)
-      scratch[w++] = (uint32_t)(1296UL + ((c * 17UL + r * 9973UL + 1U) % (rows - 1296UL)));
+      scratch[w++] = (uint32_t)(1328UL + ((c * 17UL + r * 9973UL + 1U) % (rows - 1328UL)));
     /* Deduplicate scratch[0..w-1]. */
     for (r = 0; r < w; r++) {
       for (k = r + 1U; k < w; k++) {
@@ -1008,7 +1135,7 @@ static void matrix_u16_slab_case(void) {
     cols[c].data = (uint32_t *)check_allocate(w, sizeof(uint32_t));
     memcpy(cols[c].data, scratch, (size_t)w * sizeof(uint32_t));
     for (k = 0; k < w; k++) rcounts[scratch[k]]++;
-    input[c] = matrix_random64();
+    input[c] = matrix_random_vec();
   }
   free(scratch);
 
@@ -1030,16 +1157,19 @@ static void matrix_u16_slab_case(void) {
 #if NLA_USE_U16_SLABS && NLA_U16_SLAB_SIZE == 65535UL && NLA_U16_CSC_MIN_AVG <= 4U
   CHECK(matrix.csc_rows != NULL && matrix.csc_nslabs == 2UL);
   CHECK(matrix.owned_cols == NULL && matrix.owned_entries == NULL);
+#elif NLA_USE_U16_SLABS && NLA_U16_SLAB_SIZE == 32768UL && NLA_U16_CSC_MIN_AVG <= 2U
+  CHECK(matrix.csc_rows != NULL && matrix.csc_nslabs == 3UL);
+  CHECK(matrix.owned_cols == NULL && matrix.owned_entries == NULL);
 #elif !NLA_USE_U16_SLABS
   CHECK(matrix.csc_rows == NULL && matrix.owned_cols != NULL);
 #endif
-  ref_y = (uint64_t *)check_allocate(matrix.iteration_rows, sizeof(uint64_t));
-  got_y = (uint64_t *)check_allocate(matrix.iteration_rows, sizeof(uint64_t));
-  ref_out = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  got_out = (uint64_t *)check_allocate(count, sizeof(uint64_t));
-  table = (uint64_t *)check_allocate(
-      (size_t)(matrix.dense_slabs != 0 ? matrix.dense_slabs : 1U) * (8U * 256U),
-      sizeof(uint64_t));
+  ref_y = (nla_vec_t *)check_allocate(matrix.iteration_rows, sizeof(nla_vec_t));
+  got_y = (nla_vec_t *)check_allocate(matrix.iteration_rows, sizeof(nla_vec_t));
+  ref_out = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  got_out = (nla_vec_t *)check_allocate(count, sizeof(nla_vec_t));
+  table = (nla_vec_t *)check_allocate(
+      matrix_table_slabs(matrix.dense_slabs) * (8U * 256U),
+      sizeof(nla_vec_t));
 
   /* Reference B_iter * input and B_iter^T * ref_y directly from original cols. */
   for (c = 0; c < count; c++) {
@@ -1047,36 +1177,37 @@ static void matrix_u16_slab_case(void) {
     for (k = 0; k < cols[c].weight; k++) {
       uint32_t mapped = rmap[cols[c].data[k]];
       if (mapped >= matrix.post_rows)
-        ref_y[mapped - matrix.post_rows] ^= input[c];
+        ref_y[mapped - matrix.post_rows] =
+            nla_vec_xor(ref_y[mapped - matrix.post_rows], input[c]);
     }
   }
   for (c = 0; c < count; c++) {
     uint32_t k;
-    uint64_t acc = 0;
+    nla_vec_t acc = nla_vec_zero();
     for (k = 0; k < cols[c].weight; k++) {
       uint32_t mapped = rmap[cols[c].data[k]];
       if (mapped >= matrix.post_rows)
-        acc ^= ref_y[mapped - matrix.post_rows];
+        acc = nla_vec_xor(acc, ref_y[mapped - matrix.post_rows]);
     }
     ref_out[c] = acc;
   }
 
   /* Serial u16 slab CSC forward, transpose, and symmetric checks. */
   nla_matrix_mul(&matrix, input, got_y, table);
-  CHECK(memcmp(got_y, ref_y, (size_t)matrix.iteration_rows * sizeof(uint64_t)) == 0);
+  CHECK(memcmp(got_y, ref_y, (size_t)matrix.iteration_rows * sizeof(nla_vec_t)) == 0);
   nla_matrix_mul_transpose(&matrix, ref_y, got_out, table);
-  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(uint64_t)) == 0);
-  memset(got_out, 0, (size_t)count * sizeof(uint64_t));
+  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(nla_vec_t)) == 0);
+  memset(got_out, 0, (size_t)count * sizeof(nla_vec_t));
   nla_matrix_mul_symmetric(&matrix, input, got_out, got_y, table);
-  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(uint64_t)) == 0);
+  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(nla_vec_t)) == 0);
 
 #ifdef PSIQS
   /* Pthread 4T scatter on u16 slab CSC. */
   matrix.pool = nla_pool_create(&matrix, 4U);
   CHECK(matrix.pool != NULL && matrix.pool->nthreads == 4U && !matrix.pool->has_csr);
-  memset(got_out, 0, (size_t)count * sizeof(uint64_t));
+  memset(got_out, 0, (size_t)count * sizeof(nla_vec_t));
   nla_pool_mul_symmetric(matrix.pool, input, got_out, got_y, table);
-  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(uint64_t)) == 0);
+  CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(nla_vec_t)) == 0);
   nla_pool_destroy(matrix.pool);
   matrix.pool = NULL;
 
@@ -1094,8 +1225,8 @@ static void matrix_u16_slab_case(void) {
       }
     }
     CHECK(matrix.pool->has_csr);
-#if NLA_USE_U16_SLABS && NLA_U16_SLAB_SIZE == 65535UL
-    CHECK(matrix.pool->csr_nslabs == 2UL);
+#if NLA_USE_U16_SLABS && (NLA_U16_SLAB_SIZE == 65535UL || NLA_U16_SLAB_SIZE == 32768UL)
+    CHECK(matrix.pool->csr_nslabs == (NLA_U16_SLAB_SIZE == 65535UL ? 2UL : 3UL));
 #if NLA_U16_CSR_MIN_SLAB_ENTRIES == 0
     CHECK(matrix.pool->csr_split_row == matrix.sparse_rows);
     CHECK(matrix.pool->csr_u16_cols != NULL && matrix.pool->csr_cols == NULL);
@@ -1105,34 +1236,34 @@ static void matrix_u16_slab_case(void) {
     CHECK(matrix.pool->csr_u16_cols != NULL && matrix.pool->csr_cols != NULL);
 #endif
 #endif
-    memset(got_out, 0, (size_t)count * sizeof(uint64_t));
+    memset(got_out, 0, (size_t)count * sizeof(nla_vec_t));
     nla_pool_mul_symmetric(matrix.pool, input, got_out, got_y, table);
-    CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(uint64_t)) == 0);
+    CHECK(memcmp(got_out, ref_out, (size_t)count * sizeof(nla_vec_t)) == 0);
     nla_pool_destroy(matrix.pool);
     matrix.pool = NULL;
   }
-  /* Also exercise (owned_cols != NULL, split_row > 0): rows <= 65535 with
-   * ncols > 65535 builds hybrid u16/u32 CSR directly from u32 owned_cols. */
+  /* Also exercise (owned_cols != NULL, split_row > 0): rows <= slab_size with
+   * ncols > slab_size builds hybrid u16/u32 CSR directly from u32 owned_cols. */
   if ((uint64_t)(NLA_CSR_MAX_BYTES) == 0) {
     const unsigned long srows = 1200UL;
     const unsigned long scols = 66000UL;
     la_col_t *sc = (la_col_t *)check_allocate(scols, sizeof(la_col_t));
-    uint64_t *sin = (uint64_t *)check_allocate(scols, sizeof(uint64_t));
-    uint64_t *sref = (uint64_t *)check_allocate(scols, sizeof(uint64_t));
-    uint64_t *sgot = (uint64_t *)check_allocate(scols, sizeof(uint64_t));
-    uint64_t *sy, *stbl;
+    nla_vec_t *sin = (nla_vec_t *)check_allocate(scols, sizeof(nla_vec_t));
+    nla_vec_t *sref = (nla_vec_t *)check_allocate(scols, sizeof(nla_vec_t));
+    nla_vec_t *sgot = (nla_vec_t *)check_allocate(scols, sizeof(nla_vec_t));
+    nla_vec_t *sy, *stbl;
     nla_matrix_t sm;
     uint32_t t;
     for (c = 0; c < scols; c++) {
       uint32_t buf[10], w = 0, j, k;
-      /* Dense head 0..95 + 200 high-deg rows 96..295 (deg ~660 >= 32 -> u16 CSR)
-       * + sparse tail 296..1199 (deg <= 16 -> u32 CSR). */
-      buf[w++] = (uint32_t)(c % 96UL);
-      buf[w++] = (uint32_t)((c * 5UL + 17UL) % 96UL);
-      buf[w++] = (uint32_t)(96UL + (c % 200UL));
-      buf[w++] = (uint32_t)(96UL + ((c * 11UL + 7UL) % 200UL));
+      /* Dense head 0..127 + 200 high-deg rows 128..327 (deg ~660 -> u16 CSR)
+       * + sparse tail 328..1199 (deg <= 16 -> u32 CSR). */
+      buf[w++] = (uint32_t)(c % 128UL);
+      buf[w++] = (uint32_t)((c * 5UL + 17UL) % 128UL);
+      buf[w++] = (uint32_t)(128UL + (c % 200UL));
+      buf[w++] = (uint32_t)(128UL + ((c * 11UL + 7UL) % 200UL));
       if ((c & 7UL) == 0)
-        buf[w++] = (uint32_t)(296UL + ((c >> 3) % (srows - 296UL)));
+        buf[w++] = (uint32_t)(328UL + ((c >> 3) % (srows - 328UL)));
       for (j = 0; j < w; j++)
         for (k = j + 1U; k < w; k++)
           if (buf[k] == buf[j]) { buf[k] = buf[--w]; k--; }
@@ -1140,17 +1271,17 @@ static void matrix_u16_slab_case(void) {
       sc[c].weight = w;
       sc[c].data = (uint32_t *)check_allocate(w, sizeof(uint32_t));
       memcpy(sc[c].data, buf, (size_t)w * sizeof(uint32_t));
-      sin[c] = matrix_random64();
+      sin[c] = matrix_random_vec();
     }
     nla_matrix_init(&sm, srows, 0, scols, sc, NLA_POST_ROWS, 8U, 0);
     CHECK(!sm.packed && sm.dense_bits != NULL && sm.owned_cols != NULL);
-#if NLA_U16_SLAB_SIZE == 65535UL
+#if NLA_U16_SLAB_SIZE == 65535UL || NLA_U16_SLAB_SIZE == 32768UL
     CHECK(sm.csc_rows == NULL);
 #endif
-    sy = (uint64_t *)check_allocate(sm.iteration_rows, sizeof(uint64_t));
-    stbl = (uint64_t *)check_allocate(
-        (size_t)(sm.dense_slabs != 0 ? sm.dense_slabs : 1U) * (8U * 256U),
-        sizeof(uint64_t));
+    sy = (nla_vec_t *)check_allocate(sm.iteration_rows, sizeof(nla_vec_t));
+    stbl = (nla_vec_t *)check_allocate(
+        matrix_table_slabs(sm.dense_slabs) * (8U * 256U),
+        sizeof(nla_vec_t));
     nla_matrix_mul_symmetric(&sm, sin, sref, sy, stbl);
     sm.pool = nla_pool_create(&sm, 8U);
     CHECK(sm.pool != NULL && sm.pool->nthreads == 8U);
@@ -1162,13 +1293,13 @@ static void matrix_u16_slab_case(void) {
       }
     }
     CHECK(sm.pool->has_csr);
-#if NLA_USE_U16_SLABS && NLA_U16_SLAB_SIZE == 65535UL && NLA_U16_CSR_MIN_SLAB_ENTRIES == 16U
-    CHECK(sm.pool->csr_nslabs == 2UL);
+#if NLA_USE_U16_SLABS && (NLA_U16_SLAB_SIZE == 65535UL || NLA_U16_SLAB_SIZE == 32768UL) && NLA_U16_CSR_MIN_SLAB_ENTRIES == 16U
+    CHECK(sm.pool->csr_nslabs == (NLA_U16_SLAB_SIZE == 65535UL ? 2UL : 3UL));
     CHECK(sm.pool->csr_split_row > 0UL && sm.pool->csr_split_row < sm.sparse_rows);
     CHECK(sm.pool->csr_u16_cols != NULL && sm.pool->csr_cols != NULL);
 #endif
     nla_pool_mul_symmetric(sm.pool, sin, sgot, sy, stbl);
-    CHECK(memcmp(sgot, sref, (size_t)scols * sizeof(uint64_t)) == 0);
+    CHECK(memcmp(sgot, sref, (size_t)scols * sizeof(nla_vec_t)) == 0);
     nla_pool_destroy(sm.pool);
     nla_matrix_clear(&sm);
     free(stbl); free(sy); free(sgot); free(sref); free(sin);

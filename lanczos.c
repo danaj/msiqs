@@ -70,7 +70,20 @@
 #define NLA_PACK_MAX_COLS 18432UL
 #endif
 #endif
+#ifndef NLA_VBITS
+#define NLA_VBITS 128U
+#endif
+#if NLA_VBITS != 64 && NLA_VBITS != 128
+#error "NLA_VBITS must be 64 or 128"
+#endif
+#define NLA_VWORDS (NLA_VBITS / 64U)
+#ifndef NLA_POST_ROWS
+#if NLA_VBITS == 128
+#define NLA_POST_ROWS 64U
+#else
 #define NLA_POST_ROWS 32U
+#endif
+#endif
 #define NLA_PACKED_DENSE_ROWS 64U
 /* Dynamic multi-slab dense packing beyond the initial 64 rows: pack each
  * additional 64-row slab whose average occupancy is >= 1/NLA_DENSE_MIN_OCC_DENOM
@@ -80,23 +93,35 @@
 #define NLA_DENSE_MIN_OCC_DENOM 9U
 #endif
 #ifndef NLA_DENSE_COLS_PER_SLAB
+#if NLA_VBITS == 128
+#define NLA_DENSE_COLS_PER_SLAB 8192UL
+#else
 #define NLA_DENSE_COLS_PER_SLAB 4096UL
 #endif
-/* 65535-row u16 slab CSC and hybrid u16/u32 CSR for large unpacked matrices:
- * halves sparse index bandwidth and keeps each 64K-entry vector slice (512 KiB)
- * L2-resident.  Using 65535 (not 65536) guarantees uint16_t per-slab counts
- * never overflow.  Set -DNLA_USE_U16_SLABS=0 to keep plain uint32_t storage. */
+#endif
+/* u16 slab CSC and hybrid u16/u32 CSR for large unpacked matrices:
+ * halves sparse index bandwidth and keeps each vector slice (~512 KiB)
+ * L2-resident (65535 rows for 64-bit vectors, 32768 for 128-bit vectors).
+ * Set -DNLA_USE_U16_SLABS=0 to keep plain uint32_t storage. */
 #ifndef NLA_USE_U16_SLABS
 #define NLA_USE_U16_SLABS 1
 #endif
 #ifndef NLA_U16_SLAB_SIZE
+#if NLA_VBITS == 128
+#define NLA_U16_SLAB_SIZE 32768UL
+#else
 #define NLA_U16_SLAB_SIZE 65535UL
+#endif
 #endif
 #if NLA_U16_SLAB_SIZE < 256 || NLA_U16_SLAB_SIZE > 65535
 #error "NLA_U16_SLAB_SIZE must be between 256 and 65535"
 #endif
 #ifndef NLA_U16_CSC_MIN_AVG
+#if NLA_U16_SLAB_SIZE <= 32768UL
+#define NLA_U16_CSC_MIN_AVG 2U
+#else
 #define NLA_U16_CSC_MIN_AVG 4U
+#endif
 #endif
 #define NLA_DENSE_PANEL_BITS 8U
 #if NLA_DENSE_PANEL_BITS < 2 || NLA_DENSE_PANEL_BITS > 8
@@ -156,7 +181,8 @@ static unsigned long nla_ceil_div(unsigned long value,
 
 static void *nla_malloc(size_t count, size_t item_size) {
   size_t bytes = nla_array_bytes(count, item_size);
-  void *p = malloc(bytes != 0 ? bytes : 1);
+  size_t alloc = bytes != 0 ? bytes : (item_size != 0 ? item_size : 1U);
+  void *p = malloc(alloc);
   if (p == NULL)
     croak("lanczos: unable to allocate memory");
   return p;
@@ -197,6 +223,86 @@ static uint64_t nla_rand64(uint64_t *state) {
   z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
   return z ^ (z >> 31);
 }
+
+#if NLA_VBITS == 64
+typedef uint64_t nla_vec_t;
+
+static INLINE nla_vec_t nla_vec_zero(void) { return UINT64_C(0); }
+static INLINE nla_vec_t nla_vec_ones(void) { return UINT64_MAX; }
+static INLINE nla_vec_t nla_vec_xor(nla_vec_t a, nla_vec_t b) { return a ^ b; }
+static INLINE nla_vec_t nla_vec_and(nla_vec_t a, nla_vec_t b) { return a & b; }
+static INLINE nla_vec_t nla_vec_or(nla_vec_t a, nla_vec_t b) { return a | b; }
+static INLINE int nla_vec_is_zero(nla_vec_t a) { return a == UINT64_C(0); }
+static INLINE int nla_vec_is_ones(nla_vec_t a) { return a == UINT64_MAX; }
+static INLINE nla_vec_t nla_vec_bit(unsigned int bit) { return NLA_BIT(bit); }
+static INLINE int nla_vec_test_bit(nla_vec_t a, unsigned int bit) {
+  return (a & NLA_BIT(bit)) != UINT64_C(0);
+}
+static INLINE nla_vec_t nla_vec_set_bit(nla_vec_t a, unsigned int bit) {
+  return a | NLA_BIT(bit);
+}
+static INLINE nla_vec_t nla_vec_flip_bit(nla_vec_t a, unsigned int bit) {
+  return a ^ NLA_BIT(bit);
+}
+static INLINE nla_vec_t nla_vec_rand(uint64_t *state) {
+  return nla_rand64(state);
+}
+#else
+typedef struct {
+  uint64_t w[2];
+} nla_vec_t;
+
+static INLINE nla_vec_t nla_vec_make(uint64_t w0, uint64_t w1) {
+  nla_vec_t r;
+  r.w[0] = w0;
+  r.w[1] = w1;
+  return r;
+}
+static INLINE nla_vec_t nla_vec_zero(void) {
+  return nla_vec_make(UINT64_C(0), UINT64_C(0));
+}
+static INLINE nla_vec_t nla_vec_ones(void) {
+  return nla_vec_make(UINT64_MAX, UINT64_MAX);
+}
+static INLINE nla_vec_t nla_vec_xor(nla_vec_t a, nla_vec_t b) {
+  return nla_vec_make(a.w[0] ^ b.w[0], a.w[1] ^ b.w[1]);
+}
+static INLINE nla_vec_t nla_vec_and(nla_vec_t a, nla_vec_t b) {
+  return nla_vec_make(a.w[0] & b.w[0], a.w[1] & b.w[1]);
+}
+static INLINE nla_vec_t nla_vec_or(nla_vec_t a, nla_vec_t b) {
+  return nla_vec_make(a.w[0] | b.w[0], a.w[1] | b.w[1]);
+}
+static INLINE int nla_vec_is_zero(nla_vec_t a) {
+  return (a.w[0] | a.w[1]) == UINT64_C(0);
+}
+static INLINE int nla_vec_is_ones(nla_vec_t a) {
+  return (a.w[0] & a.w[1]) == UINT64_MAX;
+}
+static INLINE nla_vec_t nla_vec_bit(unsigned int bit) {
+  return bit < 64U ? nla_vec_make(NLA_BIT(bit), UINT64_C(0))
+                   : nla_vec_make(UINT64_C(0), NLA_BIT(bit - 64U));
+}
+static INLINE int nla_vec_test_bit(nla_vec_t a, unsigned int bit) {
+  return (bit < 64U ? (a.w[0] & NLA_BIT(bit))
+                    : (a.w[1] & NLA_BIT(bit - 64U))) != UINT64_C(0);
+}
+static INLINE nla_vec_t nla_vec_set_bit(nla_vec_t a, unsigned int bit) {
+  if (bit < 64U) a.w[0] |= NLA_BIT(bit);
+  else           a.w[1] |= NLA_BIT(bit - 64U);
+  return a;
+}
+static INLINE nla_vec_t nla_vec_flip_bit(nla_vec_t a, unsigned int bit) {
+  if (bit < 64U) a.w[0] ^= NLA_BIT(bit);
+  else           a.w[1] ^= NLA_BIT(bit - 64U);
+  return a;
+}
+static INLINE nla_vec_t nla_vec_rand(uint64_t *state) {
+  uint64_t lo = nla_rand64(state);
+  uint64_t hi = nla_rand64(state);
+  return nla_vec_make(lo, hi);
+}
+#endif
 
 static int nla_compare_columns(const void *a, const void *b) {
   const la_col_t *x = (const la_col_t *)a;
@@ -809,7 +915,7 @@ static void nla_matrix_init(nla_matrix_t *matrix,
   if (dense_rows > nrows)
     croak("lanczos: dense row count exceeds matrix row count");
   if (post_rows > 64U)
-    croak("lanczos: post row count exceeds block width");
+    croak("lanczos: post row count exceeds uint64_t width");
   if (nrows > UINT32_MAX || ncols > UINT32_MAX)
     croak("lanczos: matrix dimensions exceed internal index range");
 
@@ -880,7 +986,7 @@ static void nla_matrix_init(nla_matrix_t *matrix,
     if (max_slabs >= 2UL) {
       unsigned long row_limit = (matrix->iteration_rows - 1UL) / 64UL;
       size_t mem_limit = ((size_t)-1 / sizeof(uint64_t)) / (size_t)ncols;
-      size_t tbl_limit = ((size_t)-1 / sizeof(uint64_t)) / (8U * 256U);
+      size_t tbl_limit = ((size_t)-1 / sizeof(nla_vec_t)) / (8U * 256U);
       unsigned long s;
       if (max_slabs > row_limit) max_slabs = row_limit;
       if (max_slabs > (unsigned long)(UINT32_MAX / 64U))
@@ -1112,89 +1218,86 @@ static void nla_matrix_clear(nla_matrix_t *matrix) {
 
 /* Build contiguous table halves: each new half adds one basis row.
  * This retains 255 XORs per byte while allowing SIMD across independent entries. */
-static void nla_precompute_small(const uint64_t *RESTRICT matrix,
-                                  uint64_t *RESTRICT table) {
+static void nla_precompute_u64(const nla_vec_t *RESTRICT matrix,
+                               nla_vec_t *RESTRICT table) {
   unsigned int byte;
   for (byte = 0; byte < 8U; byte++) {
-    uint64_t *byte_table = table + byte * 256U;
+    nla_vec_t *byte_table = table + byte * 256U;
     unsigned int bit;
-    byte_table[0] = 0;
+    byte_table[0] = nla_vec_zero();
     for (bit = 0; bit < 8U; bit++) {
       unsigned int half = 1U << bit;
-      uint64_t value = matrix[byte * 8U + bit];
+      nla_vec_t value = matrix[byte * 8U + bit];
       unsigned int i;
       for (i = 0; i < half; i++)
-        byte_table[half + i] = byte_table[i] ^ value;
+        byte_table[half + i] = nla_vec_xor(byte_table[i], value);
     }
   }
 }
 
-static uint64_t nla_apply_small(uint64_t row, const uint64_t *table) {
-  return table[0U * 256U + (unsigned int)( row        & 0xffU)] ^
-         table[1U * 256U + (unsigned int)((row >>  8) & 0xffU)] ^
-         table[2U * 256U + (unsigned int)((row >> 16) & 0xffU)] ^
-         table[3U * 256U + (unsigned int)((row >> 24) & 0xffU)] ^
-         table[4U * 256U + (unsigned int)((row >> 32) & 0xffU)] ^
-         table[5U * 256U + (unsigned int)((row >> 40) & 0xffU)] ^
-         table[6U * 256U + (unsigned int)((row >> 48) & 0xffU)] ^
-         table[7U * 256U + (unsigned int)( row >> 56)];
+static INLINE nla_vec_t nla_apply_u64(uint64_t row, const nla_vec_t *table) {
+  nla_vec_t a = nla_vec_xor(
+      nla_vec_xor(table[0U * 256U + (unsigned int)( row        & 0xffU)],
+                  table[1U * 256U + (unsigned int)((row >>  8) & 0xffU)]),
+      nla_vec_xor(table[2U * 256U + (unsigned int)((row >> 16) & 0xffU)],
+                  table[3U * 256U + (unsigned int)((row >> 24) & 0xffU)]));
+  nla_vec_t b = nla_vec_xor(
+      nla_vec_xor(table[4U * 256U + (unsigned int)((row >> 32) & 0xffU)],
+                  table[5U * 256U + (unsigned int)((row >> 40) & 0xffU)]),
+      nla_vec_xor(table[6U * 256U + (unsigned int)((row >> 48) & 0xffU)],
+                  table[7U * 256U + (unsigned int)( row >> 56)]));
+  return nla_vec_xor(a, b);
 }
 
-/* Fixed 64x64 products do not amortize the larger byte tables. */
-static void nla_precompute_nibbles(const uint64_t *RESTRICT matrix,
-                                   uint64_t *RESTRICT table) {
+/* Fixed small-block products do not amortize the larger byte tables. */
+static void nla_precompute_nibbles_u64(const nla_vec_t *RESTRICT matrix,
+                                       nla_vec_t *RESTRICT table) {
   unsigned int nibble;
   for (nibble = 0; nibble < 16U; nibble++) {
-    uint64_t accum = 0;
+    nla_vec_t accum = nla_vec_zero();
     unsigned int previous = 0;
     unsigned int i;
-    table[nibble * 16U] = 0;
+    table[nibble * 16U] = nla_vec_zero();
     for (i = 1; i < 16U; i++) {
       unsigned int gray = i ^ (i >> 1);
       unsigned int changed = gray ^ previous;
-      accum ^= matrix[nibble * 4U + nla_ctz64(changed)];
+      accum = nla_vec_xor(accum, matrix[nibble * 4U + nla_ctz64(changed)]);
       table[nibble * 16U + gray] = accum;
       previous = gray;
     }
   }
 }
 
-static uint64_t nla_apply_nibbles(uint64_t row, const uint64_t *table) {
-  return table[ 0U * 16U + (unsigned int)( row        & 0xfU)] ^
-         table[ 1U * 16U + (unsigned int)((row >>  4) & 0xfU)] ^
-         table[ 2U * 16U + (unsigned int)((row >>  8) & 0xfU)] ^
-         table[ 3U * 16U + (unsigned int)((row >> 12) & 0xfU)] ^
-         table[ 4U * 16U + (unsigned int)((row >> 16) & 0xfU)] ^
-         table[ 5U * 16U + (unsigned int)((row >> 20) & 0xfU)] ^
-         table[ 6U * 16U + (unsigned int)((row >> 24) & 0xfU)] ^
-         table[ 7U * 16U + (unsigned int)((row >> 28) & 0xfU)] ^
-         table[ 8U * 16U + (unsigned int)((row >> 32) & 0xfU)] ^
-         table[ 9U * 16U + (unsigned int)((row >> 36) & 0xfU)] ^
-         table[10U * 16U + (unsigned int)((row >> 40) & 0xfU)] ^
-         table[11U * 16U + (unsigned int)((row >> 44) & 0xfU)] ^
-         table[12U * 16U + (unsigned int)((row >> 48) & 0xfU)] ^
-         table[13U * 16U + (unsigned int)((row >> 52) & 0xfU)] ^
-         table[14U * 16U + (unsigned int)((row >> 56) & 0xfU)] ^
-         table[15U * 16U + (unsigned int)( row >> 60)];
-}
-
-/* The recurrence requires product to be allowed to alias either input.
- * Compute the full result before copying back; table must remain separate. */
-static void nla_small_multiply(const uint64_t *left,
-                               const uint64_t *right,
-                               uint64_t *product,
-                               uint64_t *RESTRICT table) {
-  uint64_t temporary[64];
-  unsigned int i;
-  nla_precompute_nibbles(right, table);
-  for (i = 0; i < 64U; i++)
-    temporary[i] = nla_apply_nibbles(left[i], table);
-  memcpy(product, temporary, sizeof(temporary));
+static INLINE nla_vec_t nla_apply_nibbles_u64(uint64_t row,
+                                              const nla_vec_t *table) {
+  nla_vec_t a = nla_vec_xor(
+      nla_vec_xor(
+          nla_vec_xor(table[ 0U * 16U + (unsigned int)( row        & 0xfU)],
+                      table[ 1U * 16U + (unsigned int)((row >>  4) & 0xfU)]),
+          nla_vec_xor(table[ 2U * 16U + (unsigned int)((row >>  8) & 0xfU)],
+                      table[ 3U * 16U + (unsigned int)((row >> 12) & 0xfU)])),
+      nla_vec_xor(
+          nla_vec_xor(table[ 4U * 16U + (unsigned int)((row >> 16) & 0xfU)],
+                      table[ 5U * 16U + (unsigned int)((row >> 20) & 0xfU)]),
+          nla_vec_xor(table[ 6U * 16U + (unsigned int)((row >> 24) & 0xfU)],
+                      table[ 7U * 16U + (unsigned int)((row >> 28) & 0xfU)])));
+  nla_vec_t b = nla_vec_xor(
+      nla_vec_xor(
+          nla_vec_xor(table[ 8U * 16U + (unsigned int)((row >> 32) & 0xfU)],
+                      table[ 9U * 16U + (unsigned int)((row >> 36) & 0xfU)]),
+          nla_vec_xor(table[10U * 16U + (unsigned int)((row >> 40) & 0xfU)],
+                      table[11U * 16U + (unsigned int)((row >> 44) & 0xfU)])),
+      nla_vec_xor(
+          nla_vec_xor(table[12U * 16U + (unsigned int)((row >> 48) & 0xfU)],
+                      table[13U * 16U + (unsigned int)((row >> 52) & 0xfU)]),
+          nla_vec_xor(table[14U * 16U + (unsigned int)((row >> 56) & 0xfU)],
+                      table[15U * 16U + (unsigned int)( row >> 60)])));
+  return nla_vec_xor(a, b);
 }
 
 /* Input and output must not alias. */
-static void nla_small_transpose(const uint64_t *RESTRICT input,
-                                 uint64_t *RESTRICT output) {
+static void nla_transpose_64x64(const uint64_t *RESTRICT input,
+                                uint64_t *RESTRICT output) {
   static const uint64_t masks[6] = {
     UINT64_C(0x00000000ffffffff), UINT64_C(0x0000ffff0000ffff),
     UINT64_C(0x00ff00ff00ff00ff), UINT64_C(0x0f0f0f0f0f0f0f0f),
@@ -1216,61 +1319,20 @@ static void nla_small_transpose(const uint64_t *RESTRICT input,
   }
 }
 
-/* Share the no-alias application loop with the pthread kernel: qualifications
- * on the coordinator's arguments do not reach pointers stored in the pool. */
-static void nla_vector_table_mask_acc(const uint64_t *RESTRICT vector,
-                                      uint64_t *RESTRICT output,
-                                      unsigned long length,
-                                      uint64_t mask,
-                                      const uint64_t *RESTRICT table) {
-  unsigned long i;
-  for (i = 0; i < length; i++)
-    output[i] = (output[i] & mask) ^ nla_apply_small(vector[i], table);
-}
-
-static void nla_vector_small_mask_acc(const uint64_t *RESTRICT vector,
-                                      const uint64_t *RESTRICT small,
-                                      uint64_t *RESTRICT output,
-                                      unsigned long length,
-                                      uint64_t mask,
-                                      uint64_t *RESTRICT table) {
-  nla_precompute_small(small, table);
-  nla_vector_table_mask_acc(vector, output, length, mask, table);
-}
-
-/* Compute transpose(left) * right for two length-n arrays of 64-bit rows.
- * left and right may coincide for a Gram product; neither is modified. */
-static void nla_inner_product(const uint64_t *left,
-                              const uint64_t *right,
-                              uint64_t *RESTRICT product,
-                              unsigned long length,
-                              uint64_t *RESTRICT bins) {
-  unsigned long i;
+static void nla_fold_bins(nla_vec_t *RESTRICT bins,
+                          nla_vec_t *RESTRICT product) {
   unsigned int byte;
-  memset(bins, 0, 8U * 256U * sizeof(*bins));
-  for (i = 0; i < length; i++) {
-    uint64_t x = left[i];
-    uint64_t y = right[i];
-    bins[0U * 256U + (unsigned int)( x        & 0xffU)] ^= y;
-    bins[1U * 256U + (unsigned int)((x >>  8) & 0xffU)] ^= y;
-    bins[2U * 256U + (unsigned int)((x >> 16) & 0xffU)] ^= y;
-    bins[3U * 256U + (unsigned int)((x >> 24) & 0xffU)] ^= y;
-    bins[4U * 256U + (unsigned int)((x >> 32) & 0xffU)] ^= y;
-    bins[5U * 256U + (unsigned int)((x >> 40) & 0xffU)] ^= y;
-    bins[6U * 256U + (unsigned int)((x >> 48) & 0xffU)] ^= y;
-    bins[7U * 256U + (unsigned int)( x >> 56)] ^= y;
-  }
   for (byte = 0; byte < 8U; byte++) {
-    uint64_t *byte_bins = bins + byte * 256U;
+    nla_vec_t *byte_bins = bins + byte * 256U;
     unsigned int bit;
     for (bit = 8U; bit-- > 1U;) {
-      uint64_t accum = 0;
+      nla_vec_t accum = nla_vec_zero();
       unsigned int half = 1U << bit;
       unsigned int value;
       for (value = 0; value < half; value++) {
-        uint64_t high = byte_bins[half + value];
-        accum ^= high;
-        byte_bins[value] ^= high;
+        nla_vec_t high = byte_bins[half + value];
+        accum = nla_vec_xor(accum, high);
+        byte_bins[value] = nla_vec_xor(byte_bins[value], high);
       }
       product[byte * 8U + bit] = accum;
     }
@@ -1278,24 +1340,17 @@ static void nla_inner_product(const uint64_t *left,
   }
 }
 
-/* Dense-row inner product: sparse bitmasks have many 0x00 bytes, whose unused
- * bucket 0 would otherwise cause back-to-back store-to-load forwarding stalls
- * on bins[b * 256].  Redirect 0x00 bytes branchlessly into a rotating stack
- * sink so consecutive iterations target distinct addresses. */
-static void nla_dense_inner_product(const uint64_t *RESTRICT left,
-                                    const uint64_t *RESTRICT right,
-                                    uint64_t *RESTRICT product,
-                                    unsigned long length,
-                                    uint64_t *RESTRICT bins) {
-  uint64_t sink[64];
+/* Compute transpose(left) * right for 64-bit left rows and NLA_VBITS right rows. */
+static void nla_u64_inner_product(const uint64_t *left,
+                                  const nla_vec_t *right,
+                                  nla_vec_t *RESTRICT product,
+                                  unsigned long length,
+                                  nla_vec_t *RESTRICT bins) {
   unsigned long i;
-  unsigned int byte;
   memset(bins, 0, 8U * 256U * sizeof(*bins));
-  memset(sink, 0, sizeof(sink));
   for (i = 0; i < length; i++) {
     uint64_t x = left[i];
-    uint64_t y = right[i];
-    uint64_t *s = sink + ((i & 7UL) << 3);
+    nla_vec_t y = right[i];
     unsigned int b0 = (unsigned int)( x        & 0xffU);
     unsigned int b1 = (unsigned int)((x >>  8) & 0xffU);
     unsigned int b2 = (unsigned int)((x >> 16) & 0xffU);
@@ -1304,39 +1359,215 @@ static void nla_dense_inner_product(const uint64_t *RESTRICT left,
     unsigned int b5 = (unsigned int)((x >> 40) & 0xffU);
     unsigned int b6 = (unsigned int)((x >> 48) & 0xffU);
     unsigned int b7 = (unsigned int)( x >> 56);
-    *(b0 ? &bins[0U * 256U + b0] : &s[0]) ^= y;
-    *(b1 ? &bins[1U * 256U + b1] : &s[1]) ^= y;
-    *(b2 ? &bins[2U * 256U + b2] : &s[2]) ^= y;
-    *(b3 ? &bins[3U * 256U + b3] : &s[3]) ^= y;
-    *(b4 ? &bins[4U * 256U + b4] : &s[4]) ^= y;
-    *(b5 ? &bins[5U * 256U + b5] : &s[5]) ^= y;
-    *(b6 ? &bins[6U * 256U + b6] : &s[6]) ^= y;
-    *(b7 ? &bins[7U * 256U + b7] : &s[7]) ^= y;
+    bins[0U * 256U + b0] = nla_vec_xor(bins[0U * 256U + b0], y);
+    bins[1U * 256U + b1] = nla_vec_xor(bins[1U * 256U + b1], y);
+    bins[2U * 256U + b2] = nla_vec_xor(bins[2U * 256U + b2], y);
+    bins[3U * 256U + b3] = nla_vec_xor(bins[3U * 256U + b3], y);
+    bins[4U * 256U + b4] = nla_vec_xor(bins[4U * 256U + b4], y);
+    bins[5U * 256U + b5] = nla_vec_xor(bins[5U * 256U + b5], y);
+    bins[6U * 256U + b6] = nla_vec_xor(bins[6U * 256U + b6], y);
+    bins[7U * 256U + b7] = nla_vec_xor(bins[7U * 256U + b7], y);
   }
-  for (byte = 0; byte < 8U; byte++) {
-    uint64_t *byte_bins = bins + byte * 256U;
-    unsigned int bit;
-    for (bit = 8U; bit-- > 1U;) {
-      uint64_t accum = 0;
-      unsigned int half = 1U << bit;
-      unsigned int value;
-      for (value = 0; value < half; value++) {
-        uint64_t high = byte_bins[half + value];
-        accum ^= high;
-        byte_bins[value] ^= high;
-      }
-      product[byte * 8U + bit] = accum;
+  nla_fold_bins(bins, product);
+}
+
+#if NLA_VBITS == 64
+static void nla_precompute_small(const nla_vec_t *RESTRICT matrix,
+                                 nla_vec_t *RESTRICT table) {
+  nla_precompute_u64(matrix, table);
+}
+
+static INLINE nla_vec_t nla_apply_small(nla_vec_t row, const nla_vec_t *table) {
+  return nla_apply_u64(row, table);
+}
+
+/* The recurrence requires product to be allowed to alias either input.
+ * Compute the full result before copying back; table must remain separate. */
+static void nla_small_multiply(const nla_vec_t *left,
+                               const nla_vec_t *right,
+                               nla_vec_t *product,
+                               nla_vec_t *RESTRICT table) {
+  nla_vec_t temporary[64];
+  unsigned int i;
+  nla_precompute_nibbles_u64(right, table);
+  for (i = 0; i < 64U; i++)
+    temporary[i] = nla_apply_nibbles_u64(left[i], table);
+  memcpy(product, temporary, sizeof(temporary));
+}
+
+static void nla_small_transpose(const nla_vec_t *RESTRICT input,
+                                nla_vec_t *RESTRICT output) {
+  nla_transpose_64x64(input, output);
+}
+
+/* Compute transpose(left) * right for two length-n arrays of NLA_VBITS rows.
+ * left and right may coincide for a Gram product; neither is modified. */
+static void nla_inner_product(const nla_vec_t *left,
+                              const nla_vec_t *right,
+                              nla_vec_t *RESTRICT product,
+                              unsigned long length,
+                              nla_vec_t *RESTRICT bins) {
+  nla_u64_inner_product(left, right, product, length, bins);
+}
+#else
+static void nla_precompute_small(const nla_vec_t *RESTRICT matrix,
+                                 nla_vec_t *RESTRICT table) {
+  nla_precompute_u64(matrix, table);
+  nla_precompute_u64(matrix + 64U, table + 8U * 256U);
+}
+
+static INLINE nla_vec_t nla_apply_small(nla_vec_t row, const nla_vec_t *table) {
+  return nla_vec_xor(nla_apply_u64(row.w[0], table),
+                     nla_apply_u64(row.w[1], table + 8U * 256U));
+}
+
+/* The recurrence requires product to be allowed to alias either input.
+ * Compute the full result before copying back; table must remain separate. */
+static void nla_small_multiply(const nla_vec_t *left,
+                               const nla_vec_t *right,
+                               nla_vec_t *product,
+                               nla_vec_t *RESTRICT table) {
+  nla_vec_t temporary[128];
+  unsigned int i;
+  nla_precompute_nibbles_u64(right, table);
+  nla_precompute_nibbles_u64(right + 64U, table + 16U * 16U);
+  for (i = 0; i < 128U; i++)
+    temporary[i] = nla_vec_xor(
+        nla_apply_nibbles_u64(left[i].w[0], table),
+        nla_apply_nibbles_u64(left[i].w[1], table + 16U * 16U));
+  memcpy(product, temporary, sizeof(temporary));
+}
+
+static void nla_small_transpose(const nla_vec_t *RESTRICT input,
+                                nla_vec_t *RESTRICT output) {
+  uint64_t a00[64], a01[64], a10[64], a11[64];
+  uint64_t t00[64], t01[64], t10[64], t11[64];
+  unsigned int i;
+  for (i = 0; i < 64U; i++) {
+    a00[i] = input[i].w[0];
+    a01[i] = input[i].w[1];
+    a10[i] = input[64U + i].w[0];
+    a11[i] = input[64U + i].w[1];
+  }
+  nla_transpose_64x64(a00, t00);
+  nla_transpose_64x64(a01, t01);
+  nla_transpose_64x64(a10, t10);
+  nla_transpose_64x64(a11, t11);
+  for (i = 0; i < 64U; i++) {
+    output[i] = nla_vec_make(t00[i], t10[i]);
+    output[64U + i] = nla_vec_make(t01[i], t11[i]);
+  }
+}
+
+/* Two 8-byte passes reuse the same 32 KiB L1D-resident bins[8 * 256] buffer. */
+static void nla_inner_product(const nla_vec_t *left,
+                              const nla_vec_t *right,
+                              nla_vec_t *RESTRICT product,
+                              unsigned long length,
+                              nla_vec_t *RESTRICT bins) {
+  unsigned int word;
+  for (word = 0; word < 2U; word++) {
+    unsigned long i;
+    memset(bins, 0, 8U * 256U * sizeof(*bins));
+    for (i = 0; i < length; i++) {
+      uint64_t x = left[i].w[word];
+      nla_vec_t y = right[i];
+      unsigned int b0 = (unsigned int)( x        & 0xffU);
+      unsigned int b1 = (unsigned int)((x >>  8) & 0xffU);
+      unsigned int b2 = (unsigned int)((x >> 16) & 0xffU);
+      unsigned int b3 = (unsigned int)((x >> 24) & 0xffU);
+      unsigned int b4 = (unsigned int)((x >> 32) & 0xffU);
+      unsigned int b5 = (unsigned int)((x >> 40) & 0xffU);
+      unsigned int b6 = (unsigned int)((x >> 48) & 0xffU);
+      unsigned int b7 = (unsigned int)( x >> 56);
+      bins[0U * 256U + b0] = nla_vec_xor(bins[0U * 256U + b0], y);
+      bins[1U * 256U + b1] = nla_vec_xor(bins[1U * 256U + b1], y);
+      bins[2U * 256U + b2] = nla_vec_xor(bins[2U * 256U + b2], y);
+      bins[3U * 256U + b3] = nla_vec_xor(bins[3U * 256U + b3], y);
+      bins[4U * 256U + b4] = nla_vec_xor(bins[4U * 256U + b4], y);
+      bins[5U * 256U + b5] = nla_vec_xor(bins[5U * 256U + b5], y);
+      bins[6U * 256U + b6] = nla_vec_xor(bins[6U * 256U + b6], y);
+      bins[7U * 256U + b7] = nla_vec_xor(bins[7U * 256U + b7], y);
     }
-    product[byte * 8U] = byte_bins[1];
+    nla_fold_bins(bins, product + word * 64U);
   }
+}
+#endif
+
+/* Share the no-alias application loop with the pthread kernel: qualifications
+ * on the coordinator's arguments do not reach pointers stored in the pool. */
+static void nla_vector_table_mask_acc(const nla_vec_t *RESTRICT vector,
+                                      nla_vec_t *RESTRICT output,
+                                      unsigned long length,
+                                      nla_vec_t mask,
+                                      const nla_vec_t *RESTRICT table) {
+  unsigned long i;
+  for (i = 0; i < length; i++)
+    output[i] = nla_vec_xor(nla_vec_and(output[i], mask),
+                            nla_apply_small(vector[i], table));
+}
+
+static void nla_vector_small_mask_acc(const nla_vec_t *RESTRICT vector,
+                                      const nla_vec_t *RESTRICT small,
+                                      nla_vec_t *RESTRICT output,
+                                      unsigned long length,
+                                      nla_vec_t mask,
+                                      nla_vec_t *RESTRICT table) {
+  nla_precompute_small(small, table);
+  nla_vector_table_mask_acc(vector, output, length, mask, table);
+}
+
+/* Dense-row inner product: sparse bitmasks have many 0x00 bytes, whose unused
+ * bucket 0 would otherwise cause back-to-back store-to-load forwarding stalls
+ * on bins[b * 256].  Redirect 0x00 bytes branchlessly into a rotating stack
+ * sink so consecutive iterations target distinct addresses. */
+static void nla_dense_inner_product(const uint64_t *RESTRICT left,
+                                    const nla_vec_t *RESTRICT right,
+                                    nla_vec_t *RESTRICT product,
+                                    unsigned long length,
+                                    nla_vec_t *RESTRICT bins) {
+  nla_vec_t sink[64];
+  unsigned long i;
+  memset(bins, 0, 8U * 256U * sizeof(*bins));
+  memset(sink, 0, sizeof(sink));
+  for (i = 0; i < length; i++) {
+    uint64_t x = left[i];
+    nla_vec_t y = right[i];
+    nla_vec_t *s = sink + ((i & 7UL) << 3);
+    unsigned int b0 = (unsigned int)( x        & 0xffU);
+    unsigned int b1 = (unsigned int)((x >>  8) & 0xffU);
+    unsigned int b2 = (unsigned int)((x >> 16) & 0xffU);
+    unsigned int b3 = (unsigned int)((x >> 24) & 0xffU);
+    unsigned int b4 = (unsigned int)((x >> 32) & 0xffU);
+    unsigned int b5 = (unsigned int)((x >> 40) & 0xffU);
+    unsigned int b6 = (unsigned int)((x >> 48) & 0xffU);
+    unsigned int b7 = (unsigned int)( x >> 56);
+    nla_vec_t *d0 = b0 ? &bins[0U * 256U + b0] : &s[0];
+    nla_vec_t *d1 = b1 ? &bins[1U * 256U + b1] : &s[1];
+    nla_vec_t *d2 = b2 ? &bins[2U * 256U + b2] : &s[2];
+    nla_vec_t *d3 = b3 ? &bins[3U * 256U + b3] : &s[3];
+    nla_vec_t *d4 = b4 ? &bins[4U * 256U + b4] : &s[4];
+    nla_vec_t *d5 = b5 ? &bins[5U * 256U + b5] : &s[5];
+    nla_vec_t *d6 = b6 ? &bins[6U * 256U + b6] : &s[6];
+    nla_vec_t *d7 = b7 ? &bins[7U * 256U + b7] : &s[7];
+    *d0 = nla_vec_xor(*d0, y);
+    *d1 = nla_vec_xor(*d1, y);
+    *d2 = nla_vec_xor(*d2, y);
+    *d3 = nla_vec_xor(*d3, y);
+    *d4 = nla_vec_xor(*d4, y);
+    *d5 = nla_vec_xor(*d5, y);
+    *d6 = nla_vec_xor(*d6, y);
+    *d7 = nla_vec_xor(*d7, y);
+  }
+  nla_fold_bins(bins, product);
   /* Ensure sink isn't removed, so first loop remains branchless. */
-  (void)*(volatile const uint64_t *)sink;
+  (void)*(volatile const nla_vec_t *)&sink[0];
 }
 
 static void nla_matrix_mul(const nla_matrix_t *matrix,
-                           const uint64_t *RESTRICT input,
-                           uint64_t *RESTRICT output,
-                           uint64_t *RESTRICT table) {
+                           const nla_vec_t *RESTRICT input,
+                           nla_vec_t *RESTRICT output,
+                           nla_vec_t *RESTRICT table) {
   unsigned long column, sparse_row, sparse_rows;
   unsigned int dense_rows;
   const size_t *row_offsets;
@@ -1344,7 +1575,7 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
 
   if (!matrix->packed) {
     if (matrix->dense_bits != NULL) {
-      uint64_t *RESTRICT sparse_out = output + matrix->packed_dense_rows;
+      nla_vec_t *RESTRICT sparse_out = output + matrix->packed_dense_rows;
       unsigned long ncols = matrix->ncols;
       unsigned int slab;
       for (slab = 0; slab < matrix->dense_slabs; slab++)
@@ -1355,7 +1586,7 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
       if (matrix->csc_rows != NULL) {
         unsigned long sl;
         for (sl = 0; sl < matrix->csc_nslabs; sl++) {
-          uint64_t *RESTRICT out_s = sparse_out + (size_t)sl * NLA_U16_SLAB_SIZE;
+          nla_vec_t *RESTRICT out_s = sparse_out + (size_t)sl * NLA_U16_SLAB_SIZE;
           const uint16_t *RESTRICT cnt =
               matrix->csc_counts + (size_t)sl * (size_t)ncols;
           const uint16_t *RESTRICT p =
@@ -1363,16 +1594,16 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
           for (column = 0; column < ncols; column++) {
             uint32_t w = cnt[column];
             if (w != 0) {
-              uint64_t value = input[column];
+              nla_vec_t value = input[column];
               const uint16_t *RESTRICT end = p + w;
               for (; (size_t)(end - p) >= 4U; p += 4U) {
-                out_s[p[0]] ^= value;
-                out_s[p[1]] ^= value;
-                out_s[p[2]] ^= value;
-                out_s[p[3]] ^= value;
+                out_s[p[0]] = nla_vec_xor(out_s[p[0]], value);
+                out_s[p[1]] = nla_vec_xor(out_s[p[1]], value);
+                out_s[p[2]] = nla_vec_xor(out_s[p[2]], value);
+                out_s[p[3]] = nla_vec_xor(out_s[p[3]], value);
               }
               for (; p < end; p++)
-                out_s[*p] ^= value;
+                out_s[*p] = nla_vec_xor(out_s[*p], value);
             }
           }
         }
@@ -1382,16 +1613,16 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
           const la_col_t *c = cols + column;
           const uint32_t *data = c->data;
           unsigned long weight = c->weight;
-          uint64_t value = input[column];
+          nla_vec_t value = input[column];
           unsigned long i;
           for (i = 0; weight - i >= 4U; i += 4U) {
-            sparse_out[data[i]] ^= value;
-            sparse_out[data[i + 1U]] ^= value;
-            sparse_out[data[i + 2U]] ^= value;
-            sparse_out[data[i + 3U]] ^= value;
+            sparse_out[data[i]] = nla_vec_xor(sparse_out[data[i]], value);
+            sparse_out[data[i + 1U]] = nla_vec_xor(sparse_out[data[i + 1U]], value);
+            sparse_out[data[i + 2U]] = nla_vec_xor(sparse_out[data[i + 2U]], value);
+            sparse_out[data[i + 3U]] = nla_vec_xor(sparse_out[data[i + 3U]], value);
           }
           for (; i < weight; i++)
-            sparse_out[data[i]] ^= value;
+            sparse_out[data[i]] = nla_vec_xor(sparse_out[data[i]], value);
         }
       }
       return;
@@ -1408,19 +1639,19 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
         unsigned long weight = c->weight;
         const uint32_t *dense = input_dense_rows != 0 ?
                                 data + weight : NULL;
-        uint64_t value = input[column];
+        nla_vec_t value = input[column];
         unsigned long i, row;
         for (i = 0; weight - i >= 4U; i += 4U) {
-          output[data[i]] ^= value;
-          output[data[i + 1U]] ^= value;
-          output[data[i + 2U]] ^= value;
-          output[data[i + 3U]] ^= value;
+          output[data[i]] = nla_vec_xor(output[data[i]], value);
+          output[data[i + 1U]] = nla_vec_xor(output[data[i + 1U]], value);
+          output[data[i + 2U]] = nla_vec_xor(output[data[i + 2U]], value);
+          output[data[i + 3U]] = nla_vec_xor(output[data[i + 3U]], value);
         }
         for (; i < weight; i++)
-          output[data[i]] ^= value;
+          output[data[i]] = nla_vec_xor(output[data[i]], value);
         for (row = 0; row < input_dense_rows; row++)
           if (dense[row >> 5] & ((uint32_t)1U << (row & 31UL)))
-            output[row] ^= value;
+            output[row] = nla_vec_xor(output[row], value);
       }
     }
     return;
@@ -1437,17 +1668,17 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
   for (sparse_row = 0; sparse_row < sparse_rows; sparse_row++) {
     size_t i = row_offsets[sparse_row];
     size_t end = row_offsets[sparse_row + 1U];
-    uint64_t accum = 0;
+    nla_vec_t accum = nla_vec_zero();
     for (; i < end; i++)
-      accum ^= input[row_columns[i]];
+      accum = nla_vec_xor(accum, input[row_columns[i]]);
     output[dense_rows + sparse_row] = accum;
   }
 }
 
 static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
-                                     const uint64_t *RESTRICT input,
-                                     uint64_t *RESTRICT output,
-                                     uint64_t *RESTRICT table) {
+                                     const nla_vec_t *RESTRICT input,
+                                     nla_vec_t *RESTRICT output,
+                                     nla_vec_t *RESTRICT table) {
   unsigned long column, sparse_row, sparse_rows;
   unsigned int dense_rows;
   const size_t *row_offsets;
@@ -1456,23 +1687,24 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
   if (!matrix->packed) {
     if (matrix->dense_bits != NULL) {
       const uint64_t *RESTRICT dense_bits = matrix->dense_bits;
-      const uint64_t *RESTRICT sparse_in = input + matrix->packed_dense_rows;
+      const nla_vec_t *RESTRICT sparse_in = input + matrix->packed_dense_rows;
       unsigned long ncols = matrix->ncols;
       unsigned int slab;
-      nla_precompute_small(input, table);
+      nla_precompute_u64(input, table);
       if (matrix->csc_rows != NULL) {
         unsigned long sl;
         for (column = 0; column < ncols; column++)
-          output[column] = nla_apply_small(dense_bits[column], table);
+          output[column] = nla_apply_u64(dense_bits[column], table);
         for (slab = 1U; slab < matrix->dense_slabs; slab++) {
           const uint64_t *RESTRICT slab_bits =
               dense_bits + (size_t)slab * (size_t)ncols;
-          nla_precompute_small(input + (size_t)slab * 64U, table);
+          nla_precompute_u64(input + (size_t)slab * 64U, table);
           for (column = 0; column < ncols; column++)
-            output[column] ^= nla_apply_small(slab_bits[column], table);
+            output[column] = nla_vec_xor(
+                output[column], nla_apply_u64(slab_bits[column], table));
         }
         for (sl = 0; sl < matrix->csc_nslabs; sl++) {
-          const uint64_t *RESTRICT in_s = sparse_in + (size_t)sl * NLA_U16_SLAB_SIZE;
+          const nla_vec_t *RESTRICT in_s = sparse_in + (size_t)sl * NLA_U16_SLAB_SIZE;
           const uint16_t *RESTRICT cnt =
               matrix->csc_counts + (size_t)sl * (size_t)ncols;
           const uint16_t *RESTRICT p =
@@ -1480,13 +1712,15 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
           for (column = 0; column < ncols; column++) {
             uint32_t w = cnt[column];
             if (w != 0) {
-              uint64_t accum = 0;
+              nla_vec_t accum = nla_vec_zero();
               const uint16_t *RESTRICT end = p + w;
               for (; (size_t)(end - p) >= 4U; p += 4U)
-                accum ^= in_s[p[0]] ^ in_s[p[1]] ^ in_s[p[2]] ^ in_s[p[3]];
+                accum = nla_vec_xor(accum,
+                    nla_vec_xor(nla_vec_xor(in_s[p[0]], in_s[p[1]]),
+                                nla_vec_xor(in_s[p[2]], in_s[p[3]])));
               for (; p < end; p++)
-                accum ^= in_s[*p];
-              output[column] ^= accum;
+                accum = nla_vec_xor(accum, in_s[*p]);
+              output[column] = nla_vec_xor(output[column], accum);
             }
           }
         }
@@ -1496,22 +1730,24 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
           const la_col_t *c = cols + column;
           const uint32_t *data = c->data;
           unsigned long weight = c->weight;
-          uint64_t accum = nla_apply_small(dense_bits[column], table);
+          nla_vec_t accum = nla_apply_u64(dense_bits[column], table);
           unsigned long i;
           for (i = 0; weight - i >= 4U; i += 4U) {
-            accum ^= sparse_in[data[i]] ^ sparse_in[data[i + 1U]] ^
-                     sparse_in[data[i + 2U]] ^ sparse_in[data[i + 3U]];
+            accum = nla_vec_xor(accum,
+                nla_vec_xor(nla_vec_xor(sparse_in[data[i]], sparse_in[data[i + 1U]]),
+                            nla_vec_xor(sparse_in[data[i + 2U]], sparse_in[data[i + 3U]])));
           }
           for (; i < weight; i++)
-            accum ^= sparse_in[data[i]];
+            accum = nla_vec_xor(accum, sparse_in[data[i]]);
           output[column] = accum;
         }
         for (slab = 1U; slab < matrix->dense_slabs; slab++) {
           const uint64_t *RESTRICT slab_bits =
               dense_bits + (size_t)slab * (size_t)ncols;
-          nla_precompute_small(input + (size_t)slab * 64U, table);
+          nla_precompute_u64(input + (size_t)slab * 64U, table);
           for (column = 0; column < ncols; column++)
-            output[column] ^= nla_apply_small(slab_bits[column], table);
+            output[column] = nla_vec_xor(
+                output[column], nla_apply_u64(slab_bits[column], table));
         }
       }
       return;
@@ -1526,17 +1762,18 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
         unsigned long weight = c->weight;
         const uint32_t *dense = input_dense_rows != 0 ?
                                 data + weight : NULL;
-        uint64_t accum = 0;
+        nla_vec_t accum = nla_vec_zero();
         unsigned long i, row;
         for (i = 0; weight - i >= 4U; i += 4U) {
-          accum ^= input[data[i]] ^ input[data[i + 1U]] ^
-                   input[data[i + 2U]] ^ input[data[i + 3U]];
+          accum = nla_vec_xor(accum,
+              nla_vec_xor(nla_vec_xor(input[data[i]], input[data[i + 1U]]),
+                          nla_vec_xor(input[data[i + 2U]], input[data[i + 3U]])));
         }
         for (; i < weight; i++)
-          accum ^= input[data[i]];
+          accum = nla_vec_xor(accum, input[data[i]]);
         for (row = 0; row < input_dense_rows; row++)
           if (dense[row >> 5] & ((uint32_t)1U << (row & 31UL)))
-            accum ^= input[row];
+            accum = nla_vec_xor(accum, input[row]);
         output[column] = accum;
       }
     }
@@ -1544,9 +1781,9 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
   }
 
   if (matrix->packed_dense_rows != 0) {
-    nla_precompute_small(input, table);
+    nla_precompute_u64(input, table);
     for (column = 0; column < matrix->ncols; column++)
-      output[column] = nla_apply_small(matrix->dense_bits[column], table);
+      output[column] = nla_apply_u64(matrix->dense_bits[column], table);
   } else {
     memset(output, 0, (size_t)matrix->ncols * sizeof(*output));
   }
@@ -1558,15 +1795,15 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
   for (sparse_row = 0; sparse_row < sparse_rows; sparse_row++) {
     size_t i = row_offsets[sparse_row];
     size_t end = row_offsets[sparse_row + 1U];
-    uint64_t value = input[dense_rows + sparse_row];
+    nla_vec_t value = input[dense_rows + sparse_row];
     for (; end - i >= 4U; i += 4U) {
-      output[row_columns[i]] ^= value;
-      output[row_columns[i + 1U]] ^= value;
-      output[row_columns[i + 2U]] ^= value;
-      output[row_columns[i + 3U]] ^= value;
+      output[row_columns[i]] = nla_vec_xor(output[row_columns[i]], value);
+      output[row_columns[i + 1U]] = nla_vec_xor(output[row_columns[i + 1U]], value);
+      output[row_columns[i + 2U]] = nla_vec_xor(output[row_columns[i + 2U]], value);
+      output[row_columns[i + 3U]] = nla_vec_xor(output[row_columns[i + 3U]], value);
     }
     for (; i < end; i++)
-      output[row_columns[i]] ^= value;
+      output[row_columns[i]] = nla_vec_xor(output[row_columns[i]], value);
   }
 }
 
@@ -1632,10 +1869,10 @@ static uint32_t nla_max_threads_for_size(unsigned long ncols, uint64_t entries,
 
 /* The serial kernels also serve packed matrices and serial-only builds. */
 static void nla_solver_inner_product(const nla_matrix_t *matrix,
-                                      const uint64_t *left,
-                                      const uint64_t *right,
-                                      uint64_t *RESTRICT product,
-                                      uint64_t *RESTRICT table) {
+                                      const nla_vec_t *left,
+                                      const nla_vec_t *right,
+                                      nla_vec_t *RESTRICT product,
+                                      nla_vec_t *RESTRICT table) {
 #ifdef PSIQS
   if (matrix->pool != NULL) {
     nla_pool_inner_product(matrix->pool, left, right, product);
@@ -1646,11 +1883,11 @@ static void nla_solver_inner_product(const nla_matrix_t *matrix,
 }
 
 static void nla_solver_vector_acc(const nla_matrix_t *matrix,
-                                   const uint64_t *RESTRICT vector,
-                                   const uint64_t *RESTRICT small,
-                                   uint64_t *RESTRICT output,
-                                   uint64_t mask,
-                                   uint64_t *RESTRICT table) {
+                                   const nla_vec_t *RESTRICT vector,
+                                   const nla_vec_t *RESTRICT small,
+                                   nla_vec_t *RESTRICT output,
+                                   nla_vec_t mask,
+                                   nla_vec_t *RESTRICT table) {
 #ifdef PSIQS
   if (matrix->pool != NULL) {
     nla_precompute_small(small, table);
@@ -1662,10 +1899,10 @@ static void nla_solver_vector_acc(const nla_matrix_t *matrix,
 }
 
 static void nla_matrix_mul_symmetric(const nla_matrix_t *matrix,
-                                     const uint64_t *RESTRICT input,
-                                     uint64_t *RESTRICT output,
-                                     uint64_t *RESTRICT row_scratch,
-                                     uint64_t *RESTRICT table) {
+                                     const nla_vec_t *RESTRICT input,
+                                     nla_vec_t *RESTRICT output,
+                                     nla_vec_t *RESTRICT row_scratch,
+                                     nla_vec_t *RESTRICT table) {
 #ifdef PSIQS
   if (matrix->pool != NULL) {
     nla_pool_mul_symmetric(matrix->pool, input, output, row_scratch, table);
@@ -1678,40 +1915,41 @@ static void nla_matrix_mul_symmetric(const nla_matrix_t *matrix,
 
 /* Montgomery, Section 8, Figure 1: select a maximal nonsingular submatrix.
  * Previously selected columns go last, prioritizing those omitted before.
- * Return the selected submatrix's inverse embedded in a 64x64 matrix, with
- * zeros elsewhere; the full input matrix need not be invertible. */
-static unsigned int nla_find_nonsingular(const uint64_t *input,
+ * Return the selected submatrix's inverse embedded in an NLA_VBITS square
+ * matrix, with zeros elsewhere; the full input matrix need not be invertible. */
+static unsigned int nla_find_nonsingular(const nla_vec_t *input,
                                          unsigned int *selected,
                                          const unsigned int *previous,
                                          unsigned int previous_count,
-                                         uint64_t *inverse) {
-  uint64_t augmented[64][2];
-  unsigned int order[64];
-  uint64_t used = 0;
+                                         nla_vec_t *inverse) {
+  nla_vec_t augmented[NLA_VBITS][2];
+  unsigned int order[NLA_VBITS];
+  unsigned char used[NLA_VBITS];
   unsigned int i, j, count = 0;
 
-  if (previous_count > 64U)
+  if (previous_count > NLA_VBITS)
     return 0;
-  for (i = 0; i < 64U; i++) {
+  memset(used, 0, sizeof(used));
+  for (i = 0; i < NLA_VBITS; i++) {
     augmented[i][0] = input[i];
-    augmented[i][1] = NLA_BIT(i);
+    augmented[i][1] = nla_vec_bit(i);
   }
   for (i = 0; i < previous_count; i++) {
-    order[63U - i] = previous[i];
-    used |= NLA_BIT(previous[i]);
+    order[(NLA_VBITS - 1U) - i] = previous[i];
+    used[previous[i]] = 1;
   }
-  for (i = j = 0; i < 64U; i++)
-    if ((used & NLA_BIT(i)) == 0)
+  for (i = j = 0; i < NLA_VBITS; i++)
+    if (!used[i])
       order[j++] = i;
 
-  for (i = 0; i < 64U; i++) {
+  for (i = 0; i < NLA_VBITS; i++) {
     unsigned int pivot_column = order[i];
-    uint64_t *pivot_row = augmented[pivot_column];
+    nla_vec_t *pivot_row = augmented[pivot_column];
 
-    for (j = i; j < 64U; j++) {
-      uint64_t *candidate = augmented[order[j]];
-      if (candidate[0] & NLA_BIT(pivot_column)) {
-        uint64_t a = candidate[0], b = candidate[1];
+    for (j = i; j < NLA_VBITS; j++) {
+      nla_vec_t *candidate = augmented[order[j]];
+      if (nla_vec_test_bit(candidate[0], pivot_column)) {
+        nla_vec_t a = candidate[0], b = candidate[1];
         candidate[0] = pivot_row[0];
         candidate[1] = pivot_row[1];
         pivot_row[0] = a;
@@ -1720,13 +1958,13 @@ static unsigned int nla_find_nonsingular(const uint64_t *input,
       }
     }
 
-    if (j < 64U) {
-      for (j = 0; j < 64U; j++) {
-        uint64_t *candidate = augmented[order[j]];
+    if (j < NLA_VBITS) {
+      for (j = 0; j < NLA_VBITS; j++) {
+        nla_vec_t *candidate = augmented[order[j]];
         if (candidate != pivot_row &&
-            (candidate[0] & NLA_BIT(pivot_column))) {
-          candidate[0] ^= pivot_row[0];
-          candidate[1] ^= pivot_row[1];
+            nla_vec_test_bit(candidate[0], pivot_column)) {
+          candidate[0] = nla_vec_xor(candidate[0], pivot_row[0]);
+          candidate[1] = nla_vec_xor(candidate[1], pivot_row[1]);
         }
       }
       selected[count++] = pivot_column;
@@ -1735,10 +1973,10 @@ static unsigned int nla_find_nonsingular(const uint64_t *input,
 
     /* Figure 1's dependent-column case: pivot in the identity half, then
      * zero the row excluded from the embedded inverse. */
-    for (j = i; j < 64U; j++) {
-      uint64_t *candidate = augmented[order[j]];
-      if (candidate[1] & NLA_BIT(pivot_column)) {
-        uint64_t a = candidate[0], b = candidate[1];
+    for (j = i; j < NLA_VBITS; j++) {
+      nla_vec_t *candidate = augmented[order[j]];
+      if (nla_vec_test_bit(candidate[1], pivot_column)) {
+        nla_vec_t a = candidate[0], b = candidate[1];
         candidate[0] = pivot_row[0];
         candidate[1] = pivot_row[1];
         pivot_row[0] = a;
@@ -1746,58 +1984,74 @@ static unsigned int nla_find_nonsingular(const uint64_t *input,
         break;
       }
     }
-    if (j == 64U)
+    if (j == NLA_VBITS)
       return 0;
-    for (j = 0; j < 64U; j++) {
-      uint64_t *candidate = augmented[order[j]];
+    for (j = 0; j < NLA_VBITS; j++) {
+      nla_vec_t *candidate = augmented[order[j]];
       if (candidate != pivot_row &&
-          (candidate[1] & NLA_BIT(pivot_column))) {
-        candidate[0] ^= pivot_row[0];
-        candidate[1] ^= pivot_row[1];
+          nla_vec_test_bit(candidate[1], pivot_column)) {
+        candidate[0] = nla_vec_xor(candidate[0], pivot_row[0]);
+        candidate[1] = nla_vec_xor(candidate[1], pivot_row[1]);
       }
     }
-    pivot_row[0] = 0;
-    pivot_row[1] = 0;
+    pivot_row[0] = nla_vec_zero();
+    pivot_row[1] = nla_vec_zero();
   }
 
-  for (i = 0; i < 64U; i++)
+  for (i = 0; i < NLA_VBITS; i++)
     inverse[i] = augmented[i][1];
   return count;
 }
 
 static void nla_transpose_candidates(unsigned long rows,
-                                     const uint64_t *input,
+                                     const nla_vec_t *input,
                                      uint64_t **output) {
   unsigned long row;
   for (row = 0; row < rows; row++) {
-    uint64_t bits = input[row];
     unsigned long word = row >> 6;
     uint64_t mask = NLA_BIT(row & 63UL);
+#if NLA_VBITS == 64
+    uint64_t bits = input[row];
     while (bits != 0) {
       unsigned int candidate = nla_ctz64(bits);
       output[candidate][word] |= mask;
       bits &= bits - 1;
     }
+#else
+    uint64_t bits0 = input[row].w[0];
+    uint64_t bits1 = input[row].w[1];
+    while (bits0 != 0) {
+      unsigned int candidate = nla_ctz64(bits0);
+      output[candidate][word] |= mask;
+      bits0 &= bits0 - 1;
+    }
+    while (bits1 != 0) {
+      unsigned int candidate = nla_ctz64(bits1);
+      output[64U + candidate][word] |= mask;
+      bits1 &= bits1 - 1;
+    }
+#endif
   }
 }
 
 /*
- * Eliminate the images of 128 candidate vectors, applying the same row
+ * Eliminate the images of 2*NLA_VBITS candidate vectors, applying the same row
  * operations to the candidates themselves.  Every zero-image, nonzero
  * candidate after elimination is an exact dependency of the represented
- * matrix.  Return up to 64 of them in low packed bits.
+ * matrix.  Return up to 64 of them in low packed bits of result.
  */
 static unsigned int nla_combine_candidates(unsigned long ncols,
                                             unsigned long image_rows,
-                                            uint64_t *x,
-                                            const uint64_t *v,
-                                            const uint64_t *bx,
-                                            const uint64_t *bv) {
-  const unsigned int candidate_count = 128U;
+                                            const nla_vec_t *x,
+                                            const nla_vec_t *v,
+                                            const nla_vec_t *bx,
+                                            const nla_vec_t *bv,
+                                            uint64_t *result) {
+  const unsigned int candidate_count = 2U * NLA_VBITS;
   unsigned long vector_words = nla_ceil_div(ncols, 64UL);
   unsigned long image_words = nla_ceil_div(image_rows, 64UL);
   uint64_t *vector_store, *image_store;
-  uint64_t *vectors[128], *images[128];
+  uint64_t *vectors[2U * NLA_VBITS], *images[2U * NLA_VBITS];
   uint64_t *dependencies[64];
   unsigned long dependency_pivots[64];
   unsigned int rank = 0, dependency_count = 0;
@@ -1820,9 +2074,9 @@ static unsigned int nla_combine_candidates(unsigned long ncols,
   }
 
   nla_transpose_candidates(ncols, x, vectors);
-  nla_transpose_candidates(ncols, v, vectors + 64);
+  nla_transpose_candidates(ncols, v, vectors + NLA_VBITS);
   nla_transpose_candidates(image_rows, bx, images);
-  nla_transpose_candidates(image_rows, bv, images + 64);
+  nla_transpose_candidates(image_rows, bv, images + NLA_VBITS);
 
   for (bit_position = 0;
        bit_position < image_rows && rank < candidate_count;
@@ -1875,11 +2129,11 @@ static unsigned int nla_combine_candidates(unsigned long ncols,
     dependency_count++;
   }
 
-  memset(x, 0, (size_t)ncols * sizeof(*x));
+  memset(result, 0, (size_t)ncols * sizeof(*result));
   for (i = 0; i < dependency_count; i++) {
     for (column = 0; column < ncols; column++) {
       if (dependencies[i][column >> 6] & NLA_BIT(column & 63UL))
-        x[column] |= NLA_BIT(i);
+        result[column] |= NLA_BIT(i);
     }
   }
 
@@ -1915,10 +2169,10 @@ static int nla_verify_input_matrix(const nla_matrix_t *matrix,
   return valid;
 }
 
-static int nla_all_zero(const uint64_t *matrix) {
+static int nla_all_zero(const nla_vec_t *matrix) {
   unsigned int i;
-  for (i = 0; i < 64U; i++)
-    if (matrix[i] != 0)
+  for (i = 0; i < NLA_VBITS; i++)
+    if (!nla_vec_is_zero(matrix[i]))
       return 0;
   return 1;
 }
@@ -1939,16 +2193,19 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
                                         uint64_t *rng_state,
                                         uint64_t *result_mask, int verbose,
                                         la_lanczos_stats_t *stats) {
-  uint64_t *v[3], *vnext, *x, *initial;
-  uint64_t *row_scratch, *table;
-  uint64_t winv_store[3][64], vt_a_v_store[2][64];
-  uint64_t vt_a2_v_store[2][64], vt_v0_store[4][64];
-  uint64_t *winv[3], *vt_a_v[2], *vt_a2_v[2], *vt_v0[3], *vt_v0_next;
-  uint64_t d[64], e[64], f[64], temporary[64];
-  unsigned int selected[2][64];
-  unsigned int dim0 = 0, dim1 = 64U;
-  uint64_t mask0 = 0, mask1 = UINT64_MAX;
+  nla_vec_t *v[3], *vnext, *x, *initial;
+  nla_vec_t *row_scratch, *table;
+  nla_vec_t winv_store[3][NLA_VBITS], vt_a_v_store[2][NLA_VBITS];
+  nla_vec_t vt_a2_v_store[2][NLA_VBITS], vt_v0_store[4][NLA_VBITS];
+  nla_vec_t *winv[3], *vt_a_v[2], *vt_a2_v[2], *vt_v0[3], *vt_v0_next;
+  nla_vec_t d[NLA_VBITS], e[NLA_VBITS], f[NLA_VBITS], temporary[NLA_VBITS];
+  unsigned int selected[2][NLA_VBITS];
+  unsigned int dim0 = 0, dim1 = NLA_VBITS;
+  nla_vec_t mask0 = nla_vec_zero(), mask1 = nla_vec_ones();
   unsigned long i, iteration = 0, dimensions_solved = 0;
+  unsigned long active_iter_rows = matrix->active_rows - matrix->post_rows;
+  unsigned long rank_bound = active_iter_rows < matrix->ncols
+                               ? active_iter_rows : matrix->ncols;
   double started = verbose > 1 ? nla_wall_now() : -1.0;
   double next_report = started + NLA_PROGRESS_SECONDS;
   int failed = 0;
@@ -1964,32 +2221,36 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   memset(vt_a_v_store, 0, sizeof(vt_a_v_store));
   memset(vt_a2_v_store, 0, sizeof(vt_a2_v_store));
   memset(vt_v0_store, 0, sizeof(vt_v0_store));
-  for (i = 0; i < 64UL; i++)
+  for (i = 0; i < (unsigned long)NLA_VBITS; i++)
     selected[1][i] = (unsigned int)i;
 
-  v[0] = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*v[0]));
-  v[1] = (uint64_t *)nla_calloc((size_t)matrix->ncols, sizeof(*v[1]));
-  v[2] = (uint64_t *)nla_calloc((size_t)matrix->ncols, sizeof(*v[2]));
-  vnext = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*vnext));
-  x = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*x));
-  initial = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*initial));
-  row_scratch = (uint64_t *)nla_malloc((size_t)matrix->iteration_rows,
+  v[0] = (nla_vec_t *)nla_malloc((size_t)matrix->ncols, sizeof(*v[0]));
+  v[1] = (nla_vec_t *)nla_calloc((size_t)matrix->ncols, sizeof(*v[1]));
+  v[2] = (nla_vec_t *)nla_calloc((size_t)matrix->ncols, sizeof(*v[2]));
+  vnext = (nla_vec_t *)nla_malloc((size_t)matrix->ncols, sizeof(*vnext));
+  x = (nla_vec_t *)nla_malloc((size_t)matrix->ncols, sizeof(*x));
+  initial = (nla_vec_t *)nla_malloc((size_t)matrix->ncols, sizeof(*initial));
+  row_scratch = (nla_vec_t *)nla_malloc((size_t)matrix->iteration_rows,
                                         sizeof(*row_scratch));
   {
     size_t table_slabs = matrix->dense_slabs != 0 ? (size_t)matrix->dense_slabs
                                                   : 1U;
-    table = (uint64_t *)nla_malloc(table_slabs * (8U * 256U), sizeof(*table));
+    if (table_slabs < (size_t)NLA_VWORDS)
+      table_slabs = (size_t)NLA_VWORDS;
+    if (table_slabs > (size_t)-1 / (8U * 256U))
+      croak("lanczos: table size overflow");
+    table = (nla_vec_t *)nla_malloc(table_slabs * (8U * 256U), sizeof(*table));
   }
 
   /* Store X-Y directly: start with random Y and XOR in equation (20)'s terms.
    * With A = B^T B, v[0] and initial start as V_0 = AY (Section 7). */
   for (i = 0; i < matrix->ncols; i++)
-    x[i] = nla_rand64(rng_state);
+    x[i] = nla_vec_rand(rng_state);
   nla_matrix_mul_symmetric(matrix, x, v[0], row_scratch, table);
   memcpy(initial, v[0], (size_t)matrix->ncols * sizeof(*initial));
 
   for (;;) {
-    uint64_t *swap;
+    nla_vec_t *swap;
     if (started >= 0.0 && (iteration & 7UL) == 0) {
       double now = nla_wall_now();
       if (now >= next_report) {
@@ -2011,16 +2272,16 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
       failed = 1;
       break;
     }
-    mask0 = 0;
+    mask0 = nla_vec_zero();
     for (i = 0; i < dim0; i++)
-      mask0 |= NLA_BIT(selected[0][i]);
+      mask0 = nla_vec_set_bit(mask0, selected[0][i]);
 
     /* Heuristic also used by msieve: relax full-column coverage once the
-     * accumulated dimension reaches the iteration row count minus one block.
+     * accumulated dimension reaches the rank bound minus one block.
      * Recovered dependencies are verified against the original matrix. */
-    if (matrix->active_rows > matrix->post_rows + 64UL &&
-        dimensions_solved < matrix->active_rows - matrix->post_rows - 64UL &&
-        (mask0 | mask1) != UINT64_MAX) {
+    if (rank_bound > (unsigned long)NLA_VBITS &&
+        dimensions_solved < rank_bound - (unsigned long)NLA_VBITS &&
+        !nla_vec_is_ones(nla_vec_or(mask0, mask1))) {
       failed = 1;
       break;
     }
@@ -2033,43 +2294,43 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
 
     /* Equations (18)-(19): form D/E/F and advance V_{i+1}.  Over GF(2),
      * subtraction is XOR; mask0 represents the diagonal S_i S_i^T. */
-    for (i = 0; i < 64UL; i++)
-      d[i] = vt_a_v[0][i] ^ (vt_a2_v[0][i] & mask0);
+    for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+      d[i] = nla_vec_xor(vt_a_v[0][i], nla_vec_and(vt_a2_v[0][i], mask0));
     nla_small_multiply(winv[0], d, d, table);
-    for (i = 0; i < 64UL; i++)
-      d[i] ^= NLA_BIT(i);
+    for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+      d[i] = nla_vec_flip_bit(d[i], (unsigned int)i);
     nla_solver_vector_acc(matrix, v[0], d, vnext, mask0, table);
     nla_small_transpose(d, temporary);
     nla_small_multiply(temporary, vt_v0[0], vt_v0_next, table);
 
     nla_small_multiply(winv[1], vt_a_v[0], e, table);
-    for (i = 0; i < 64UL; i++)
-      e[i] &= mask0;
-    nla_solver_vector_acc(matrix, v[1], e, vnext, UINT64_MAX, table);
+    for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+      e[i] = nla_vec_and(e[i], mask0);
+    nla_solver_vector_acc(matrix, v[1], e, vnext, nla_vec_ones(), table);
     nla_small_transpose(e, temporary);
     nla_small_multiply(temporary, vt_v0[1], e, table);
-    for (i = 0; i < 64UL; i++)
-      vt_v0_next[i] ^= e[i];
+    for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+      vt_v0_next[i] = nla_vec_xor(vt_v0_next[i], e[i]);
 
-    if (mask1 != UINT64_MAX) {
+    if (!nla_vec_is_ones(mask1)) {
       nla_small_multiply(vt_a_v[1], winv[1], f, table);
-      for (i = 0; i < 64UL; i++)
-        f[i] ^= NLA_BIT(i);
+      for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+        f[i] = nla_vec_flip_bit(f[i], (unsigned int)i);
       nla_small_multiply(winv[2], f, f, table);
-      for (i = 0; i < 64UL; i++)
-        temporary[i] = mask0 &
-            (vt_a_v[1][i] ^ (vt_a2_v[1][i] & mask1));
+      for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+        temporary[i] = nla_vec_and(mask0,
+            nla_vec_xor(vt_a_v[1][i], nla_vec_and(vt_a2_v[1][i], mask1)));
       nla_small_multiply(f, temporary, f, table);
-      nla_solver_vector_acc(matrix, v[2], f, vnext, UINT64_MAX, table);
+      nla_solver_vector_acc(matrix, v[2], f, vnext, nla_vec_ones(), table);
       nla_small_transpose(f, temporary);
       nla_small_multiply(temporary, vt_v0[2], f, table);
-      for (i = 0; i < 64UL; i++)
-        vt_v0_next[i] ^= f[i];
+      for (i = 0; i < (unsigned long)NLA_VBITS; i++)
+        vt_v0_next[i] = nla_vec_xor(vt_v0_next[i], f[i]);
     }
 
     /* Accumulate equation (20)'s next term into X-Y. */
     nla_small_multiply(winv[0], vt_v0[0], d, table);
-    nla_solver_vector_acc(matrix, v[0], d, x, UINT64_MAX, table);
+    nla_solver_vector_acc(matrix, v[0], d, x, nla_vec_ones(), table);
 
     swap = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = vnext; vnext = swap;
     swap = winv[2]; winv[2] = winv[1]; winv[1] = winv[0]; winv[0] = swap;
@@ -2085,7 +2346,7 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
       free(initial);
       initial = NULL;
     }
-    if (iteration > matrix->ncols + 64UL) {
+    if (iteration > matrix->ncols + (unsigned long)NLA_VBITS) {
       failed = 1;
       break;
     }
@@ -2105,58 +2366,69 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   free(row_scratch);
   free(table);
   free(vnext);
+  free(v[1]);
+  free(v[2]);
   if (failed) {
     free(x);
-    free(v[0]); free(v[1]); free(v[2]);
+    free(v[0]);
     return NULL;
   }
 
   {
-    uint64_t *bx = (uint64_t *)nla_calloc((size_t)matrix->image_rows,
-                                           sizeof(*bx));
-    uint64_t *bv = (uint64_t *)nla_calloc((size_t)matrix->image_rows,
-                                           sizeof(*bv));
-    uint64_t post_x[64], post_v[64];
+    nla_vec_t *bx = (nla_vec_t *)nla_calloc((size_t)matrix->image_rows,
+                                            sizeof(*bx));
+    nla_vec_t *bv = (nla_vec_t *)nla_calloc((size_t)matrix->image_rows,
+                                            sizeof(*bv));
+    nla_vec_t post_x[64], post_v[64];
+    uint64_t *result;
     unsigned int dependencies;
     uint64_t actual_mask = 0;
 
     /* Section 7 recovery: Z = [X-Y, V_m], with images BZ = [bx, bv]. */
-    table = (uint64_t *)nla_malloc(8U * 256U, sizeof(*table));
+    table = (nla_vec_t *)nla_malloc(8U * 256U, sizeof(*table));
     nla_matrix_mul(matrix, x, bx, table);
     nla_matrix_mul(matrix, v[0], bv, table);
     /* Restore the deferred row constraints before eliminating BZ. */
     if (matrix->post_rows != 0) {
-      nla_inner_product(matrix->post_bits, x, post_x,
-                        matrix->ncols, table);
-      nla_inner_product(matrix->post_bits, v[0], post_v,
-                        matrix->ncols, table);
+      nla_u64_inner_product(matrix->post_bits, x, post_x,
+                            matrix->ncols, table);
+      nla_u64_inner_product(matrix->post_bits, v[0], post_v,
+                            matrix->ncols, table);
       memcpy(bx + matrix->iteration_rows, post_x,
              matrix->post_rows * sizeof(*post_x));
       memcpy(bv + matrix->iteration_rows, post_v,
              matrix->post_rows * sizeof(*post_v));
     }
+#if NLA_VBITS == 64
+    result = x;
+#else
+    result = (uint64_t *)nla_malloc((size_t)matrix->ncols, sizeof(*result));
+#endif
     dependencies = nla_combine_candidates(matrix->ncols,
                                            matrix->image_rows,
-                                           x, v[0], bx, bv);
+                                           x, v[0], bx, bv, result);
     free(table);
     free(bv);
     free(bx);
-    free(v[0]); free(v[1]); free(v[2]);
+    free(v[0]);
+#if NLA_VBITS != 64
+    free(x);
+#endif
 
     if (dependencies == 0) {
-      free(x);
+      free(result);
       return NULL;
     }
     for (i = 0; i < matrix->ncols; i++)
-      actual_mask |= x[i];
+      actual_mask |= result[i];
     if (actual_mask == 0) {
-      free(x);
+      free(result);
       return NULL;
     }
-    if (!nla_verify_input_matrix(matrix, x))
+    if (!nla_verify_input_matrix(matrix, result))
       croak("lanczos: computed dependencies failed verification");
     *result_mask = actual_mask;
-    return x;
+    return result;
   }
 }
 
