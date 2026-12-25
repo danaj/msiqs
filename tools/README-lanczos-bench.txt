@@ -100,13 +100,13 @@ These are solver scaling results, not predictions of overall factoring time.
 Synthetic matrices cannot capture every QS incidence/rank/cache peculiarity.
 For a reliable choice, use several seeds/densities on the target hardware,
 with no competing work. On smaller pools, each solver worker allocates a
-private row buffer (at the default size, roughly 1.4 MiB per worker in
-addition to shared matrix/solver storage). Once a pool uses at least 8 threads
-and those private row buffers would reach 16 MiB (e.g., 12+ threads on the
-default size, or larger matrices), the solver instead builds a transposed CSR
-copy (using 65535-entry uint16_t slab CSC and hybrid uint16_t/uint32_t CSR on
-large matrices unless disabled with -DNLA_USE_U16_SLABS=0) unless CSR is
-disabled with -DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
+private row buffer (at the default size, roughly 2.8 MiB per worker at
+NLA_VBITS=128 in addition to shared matrix/solver storage). Once a pool uses at
+least 2 threads and those private row buffers would reach 8 MiB (e.g., 4+
+threads on the default size, or larger matrices), the solver instead builds a
+transposed CSR copy (using hybrid uint16_t/uint32_t slab CSC and CSR on large
+matrices unless disabled with -DNLA_USE_U16_SLABS=0) unless CSR is disabled
+with -DNLA_USE_CSR=0 or capped with -DNLA_CSR_MAX_BYTES=N. Oversubscribed CPUs and
 NUMA placement can strongly change results. The tool does not pin threads. The
 reported speedup uses the serial median, which can use a different format;
 absolute wall times are the primary comparison for choosing the fastest solve.

@@ -123,6 +123,13 @@
 #define NLA_U16_CSC_MIN_AVG 4U
 #endif
 #endif
+/* Hybrid u16-head / u32-tail CSC: keep leading u16 slabs whose average
+ * entries/column is at least NLA_U16_CSC_SLAB_MIN_AVG; collapse sparser
+ * trailing slabs into one flat uint32_t CSC pass so neither serial nor
+ * parallel transpose scans many near-empty slabs.  Set to 0 for all-u16. */
+#ifndef NLA_U16_CSC_SLAB_MIN_AVG
+#define NLA_U16_CSC_SLAB_MIN_AVG 16U
+#endif
 #define NLA_DENSE_PANEL_BITS 8U
 #if NLA_DENSE_PANEL_BITS < 2 || NLA_DENSE_PANEL_BITS > 8
 #error "NLA_DENSE_PANEL_BITS must be between 2 and 8"
@@ -145,9 +152,13 @@ typedef struct {
   uint32_t *owned_entries;
   uint32_t *col_weights;
   unsigned long csc_nslabs;
+  unsigned long csc_split_row;
   uint16_t *csc_counts;
   uint16_t *csc_rows;
   size_t *csc_slab_off;
+  uint32_t *csc_u32_counts;
+  uint32_t *csc_u32_rows;
+  size_t csc_u32_nnz;
   unsigned long input_rows;
   unsigned long input_dense_rows;
   unsigned long ncols;
@@ -248,9 +259,21 @@ static INLINE nla_vec_t nla_vec_rand(uint64_t *state) {
   return nla_rand64(state);
 }
 #else
+/* On Apple Silicon, 16-byte alignment keeps Apple Clang on scalar
+ * ldp/eor/stp instead of slower NEON ldr q/eor.16b/str q in random-access
+ * SpMV/binning loops (~34% faster on large 3LP matrices).  Scoped to
+ * macOS arm64 where libmalloc guarantees 16-byte alignment for >=16 B
+ * allocations, avoiding over-alignment hazards on other platforms. */
+#if defined(__APPLE__) && defined(__aarch64__) && \
+    (defined(__GNUC__) || defined(__clang__))
+typedef struct __attribute__((__aligned__(16))) {
+  uint64_t w[2];
+} nla_vec_t;
+#else
 typedef struct {
   uint64_t w[2];
 } nla_vec_t;
+#endif
 
 static INLINE nla_vec_t nla_vec_make(uint64_t w0, uint64_t w1) {
   nla_vec_t r;
@@ -823,6 +846,7 @@ static void nla_matrix_append_column_mapped(nla_matrix_t *matrix,
 #if NLA_USE_U16_SLABS
 static void nla_matrix_append_u16_mapped(nla_matrix_t *matrix,
                                          size_t *slab_cursor,
+                                         size_t *u32_cursor,
                                          unsigned long column,
                                          uint32_t mapped) {
   unsigned int dense_end = matrix->post_rows + matrix->packed_dense_rows;
@@ -835,15 +859,25 @@ static void nla_matrix_append_u16_mapped(nla_matrix_t *matrix,
         NLA_BIT(dr & 63U);
   } else {
     unsigned long sr = (unsigned long)(mapped - dense_end);
-    unsigned long sl = sr / NLA_U16_SLAB_SIZE;
-    size_t pos = slab_cursor[sl]++;
-    size_t cnt_idx = (size_t)sl * (size_t)matrix->ncols + (size_t)column;
-    if (pos >= matrix->csc_slab_off[sl + 1U])
-      croak("lanczos: u16 slab matrix count mismatch");
-    if (matrix->csc_counts[cnt_idx] == 65535U)
-      croak("lanczos: u16 slab column count overflow");
-    matrix->csc_rows[pos] = (uint16_t)(sr - sl * NLA_U16_SLAB_SIZE);
-    matrix->csc_counts[cnt_idx]++;
+    if (sr < matrix->csc_split_row) {
+      unsigned long sl = sr / NLA_U16_SLAB_SIZE;
+      size_t pos = slab_cursor[sl]++;
+      size_t cnt_idx = (size_t)sl * (size_t)matrix->ncols + (size_t)column;
+      if (pos >= matrix->csc_slab_off[sl + 1U])
+        croak("lanczos: u16 slab matrix count mismatch");
+      if (matrix->csc_counts[cnt_idx] == 65535U)
+        croak("lanczos: u16 slab column count overflow");
+      matrix->csc_rows[pos] = (uint16_t)(sr - sl * NLA_U16_SLAB_SIZE);
+      matrix->csc_counts[cnt_idx]++;
+    } else {
+      size_t pos = (*u32_cursor)++;
+      if (pos >= matrix->csc_u32_nnz)
+        croak("lanczos: u32 tail matrix count mismatch");
+      matrix->csc_u32_rows[pos] = (uint32_t)sr;
+      matrix->csc_u32_counts[column]++;
+    }
+    if (matrix->col_weights[column] == UINT32_MAX)
+      croak("lanczos: column weight overflow");
     matrix->col_weights[column]++;
   }
 }
@@ -1069,6 +1103,7 @@ static void nla_matrix_init(nla_matrix_t *matrix,
     int use_u16_csc = 0;
 #if NLA_USE_U16_SLABS
     unsigned long csc_nslabs = 0;
+    unsigned long total_slabs = 0;
 #endif
     for (row = 0; row < matrix->sparse_rows; row++) {
       size_t count = (size_t)row_info[matrix->post_rows +
@@ -1079,7 +1114,31 @@ static void nla_matrix_init(nla_matrix_t *matrix,
     }
 #if NLA_USE_U16_SLABS
     if (matrix->sparse_rows > NLA_U16_SLAB_SIZE && offset > 0) {
-      csc_nslabs = (matrix->sparse_rows - 1UL) / NLA_U16_SLAB_SIZE + 1UL;
+      total_slabs = (matrix->sparse_rows - 1UL) / NLA_U16_SLAB_SIZE + 1UL;
+#if NLA_U16_CSC_SLAB_MIN_AVG > 0
+      if ((uint64_t)NLA_U16_CSC_SLAB_MIN_AVG <= UINT64_MAX / (uint64_t)ncols) {
+        uint64_t min_slab_nnz =
+            (uint64_t)NLA_U16_CSC_SLAB_MIN_AVG * (uint64_t)ncols;
+        unsigned long s;
+        for (s = 0; s < total_slabs; s++) {
+          unsigned long r0 = s * NLA_U16_SLAB_SIZE;
+          unsigned long r1 = (matrix->sparse_rows - r0 > NLA_U16_SLAB_SIZE)
+                               ? r0 + NLA_U16_SLAB_SIZE : matrix->sparse_rows;
+          uint64_t snnz = 0;
+          for (row = r0; row < r1; row++)
+            snnz += (uint64_t)row_info[matrix->post_rows +
+                                       matrix->packed_dense_rows + row].count;
+          if (snnz < min_slab_nnz)
+            break;
+          csc_nslabs++;
+        }
+      }
+      if (csc_nslabs > 0 &&
+          (size_t)csc_nslabs <= ((size_t)-1 / sizeof(uint16_t)) / (size_t)ncols &&
+          (uint64_t)csc_nslabs <= UINT64_MAX / (uint64_t)ncols)
+        use_u16_csc = 1;
+#else
+      csc_nslabs = total_slabs;
       if ((size_t)csc_nslabs <= ((size_t)-1 / sizeof(uint16_t)) / (size_t)ncols &&
           (uint64_t)csc_nslabs <= UINT64_MAX / (uint64_t)ncols) {
         uint64_t slab_cols = (uint64_t)csc_nslabs * (uint64_t)ncols;
@@ -1092,16 +1151,22 @@ static void nla_matrix_init(nla_matrix_t *matrix,
         use_u16_csc = 1;
 #endif
       }
+#endif
     }
 #endif
     if (use_u16_csc) {
 #if NLA_USE_U16_SLABS
       unsigned long sl;
+      unsigned long split_row;
+      size_t u16_nnz, u32_nnz, u32_cursor = 0;
       size_t *slab_cursor;
+      split_row = csc_nslabs < total_slabs
+                    ? csc_nslabs * NLA_U16_SLAB_SIZE : matrix->sparse_rows;
       matrix->csc_nslabs = csc_nslabs;
+      matrix->csc_split_row = split_row;
       matrix->csc_slab_off = (size_t *)nla_calloc(
           (size_t)csc_nslabs + 1U, sizeof(*matrix->csc_slab_off));
-      for (row = 0; row < matrix->sparse_rows; row++) {
+      for (row = 0; row < split_row; row++) {
         unsigned long s = row / NLA_U16_SLAB_SIZE;
         matrix->csc_slab_off[s + 1U] +=
             (size_t)row_info[matrix->post_rows +
@@ -1109,14 +1174,23 @@ static void nla_matrix_init(nla_matrix_t *matrix,
       }
       for (sl = 0; sl < csc_nslabs; sl++)
         matrix->csc_slab_off[sl + 1U] += matrix->csc_slab_off[sl];
-      if (matrix->csc_slab_off[csc_nslabs] != offset)
+      u16_nnz = matrix->csc_slab_off[csc_nslabs];
+      if (u16_nnz > offset)
         croak("lanczos: u16 slab matrix total mismatch");
+      u32_nnz = offset - u16_nnz;
+      matrix->csc_u32_nnz = u32_nnz;
       matrix->col_weights = (uint32_t *)nla_calloc(
           (size_t)ncols, sizeof(*matrix->col_weights));
       matrix->csc_counts = (uint16_t *)nla_calloc(
           (size_t)csc_nslabs * (size_t)ncols, sizeof(*matrix->csc_counts));
       matrix->csc_rows = (uint16_t *)nla_malloc(
-          offset, sizeof(*matrix->csc_rows));
+          u16_nnz, sizeof(*matrix->csc_rows));
+      if (u32_nnz != 0) {
+        matrix->csc_u32_counts = (uint32_t *)nla_calloc(
+            (size_t)ncols, sizeof(*matrix->csc_u32_counts));
+        matrix->csc_u32_rows = (uint32_t *)nla_malloc(
+            u32_nnz, sizeof(*matrix->csc_u32_rows));
+      }
       slab_cursor = (size_t *)nla_malloc(
           (size_t)csc_nslabs, sizeof(*slab_cursor));
       memcpy(slab_cursor, matrix->csc_slab_off,
@@ -1125,30 +1199,35 @@ static void nla_matrix_init(nla_matrix_t *matrix,
       for (column = 0; column < ncols; column++) {
         const la_col_t *c = cols + column;
         for (i = 0; i < c->weight; i++)
-          nla_matrix_append_u16_mapped(matrix, slab_cursor, column,
+          nla_matrix_append_u16_mapped(matrix, slab_cursor, &u32_cursor, column,
                                        row_map[c->data[i]]);
         for (row = 0; row < dense_rows; row++)
           if (nla_input_dense_bit(c, row))
-            nla_matrix_append_u16_mapped(matrix, slab_cursor, column,
+            nla_matrix_append_u16_mapped(matrix, slab_cursor, &u32_cursor, column,
                                          row_map[row]);
       }
       for (sl = 0; sl < csc_nslabs; sl++)
         if (slab_cursor[sl] != matrix->csc_slab_off[sl + 1U])
           croak("lanczos: u16 slab matrix count mismatch");
+      if (u32_cursor != u32_nnz)
+        croak("lanczos: u32 tail matrix count mismatch");
       free(slab_cursor);
 
       if (verbose > 2) {
-        double mb = ((double)offset * sizeof(*matrix->csc_rows) +
+        double mb = ((double)u16_nnz * sizeof(*matrix->csc_rows) +
                      (double)csc_nslabs * (double)ncols * sizeof(*matrix->csc_counts) +
+                     (double)u32_nnz * sizeof(*matrix->csc_u32_rows) +
+                     (u32_nnz != 0 ? (double)ncols * sizeof(*matrix->csc_u32_counts) : 0.0) +
                      (double)ncols * sizeof(*matrix->col_weights) +
                      (1.0 + (double)matrix->dense_slabs) *
                          (double)ncols * sizeof(uint64_t)) / 1048576.0;
         printf("# siqs Lanczos u16-slab %lu x %lu matrix: %u post rows, "
-               "%u packed-dense rows (%u slabs), %lu sparse rows (%lu u16 slabs) "
+               "%u packed-dense rows (%u slabs), %lu sparse rows (%lu u16 slabs%s) "
                "and %lu entries (%.1f MiB)\n",
                matrix->iteration_rows, ncols, matrix->post_rows,
                matrix->packed_dense_rows, matrix->dense_slabs,
-               matrix->sparse_rows, csc_nslabs, (unsigned long)offset, mb);
+               matrix->sparse_rows, csc_nslabs,
+               u32_nnz != 0 ? " + u32 tail" : "", (unsigned long)offset, mb);
         fflush(stdout);
       }
 #endif
@@ -1200,6 +1279,8 @@ static void nla_matrix_init(nla_matrix_t *matrix,
 }
 
 static void nla_matrix_clear(nla_matrix_t *matrix) {
+  free(matrix->csc_u32_rows);
+  free(matrix->csc_u32_counts);
   free(matrix->csc_slab_off);
   free(matrix->csc_rows);
   free(matrix->csc_counts);
@@ -1607,6 +1688,25 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
             }
           }
         }
+        if (matrix->csc_u32_rows != NULL) {
+          const uint32_t *RESTRICT cnt = matrix->csc_u32_counts;
+          const uint32_t *RESTRICT p = matrix->csc_u32_rows;
+          for (column = 0; column < ncols; column++) {
+            uint32_t w = cnt[column];
+            if (w != 0) {
+              nla_vec_t value = input[column];
+              const uint32_t *RESTRICT end = p + w;
+              for (; (size_t)(end - p) >= 4U; p += 4U) {
+                sparse_out[p[0]] = nla_vec_xor(sparse_out[p[0]], value);
+                sparse_out[p[1]] = nla_vec_xor(sparse_out[p[1]], value);
+                sparse_out[p[2]] = nla_vec_xor(sparse_out[p[2]], value);
+                sparse_out[p[3]] = nla_vec_xor(sparse_out[p[3]], value);
+              }
+              for (; p < end; p++)
+                sparse_out[*p] = nla_vec_xor(sparse_out[*p], value);
+            }
+          }
+        }
       } else {
         const la_col_t *cols = matrix->owned_cols;
         for (column = 0; column < ncols; column++) {
@@ -1720,6 +1820,24 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
                                 nla_vec_xor(in_s[p[2]], in_s[p[3]])));
               for (; p < end; p++)
                 accum = nla_vec_xor(accum, in_s[*p]);
+              output[column] = nla_vec_xor(output[column], accum);
+            }
+          }
+        }
+        if (matrix->csc_u32_rows != NULL) {
+          const uint32_t *RESTRICT cnt = matrix->csc_u32_counts;
+          const uint32_t *RESTRICT p = matrix->csc_u32_rows;
+          for (column = 0; column < ncols; column++) {
+            uint32_t w = cnt[column];
+            if (w != 0) {
+              nla_vec_t accum = nla_vec_zero();
+              const uint32_t *RESTRICT end = p + w;
+              for (; (size_t)(end - p) >= 4U; p += 4U)
+                accum = nla_vec_xor(accum,
+                    nla_vec_xor(nla_vec_xor(sparse_in[p[0]], sparse_in[p[1]]),
+                                nla_vec_xor(sparse_in[p[2]], sparse_in[p[3]])));
+              for (; p < end; p++)
+                accum = nla_vec_xor(accum, sparse_in[*p]);
               output[column] = nla_vec_xor(output[column], accum);
             }
           }
@@ -2364,11 +2482,11 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
 
   free(initial);
   free(row_scratch);
-  free(table);
   free(vnext);
   free(v[1]);
   free(v[2]);
   if (failed) {
+    free(table);
     free(x);
     free(v[0]);
     return NULL;
@@ -2385,7 +2503,6 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
     uint64_t actual_mask = 0;
 
     /* Section 7 recovery: Z = [X-Y, V_m], with images BZ = [bx, bv]. */
-    table = (nla_vec_t *)nla_malloc(8U * 256U, sizeof(*table));
     nla_matrix_mul(matrix, x, bx, table);
     nla_matrix_mul(matrix, v[0], bv, table);
     /* Restore the deferred row constraints before eliminating BZ. */
@@ -2399,6 +2516,7 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
       memcpy(bv + matrix->iteration_rows, post_v,
              matrix->post_rows * sizeof(*post_v));
     }
+    free(table);
 #if NLA_VBITS == 64
     result = x;
 #else
@@ -2407,7 +2525,6 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
     dependencies = nla_combine_candidates(matrix->ncols,
                                            matrix->image_rows,
                                            x, v[0], bx, bv, result);
-    free(table);
     free(bv);
     free(bx);
     free(v[0]);

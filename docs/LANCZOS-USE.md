@@ -191,24 +191,27 @@ The pool's additional hard limit is `NLA_MAX_THREADS`, normally 64; override
 it when compiling the solver if needed. On smaller pools, each thread allocates
 roughly `16 * nrows` bytes (`8 * nrows` at `NLA_VBITS=64`) of private row
 scratch for scatter-and-reduce forward multiplies. Once a pool uses at least
-`NLA_CSR_MIN_THREADS` (default 8) and those private row buffers would reach
-`NLA_CSR_MIN_ROW_BYTES` (default 16 MiB, roughly 65k rows/columns at 16
-threads or 131k at 8 threads with 128-bit vectors), the pool instead builds a
-transposed CSR copy so forward SpMV gathers disjoint rows directly without
-private row scratch or a reduction barrier, falling back to scatter
+`NLA_CSR_MIN_THREADS` (default 2) and those private row buffers would reach
+`NLA_CSR_MIN_ROW_BYTES` (default 8 MiB, roughly 65k rows/columns at 8 threads,
+131k at 4 threads, or 262k at 2 threads with 128-bit vectors), the pool instead
+builds a transposed CSR copy so forward SpMV gathers disjoint rows directly
+without private row scratch or a reduction barrier, falling back to scatter
 automatically if allocation fails.
 
 For large unpacked matrices (`sparse_rows > NLA_U16_SLAB_SIZE`, default 32768
 at `NLA_VBITS=128` or 65535 at `NLA_VBITS=64`), the solver automatically uses
-`uint16_t` slab CSC when average sparse entries per `(slab, column)` reach
-`NLA_U16_CSC_MIN_AVG` (default 2 at slab size `<= 32768`, 4 otherwise), and
-builds a hybrid CSR copy putting high-degree rows (`degree >=
-NLA_U16_CSR_MIN_SLAB_ENTRIES * col_slabs`, default 16 entries per column
-slab) into `uint16_t` column slabs while keeping low-degree sparse tail rows
-in `uint32_t` CSR. Both keep active vector slices at 512 KiB (L2-resident)
-while cutting sparse CSR+CSC memory by ~40% (roughly RAM-neutral or smaller
-than scatter-only `uint32_t` CSC). Compile with `-DNLA_USE_U16_SLABS=0` to
-keep plain `uint32_t` CSC/CSR, `-DNLA_USE_CSR=0` to disable the CSR copy
-(scatter fallback is capped at 24 workers), or `-DNLA_CSR_MAX_BYTES=N` to cap
-the CSR allocation before falling back to scatter. For scaling measurements,
-see [the Lanczos benchmark](../tools/README-lanczos-bench.txt).
+hybrid `uint16_t`-head / `uint32_t`-tail CSC: leading slabs averaging at least
+`NLA_U16_CSC_SLAB_MIN_AVG` entries/column (default 16) stay in L2-resident
+`uint16_t` slabs while sparser trailing slabs collapse into one flat `uint32_t`
+tail pass. Setting `-DNLA_U16_CSC_SLAB_MIN_AVG=0` keeps all slabs in `uint16_t`
+when average sparse entries per `(slab, column)` reach `NLA_U16_CSC_MIN_AVG`
+(default 2 at slab size `<= 32768`, 4 otherwise). Likewise, the transposed CSR
+copy puts high-degree rows (`degree >= NLA_U16_CSR_MIN_SLAB_ENTRIES *
+col_slabs`, default 16 entries per column slab) into `uint16_t` column slabs
+while keeping low-degree sparse tail rows in `uint32_t` CSR. Both keep active
+vector slices at 512 KiB (L2-resident) while substantially cutting sparse
+CSR+CSC memory. Compile with `-DNLA_USE_U16_SLABS=0` to keep plain `uint32_t`
+CSC/CSR, `-DNLA_USE_CSR=0` to disable the CSR copy (scatter fallback is capped
+at 24 workers), or `-DNLA_CSR_MAX_BYTES=N` to cap the CSR allocation before
+falling back to scatter. For scaling measurements, see
+[the Lanczos benchmark](../tools/README-lanczos-bench.txt).
