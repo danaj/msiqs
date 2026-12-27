@@ -118,8 +118,11 @@ Use --matrix FILE to benchmark actual reduced columns without generation:
   ./bench-lanczos --matrix /private/tmp/d80-s1.matrix --max-threads 8 --repeat 3 --output real-matrix.tsv
 
 --matrix rejects explicit --preset, --rows, --weight, --head, and --seed.
-Existing --max-threads, --threads, --force-threads, --repeat, --output, and
---verbose options remain available.
+Existing --max-threads, --threads, --force-threads, --repeat, --output,
+--write-dep, and --verbose options remain available. --write-dep FILE writes
+the first verified dependency block in msieve's .dep format (ncols little-endian
+uint64 values, no header), suitable for external null-space verification or
+msieve square-root consumption.
 The stored row and column counts are used exactly, including empty rows and
 column counts that differ from rows + 64. Columns retain their supplied order,
 weights, original identifiers, and repeated indices. The solver still uses

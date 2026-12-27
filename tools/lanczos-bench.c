@@ -569,6 +569,7 @@ static uint64_t *bench_solve(uint32_t rows, uint32_t count, la_col_t *cols,
 static uint32_t bench_verify(uint32_t rows, uint32_t count, const la_col_t *cols,
                              const uint64_t *result, uint64_t mask) {
   uint32_t c, i, dependencies = 0;
+  uint32_t col_counts[64] = {0};
   uint64_t used = 0, basis[64] = {0};
   uint64_t *parity = (uint64_t *)nla_calloc(rows, sizeof(*parity));
   if (result == NULL || mask == 0)
@@ -577,6 +578,10 @@ static uint32_t bench_verify(uint32_t rows, uint32_t count, const la_col_t *cols
     uint64_t bits = result[c];
     if ((bits & ~mask) != 0) croak("bench-lanczos: dependency mask mismatch");
     used |= bits;
+    if (bench_verbose) {
+      for (i = 0; i < 64U; i++)
+        col_counts[i] += (uint32_t)((bits >> i) & UINT64_C(1));
+    }
     for (i = 0; i < cols[c].weight; i++) parity[cols[c].data[i]] ^= bits;
     for (i = 0; i < 64U && bits != 0; i++) {
       if (bits & (UINT64_C(1) << i)) {
@@ -593,8 +598,50 @@ static uint32_t bench_verify(uint32_t rows, uint32_t count, const la_col_t *cols
       croak("bench-lanczos: dependent dependency lanes");
     if (basis[i]) dependencies++;
   }
+  if (bench_verbose) {
+    uint32_t min_cols = UINT32_MAX, max_cols = 0;
+    for (i = 0; i < 64U; i++) {
+      if (mask & (UINT64_C(1) << i)) {
+        if (col_counts[i] < min_cols) min_cols = col_counts[i];
+        if (col_counts[i] > max_cols) max_cols = col_counts[i];
+      }
+    }
+    printf("# verified %u independent null vectors (%u..%u cols/dep)\n",
+           dependencies, min_cols, max_cols);
+  }
   free(parity);
   return dependencies;
+}
+
+/* Write verified dependencies in msieve .dep format: count little-endian
+ * uint64_t values, one per column, no header (bit k of entry c is set iff
+ * column c belongs to dependency k). */
+static void bench_write_dep(FILE *file, const char *path,
+                            const uint64_t *result, uint32_t count) {
+  unsigned char buf[4096U * 8U];
+  uint32_t c = 0;
+  while (c < count) {
+    uint32_t chunk = count - c;
+    uint32_t i;
+    if (chunk > 4096U) chunk = 4096U;
+    for (i = 0; i < chunk; i++) {
+      uint64_t v = result[c + i];
+      unsigned char *p = buf + (size_t)i * 8U;
+      p[0] = (unsigned char)(v & UINT64_C(0xff));
+      p[1] = (unsigned char)((v >> 8) & UINT64_C(0xff));
+      p[2] = (unsigned char)((v >> 16) & UINT64_C(0xff));
+      p[3] = (unsigned char)((v >> 24) & UINT64_C(0xff));
+      p[4] = (unsigned char)((v >> 32) & UINT64_C(0xff));
+      p[5] = (unsigned char)((v >> 40) & UINT64_C(0xff));
+      p[6] = (unsigned char)((v >> 48) & UINT64_C(0xff));
+      p[7] = (unsigned char)((v >> 56) & UINT64_C(0xff));
+    }
+    if (fwrite(buf, 8U, (size_t)chunk, file) != (size_t)chunk)
+      croak("bench-lanczos: write failed for %s: %s", path, strerror(errno));
+    c += chunk;
+  }
+  if (fclose(file) != 0)
+    croak("bench-lanczos: close failed for %s: %s", path, strerror(errno));
 }
 
 static uint32_t bench_number(const char *text) {
@@ -663,6 +710,7 @@ static void bench_usage(void) {
     "  --head N         Dense head + plateau rows (default ~1.7*sqrt(rows)).\n"
     "  --seed N         Nonzero matrix seed (default 1).\n"
     "  --output FILE    Write per-solve TSV; refuses to overwrite a file.\n"
+    "  --write-dep FILE Write verified dependencies in msieve .dep format.\n"
     "  --verbose        Also print the solver's iteration diagnostics.\n"
     "Build thread cap: %u (production policy normally selects at most 64).\n",
     (unsigned int)NLA_MAX_THREADS);
@@ -673,10 +721,10 @@ int main(int argc, char **argv) {
   uint32_t maximum = 8U, repeats = 1U, counts[BENCH_MAX_THREAD_LIST], ncounts = 0, count;
   uint32_t repeat, point, c, max_req = 1U;
   size_t entries;
-  const char *output = NULL, *matrix_path = NULL, *threads_arg = NULL;
+  const char *output = NULL, *dep_path = NULL, *matrix_path = NULL, *threads_arg = NULL;
   const bench_preset_t *preset = NULL;
   uint64_t matrix_hash = 0;
-  FILE *tsv = NULL;
+  FILE *tsv = NULL, *dep_file = NULL;
   la_col_t *cols;
   bench_result_t *runs;
   uint64_t *reference[2] = {NULL, NULL}, reference_mask[2] = {0, 0};
@@ -692,6 +740,7 @@ int main(int argc, char **argv) {
     if (strcmp(option, "--force-threads") == 0) { bench_force_threads = 1; continue; }
     if (++arg == argc) croak("bench-lanczos: missing value for %s", option);
     if (strcmp(option, "--output") == 0) { output = argv[arg]; continue; }
+    if (strcmp(option, "--write-dep") == 0) { dep_path = argv[arg]; continue; }
     if (strcmp(option, "--matrix") == 0) { matrix_path = argv[arg]; continue; }
     if (strcmp(option, "--threads") == 0) { threads_arg = argv[arg]; continue; }
     if (strcmp(option, "--preset") == 0) {
@@ -768,6 +817,11 @@ int main(int argc, char **argv) {
     fprintf(tsv, "rows\tcolumns\tentries\ttarget_weight\thead\tseed\trepeat\trequested_threads\teffective_threads\tpacked\twall_s\tcpu_s\tdependencies\tattempts\tverified\n");
     fflush(tsv);
   }
+  if (dep_path != NULL) {
+    dep_file = fopen(dep_path, "wb");
+    if (dep_file == NULL)
+      croak("bench-lanczos: cannot open %s: %s", dep_path, strerror(errno));
+  }
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (matrix_path == NULL) {
     uint32_t gen_threads = bench_gen_thread_count(count, max_req);
@@ -791,6 +845,10 @@ int main(int argc, char **argv) {
       printf("BEGIN repeat %u/%u, threads %u\n", repeat + 1U, repeats, counts[index]);
       result = bench_solve(rows, count, cols, counts[index], run, &mask);
       run->dependencies = bench_verify(rows, count, cols, result, mask);
+      if (dep_file != NULL) {
+        bench_write_dep(dep_file, dep_path, result, count);
+        dep_file = NULL;
+      }
       format = run->packed ? 1U : 0U;
       if (reference[format] == NULL) {
         reference[format] = result;
