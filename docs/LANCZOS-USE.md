@@ -143,10 +143,13 @@ before calling either. This is separate from automatic internal packing.
 
 ## Parallel Lanczos from the main project
 
-Use the main project's lanczos.c, lanczos.h, ptypes.h, and planczos_inc.c,
-compiling caller and solver with `-DPSIQS -pthread`. Do not compile
-planczos_inc.c separately. No GMP or libm is needed. The serial entry points
-remain available, and the threaded call is:
+Use the main project's lanczos.c, lanczos.h, ptypes.h, planczos_inc.c, and
+mlanczos_inc.c, compiling caller and solver with `-DPSIQS -pthread`. Do not
+compile planczos_inc.c or mlanczos_inc.c separately. Serial builds using the
+main project's lanczos.c on macOS arm64 also include mlanczos_inc.c unless
+compiled with `-DNLA_USE_METAL=0`. No GMP, libm, Xcode, Objective-C, or
+`-framework` linker flags are needed. The serial entry points remain available,
+and the threaded call is:
 
 ```c
 uint64_t *deps = la_block_lanczos_threaded(nrows, 0, ncols, cols, seed, &mask, 0, 0, 4);
@@ -213,5 +216,23 @@ vector slices at 512 KiB (L2-resident) while substantially cutting sparse
 CSR+CSC memory. Compile with `-DNLA_USE_U16_SLABS=0` to keep plain `uint32_t`
 CSC/CSR, `-DNLA_USE_CSR=0` to disable the CSR copy (scatter fallback is capped
 at 24 workers), or `-DNLA_CSR_MAX_BYTES=N` to cap the CSR allocation before
-falling back to scatter. For scaling measurements, see
+falling back to scatter. On multi-million-row matrices (once the `uint32_t`
+tail exceeds `NLA_U32_STRIPE_MIN_ELEMS`, default 1048576 = 16 MiB at
+`NLA_VBITS=128`), the `uint32_t` CSC and CSR tails are 1D-striped in chunks of
+`NLA_U32_STRIPE_ELEMS` elements (default 524288 = 8 MiB) so random vector
+gathers stay L2/L3-resident; set `-DNLA_U32_STRIPE_ELEMS=0` to disable
+striping.
+
+On Apple Silicon (macOS arm64, `NLA_VBITS=128`), `mlanczos_inc.c` adds an
+automatic pure-C Metal GPU backend (loaded dynamically via `dlopen` with no
+Xcode, Objective-C, or `-framework` linker flags), falling back silently to
+CPU if no Metal GPU is available or if any GPU operation fails. Auto-dispatch
+is chip-aware via `machdep.cpu.brand_string`: Max/Ultra (or unrecognized)
+chips use Metal from `NLA_METAL_MIN_COLS` columns (default 49152), Pro chips
+from `NLA_METAL_MIN_COLS_PRO` (default 98304) when using 4+ CPU threads (or
+`NLA_METAL_MIN_COLS` below 4 threads), and base M-series chips keep 4+ thread
+solves on CPU while using Metal from `NLA_METAL_MIN_COLS` below 4 threads.
+Disable at compile time with `-DNLA_USE_METAL=0` or at runtime with
+`SIQS_LANCZOS_NO_METAL=1` (or force it for any matrix with
+`SIQS_LANCZOS_METAL=1`). For scaling measurements, see
 [the Lanczos benchmark](../tools/README-lanczos-bench.txt).

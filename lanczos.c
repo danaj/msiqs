@@ -130,6 +130,38 @@
 #ifndef NLA_U16_CSC_SLAB_MIN_AVG
 #define NLA_U16_CSC_SLAB_MIN_AVG 16U
 #endif
+/* 1D cache-striping for large u32 CSC/CSR tails: once the tail exceeds
+ * NLA_U32_STRIPE_MIN_ELEMS, partition trailing rows (CSC) and columns (CSR)
+ * into stripes of NLA_U32_STRIPE_ELEMS elements so random vector gathers stay
+ * L2/L3-resident on multi-million-row matrices.  Set NLA_U32_STRIPE_ELEMS=0
+ * to disable striping (single flat u32 pass). */
+#ifndef NLA_U32_STRIPE_ELEMS
+#define NLA_U32_STRIPE_ELEMS 524288UL
+#endif
+#ifndef NLA_U32_STRIPE_MIN_ELEMS
+#define NLA_U32_STRIPE_MIN_ELEMS 1048576UL
+#endif
+/* Optional Apple Silicon Metal GPU acceleration (macOS arm64, VBITS=128).
+ * Loads Metal at runtime via dlopen with zero extra linker flags or Xcode
+ * dependencies, and falls back silently to CPU if unavailable.  Disable at
+ * compile time with -DNLA_USE_METAL=0 or at runtime with
+ * SIQS_LANCZOS_NO_METAL=1. */
+#ifndef NLA_USE_METAL
+#if defined(__APPLE__) && defined(__aarch64__) && NLA_VBITS == 128
+#define NLA_USE_METAL 1
+#else
+#define NLA_USE_METAL 0
+#endif
+#endif
+#if NLA_USE_METAL && NLA_VBITS != 128
+#error "NLA_USE_METAL requires NLA_VBITS=128"
+#endif
+#ifndef NLA_METAL_MIN_COLS
+#define NLA_METAL_MIN_COLS 49152UL
+#endif
+#ifndef NLA_METAL_MIN_COLS_PRO
+#define NLA_METAL_MIN_COLS_PRO 98304UL
+#endif
 #define NLA_DENSE_PANEL_BITS 8U
 #if NLA_DENSE_PANEL_BITS < 2 || NLA_DENSE_PANEL_BITS > 8
 #error "NLA_DENSE_PANEL_BITS must be between 2 and 8"
@@ -158,6 +190,8 @@ typedef struct {
   size_t *csc_slab_off;
   uint32_t *csc_u32_counts;
   uint32_t *csc_u32_rows;
+  size_t *csc_u32_stripe_off;
+  unsigned long csc_u32_nstripes;
   size_t csc_u32_nnz;
   unsigned long input_rows;
   unsigned long input_dense_rows;
@@ -870,11 +904,18 @@ static void nla_matrix_append_u16_mapped(nla_matrix_t *matrix,
       matrix->csc_rows[pos] = (uint16_t)(sr - sl * NLA_U16_SLAB_SIZE);
       matrix->csc_counts[cnt_idx]++;
     } else {
-      size_t pos = (*u32_cursor)++;
-      if (pos >= matrix->csc_u32_nnz)
+      unsigned long st = 0UL;
+      size_t pos, cnt_idx;
+#if NLA_U32_STRIPE_ELEMS > 0
+      if (matrix->csc_u32_nstripes > 1UL)
+        st = (sr - matrix->csc_split_row) / (unsigned long)NLA_U32_STRIPE_ELEMS;
+#endif
+      pos = u32_cursor[st]++;
+      cnt_idx = (size_t)st * (size_t)matrix->ncols + (size_t)column;
+      if (pos >= matrix->csc_u32_stripe_off[st + 1U])
         croak("lanczos: u32 tail matrix count mismatch");
       matrix->csc_u32_rows[pos] = (uint32_t)sr;
-      matrix->csc_u32_counts[column]++;
+      matrix->csc_u32_counts[cnt_idx]++;
     }
     if (matrix->col_weights[column] == UINT32_MAX)
       croak("lanczos: column weight overflow");
@@ -1156,10 +1197,10 @@ static void nla_matrix_init(nla_matrix_t *matrix,
 #endif
     if (use_u16_csc) {
 #if NLA_USE_U16_SLABS
-      unsigned long sl;
-      unsigned long split_row;
-      size_t u16_nnz, u32_nnz, u32_cursor = 0;
-      size_t *slab_cursor;
+      unsigned long sl, st;
+      unsigned long split_row, u32_nstripes = 0UL;
+      size_t u16_nnz, u32_nnz;
+      size_t *slab_cursor, *u32_cursor = NULL;
       split_row = csc_nslabs < total_slabs
                     ? csc_nslabs * NLA_U16_SLAB_SIZE : matrix->sparse_rows;
       matrix->csc_nslabs = csc_nslabs;
@@ -1186,10 +1227,45 @@ static void nla_matrix_init(nla_matrix_t *matrix,
       matrix->csc_rows = (uint16_t *)nla_malloc(
           u16_nnz, sizeof(*matrix->csc_rows));
       if (u32_nnz != 0) {
+        u32_nstripes = 1UL;
+#if NLA_U32_STRIPE_ELEMS > 0
+        {
+          unsigned long tail_rows = matrix->sparse_rows - split_row;
+          if (tail_rows > (unsigned long)NLA_U32_STRIPE_MIN_ELEMS &&
+              tail_rows > (unsigned long)NLA_U32_STRIPE_ELEMS) {
+            unsigned long ns =
+                (tail_rows - 1UL) / (unsigned long)NLA_U32_STRIPE_ELEMS + 1UL;
+            if ((size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)ncols)
+              u32_nstripes = ns;
+          }
+        }
+#endif
+        matrix->csc_u32_nstripes = u32_nstripes;
+        matrix->csc_u32_stripe_off = (size_t *)nla_calloc(
+            (size_t)u32_nstripes + 1U, sizeof(*matrix->csc_u32_stripe_off));
+        for (row = split_row; row < matrix->sparse_rows; row++) {
+          unsigned long s = 0UL;
+#if NLA_U32_STRIPE_ELEMS > 0
+          if (u32_nstripes > 1UL)
+            s = (row - split_row) / (unsigned long)NLA_U32_STRIPE_ELEMS;
+#endif
+          matrix->csc_u32_stripe_off[s + 1U] +=
+              (size_t)row_info[matrix->post_rows +
+                               matrix->packed_dense_rows + row].count;
+        }
+        for (st = 0; st < u32_nstripes; st++)
+          matrix->csc_u32_stripe_off[st + 1U] += matrix->csc_u32_stripe_off[st];
+        if (matrix->csc_u32_stripe_off[u32_nstripes] != u32_nnz)
+          croak("lanczos: u32 stripe matrix total mismatch");
         matrix->csc_u32_counts = (uint32_t *)nla_calloc(
-            (size_t)ncols, sizeof(*matrix->csc_u32_counts));
+            (size_t)u32_nstripes * (size_t)ncols,
+            sizeof(*matrix->csc_u32_counts));
         matrix->csc_u32_rows = (uint32_t *)nla_malloc(
             u32_nnz, sizeof(*matrix->csc_u32_rows));
+        u32_cursor = (size_t *)nla_malloc(
+            (size_t)u32_nstripes, sizeof(*u32_cursor));
+        memcpy(u32_cursor, matrix->csc_u32_stripe_off,
+               (size_t)u32_nstripes * sizeof(*u32_cursor));
       }
       slab_cursor = (size_t *)nla_malloc(
           (size_t)csc_nslabs, sizeof(*slab_cursor));
@@ -1199,35 +1275,40 @@ static void nla_matrix_init(nla_matrix_t *matrix,
       for (column = 0; column < ncols; column++) {
         const la_col_t *c = cols + column;
         for (i = 0; i < c->weight; i++)
-          nla_matrix_append_u16_mapped(matrix, slab_cursor, &u32_cursor, column,
+          nla_matrix_append_u16_mapped(matrix, slab_cursor, u32_cursor, column,
                                        row_map[c->data[i]]);
         for (row = 0; row < dense_rows; row++)
           if (nla_input_dense_bit(c, row))
-            nla_matrix_append_u16_mapped(matrix, slab_cursor, &u32_cursor, column,
+            nla_matrix_append_u16_mapped(matrix, slab_cursor, u32_cursor, column,
                                          row_map[row]);
       }
       for (sl = 0; sl < csc_nslabs; sl++)
         if (slab_cursor[sl] != matrix->csc_slab_off[sl + 1U])
           croak("lanczos: u16 slab matrix count mismatch");
-      if (u32_cursor != u32_nnz)
-        croak("lanczos: u32 tail matrix count mismatch");
+      for (st = 0; st < u32_nstripes; st++)
+        if (u32_cursor[st] != matrix->csc_u32_stripe_off[st + 1U])
+          croak("lanczos: u32 tail matrix count mismatch");
+      free(u32_cursor);
       free(slab_cursor);
 
       if (verbose > 2) {
         double mb = ((double)u16_nnz * sizeof(*matrix->csc_rows) +
                      (double)csc_nslabs * (double)ncols * sizeof(*matrix->csc_counts) +
                      (double)u32_nnz * sizeof(*matrix->csc_u32_rows) +
-                     (u32_nnz != 0 ? (double)ncols * sizeof(*matrix->csc_u32_counts) : 0.0) +
+                     (double)u32_nstripes * (double)ncols * sizeof(*matrix->csc_u32_counts) +
                      (double)ncols * sizeof(*matrix->col_weights) +
                      (1.0 + (double)matrix->dense_slabs) *
                          (double)ncols * sizeof(uint64_t)) / 1048576.0;
         printf("# siqs Lanczos u16-slab %lu x %lu matrix: %u post rows, "
-               "%u packed-dense rows (%u slabs), %lu sparse rows (%lu u16 slabs%s) "
-               "and %lu entries (%.1f MiB)\n",
+               "%u packed-dense rows (%u slabs), %lu sparse rows (%lu u16 slabs",
                matrix->iteration_rows, ncols, matrix->post_rows,
                matrix->packed_dense_rows, matrix->dense_slabs,
-               matrix->sparse_rows, csc_nslabs,
-               u32_nnz != 0 ? " + u32 tail" : "", (unsigned long)offset, mb);
+               matrix->sparse_rows, csc_nslabs);
+        if (u32_nstripes > 1UL)
+          printf(" + %lu u32 stripes", u32_nstripes);
+        else if (u32_nnz != 0)
+          printf(" + u32 tail");
+        printf(") and %lu entries (%.1f MiB)\n", (unsigned long)offset, mb);
         fflush(stdout);
       }
 #endif
@@ -1279,6 +1360,7 @@ static void nla_matrix_init(nla_matrix_t *matrix,
 }
 
 static void nla_matrix_clear(nla_matrix_t *matrix) {
+  free(matrix->csc_u32_stripe_off);
   free(matrix->csc_u32_rows);
   free(matrix->csc_u32_counts);
   free(matrix->csc_slab_off);
@@ -1689,21 +1771,26 @@ static void nla_matrix_mul(const nla_matrix_t *matrix,
           }
         }
         if (matrix->csc_u32_rows != NULL) {
-          const uint32_t *RESTRICT cnt = matrix->csc_u32_counts;
-          const uint32_t *RESTRICT p = matrix->csc_u32_rows;
-          for (column = 0; column < ncols; column++) {
-            uint32_t w = cnt[column];
-            if (w != 0) {
-              nla_vec_t value = input[column];
-              const uint32_t *RESTRICT end = p + w;
-              for (; (size_t)(end - p) >= 4U; p += 4U) {
-                sparse_out[p[0]] = nla_vec_xor(sparse_out[p[0]], value);
-                sparse_out[p[1]] = nla_vec_xor(sparse_out[p[1]], value);
-                sparse_out[p[2]] = nla_vec_xor(sparse_out[p[2]], value);
-                sparse_out[p[3]] = nla_vec_xor(sparse_out[p[3]], value);
+          unsigned long st;
+          for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+            const uint32_t *RESTRICT cnt =
+                matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+            const uint32_t *RESTRICT p =
+                matrix->csc_u32_rows + matrix->csc_u32_stripe_off[st];
+            for (column = 0; column < ncols; column++) {
+              uint32_t w = cnt[column];
+              if (w != 0) {
+                nla_vec_t value = input[column];
+                const uint32_t *RESTRICT end = p + w;
+                for (; (size_t)(end - p) >= 4U; p += 4U) {
+                  sparse_out[p[0]] = nla_vec_xor(sparse_out[p[0]], value);
+                  sparse_out[p[1]] = nla_vec_xor(sparse_out[p[1]], value);
+                  sparse_out[p[2]] = nla_vec_xor(sparse_out[p[2]], value);
+                  sparse_out[p[3]] = nla_vec_xor(sparse_out[p[3]], value);
+                }
+                for (; p < end; p++)
+                  sparse_out[*p] = nla_vec_xor(sparse_out[*p], value);
               }
-              for (; p < end; p++)
-                sparse_out[*p] = nla_vec_xor(sparse_out[*p], value);
             }
           }
         }
@@ -1825,20 +1912,25 @@ static void nla_matrix_mul_transpose(const nla_matrix_t *matrix,
           }
         }
         if (matrix->csc_u32_rows != NULL) {
-          const uint32_t *RESTRICT cnt = matrix->csc_u32_counts;
-          const uint32_t *RESTRICT p = matrix->csc_u32_rows;
-          for (column = 0; column < ncols; column++) {
-            uint32_t w = cnt[column];
-            if (w != 0) {
-              nla_vec_t accum = nla_vec_zero();
-              const uint32_t *RESTRICT end = p + w;
-              for (; (size_t)(end - p) >= 4U; p += 4U)
-                accum = nla_vec_xor(accum,
-                    nla_vec_xor(nla_vec_xor(sparse_in[p[0]], sparse_in[p[1]]),
-                                nla_vec_xor(sparse_in[p[2]], sparse_in[p[3]])));
-              for (; p < end; p++)
-                accum = nla_vec_xor(accum, sparse_in[*p]);
-              output[column] = nla_vec_xor(output[column], accum);
+          unsigned long st;
+          for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+            const uint32_t *RESTRICT cnt =
+                matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+            const uint32_t *RESTRICT p =
+                matrix->csc_u32_rows + matrix->csc_u32_stripe_off[st];
+            for (column = 0; column < ncols; column++) {
+              uint32_t w = cnt[column];
+              if (w != 0) {
+                nla_vec_t accum = nla_vec_zero();
+                const uint32_t *RESTRICT end = p + w;
+                for (; (size_t)(end - p) >= 4U; p += 4U)
+                  accum = nla_vec_xor(accum,
+                      nla_vec_xor(nla_vec_xor(sparse_in[p[0]], sparse_in[p[1]]),
+                                  nla_vec_xor(sparse_in[p[2]], sparse_in[p[3]])));
+                for (; p < end; p++)
+                  accum = nla_vec_xor(accum, sparse_in[*p]);
+                output[column] = nla_vec_xor(output[column], accum);
+              }
             }
           }
         }
@@ -2549,6 +2641,10 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   }
 }
 
+#if NLA_USE_METAL
+#include "mlanczos_inc.c"
+#endif
+
 static uint64_t *nla_block_lanczos(unsigned long nrows,
                                   unsigned long dense_rows,
                                   unsigned long ncols,
@@ -2584,8 +2680,62 @@ static uint64_t *nla_block_lanczos(unsigned long nrows,
 #else
   nthreads = 1U;
 #endif
+#if NLA_USE_METAL
+  {
+    int want_metal = nla_metal_want_auto(ncols, nthreads);
+    nla_matrix_init(&matrix, nrows, dense_rows, ncols, cols, post_rows,
+                    (want_metal && nthreads <= 1U) ? 2U : nthreads, verbose);
+    if (want_metal && !matrix.packed && matrix.dense_bits != NULL) {
+      nla_metal_ctx_t mctx;
+      if (nla_metal_init_device(&mctx, verbose)) {
+        if (nla_metal_upload_matrix(&mctx, &matrix, verbose)) {
+          int hw_error = 0;
+          if (stats != NULL)
+            stats->threads = 1U;
+          if (verbose > 0) {
+            printf("# siqs Lanczos%s using Metal GPU\n",
+                   post_rows == 0 ? " with all rows" : "");
+            fflush(stdout);
+          }
+          for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+            result = nla_metal_lanczos_once(&matrix, &mctx, &rng_state, mask,
+                                            verbose, stats, &hw_error);
+            if (result != NULL && *mask != 0)
+              break;
+            free(result);
+            result = NULL;
+            if (hw_error)
+              break;
+            if (verbose > 0) {
+              if (attempt + 1U < NLA_MAX_ATTEMPTS)
+                printf("# siqs Lanczos retrying after attempt %u\n", attempt + 1U);
+              else
+                printf("# siqs Lanczos exhausted %u attempts\n", NLA_MAX_ATTEMPTS);
+              fflush(stdout);
+            }
+          }
+          nla_metal_ctx_destroy(&mctx);
+          if (!hw_error) {
+            nla_matrix_clear(&matrix);
+            return result;
+          }
+          if (verbose > 0) {
+            printf("# siqs Lanczos Metal GPU error; falling back to CPU\n");
+            fflush(stdout);
+          }
+          rng_state = seed;
+          if (stats != NULL)
+            memset(stats, 0, sizeof(*stats));
+        } else {
+          nla_metal_ctx_destroy(&mctx);
+        }
+      }
+    }
+  }
+#else
   nla_matrix_init(&matrix, nrows, dense_rows, ncols, cols, post_rows,
                     nthreads, verbose);
+#endif
 #ifdef PSIQS
   matrix.pool = nla_pool_create(&matrix, nthreads);
   if (matrix.pool != NULL)

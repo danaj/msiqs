@@ -37,13 +37,14 @@
 #include "lanczos-bench-matrix.h"
 
 #define BENCH_MAX_THREAD_LIST 64U
+#define BENCH_METAL_THREADS 0U
 
 static int bench_verbose;
 static int bench_force_threads;
 
 typedef struct {
   uint32_t requested, effective, attempts, dependencies;
-  int packed;
+  int packed, metal;
   double wall, cpu;
 } bench_result_t;
 
@@ -544,6 +545,42 @@ static uint64_t *bench_solve(uint32_t rows, uint32_t count, la_col_t *cols,
   run->requested = threads;
   run->effective = 1U;
   *mask = 0;
+  if (threads == BENCH_METAL_THREADS) {
+#if NLA_USE_METAL
+    nla_metal_ctx_t mctx;
+    int hw_error = 0;
+    run->metal = 1;
+    run->effective = 0U;
+    nla_matrix_init(&matrix, rows, 0, count, cols, NLA_POST_ROWS, 2U, bench_verbose ? 3 : 0);
+    run->packed = matrix.packed;
+    if (matrix.packed || matrix.dense_bits == NULL)
+      croak("bench-lanczos: matrix too small for Metal GPU solver");
+    if (!nla_metal_init_device(&mctx, bench_verbose ? 3 : 0))
+      croak("bench-lanczos: Metal GPU unavailable");
+    if (!nla_metal_upload_matrix(&mctx, &matrix, bench_verbose ? 3 : 0)) {
+      nla_metal_ctx_destroy(&mctx);
+      croak("bench-lanczos: Metal matrix upload failed");
+    }
+    for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+      run->attempts++;
+      result = nla_metal_lanczos_once(&matrix, &mctx, &rng_state, mask,
+                                      bench_verbose ? 3 : 0, NULL, &hw_error);
+      if (result != NULL && *mask != 0) break;
+      free(result);
+      result = NULL;
+      if (hw_error) break;
+    }
+    nla_metal_ctx_destroy(&mctx);
+    nla_matrix_clear(&matrix);
+    if (hw_error)
+      croak("bench-lanczos: Metal GPU execution failed");
+    run->cpu = bench_cpu() - cpu;
+    run->wall = bench_wall() - wall;
+    return result;
+#else
+    croak("bench-lanczos: built without Metal GPU support (macOS arm64 VBITS=128 only)");
+#endif
+  }
   if (!bench_force_threads && threads > 1U && NLA_MAX_THREADS > 1U)
     threads = nla_max_threads_for_size(count, nla_input_entries(count, 0, cols), threads);
   nla_matrix_init(&matrix, rows, 0, count, cols, NLA_POST_ROWS, threads, bench_verbose ? 3 : 0);
@@ -700,6 +737,8 @@ static void bench_usage(void) {
   printf("Usage: bench-lanczos [options]\n"
     "  --max-threads N  Sweep 1,2,4,8,...,N (default 8; includes exact N).\n"
     "  --threads LIST   Run exact comma-separated thread counts (e.g. 16 or 8,16).\n"
+    "  --metal, --gpu   Benchmark Apple Silicon Metal GPU (alone, or alongside CPU).\n"
+    "  --nogpu          Disable GPU benchmarking (alias: --nometal).\n"
     "  --force-threads  Bypass the production thread policy for scaling tests.\n"
     "  --repeat N       Runs per count (default 1; alternate sweep direction).\n"
     "  --preset NAME    Synthetic size preset: rsa100, rsa110, rsa120, rsa130,\n"
@@ -718,7 +757,7 @@ static void bench_usage(void) {
 
 int main(int argc, char **argv) {
   uint32_t rows = 183590U, weight = 0U, head = 0U, seed = 1U;
-  uint32_t maximum = 8U, repeats = 1U, counts[BENCH_MAX_THREAD_LIST], ncounts = 0, count;
+  uint32_t maximum = 8U, repeats = 1U, counts[BENCH_MAX_THREAD_LIST + 1U], ncounts = 0, count;
   uint32_t repeat, point, c, max_req = 1U;
   size_t entries;
   const char *output = NULL, *dep_path = NULL, *matrix_path = NULL, *threads_arg = NULL;
@@ -730,7 +769,7 @@ int main(int argc, char **argv) {
   uint64_t *reference[2] = {NULL, NULL}, reference_mask[2] = {0, 0};
   double *times, serial_median = 0.0;
   int arg, shape_given = 0, rows_given = 0, weight_given = 0, head_given = 0;
-  int max_threads_given = 0, serial_index = -1;
+  int max_threads_given = 0, use_metal = 0, serial_index = -1;
 
   for (arg = 1; arg < argc; arg++) {
     const char *option = argv[arg];
@@ -738,6 +777,8 @@ int main(int argc, char **argv) {
     if (strcmp(option, "--help") == 0) { bench_usage(); return 0; }
     if (strcmp(option, "--verbose") == 0) { bench_verbose = 1; continue; }
     if (strcmp(option, "--force-threads") == 0) { bench_force_threads = 1; continue; }
+    if (strcmp(option, "--metal") == 0 || strcmp(option, "--gpu") == 0) { use_metal = 1; continue; }
+    if (strcmp(option, "--nogpu") == 0 || strcmp(option, "--nometal") == 0) { use_metal = 0; continue; }
     if (++arg == argc) croak("bench-lanczos: missing value for %s", option);
     if (strcmp(option, "--output") == 0) { output = argv[arg]; continue; }
     if (strcmp(option, "--write-dep") == 0) { dep_path = argv[arg]; continue; }
@@ -784,7 +825,7 @@ int main(int argc, char **argv) {
 
   if (threads_arg != NULL) {
     ncounts = bench_parse_threads(threads_arg, counts, BENCH_MAX_THREAD_LIST);
-  } else {
+  } else if (!use_metal || max_threads_given) {
     if (maximum == 0 || maximum > NLA_MAX_THREADS)
       croak("bench-lanczos: max threads must be 1..%u", (unsigned int)NLA_MAX_THREADS);
     counts[ncounts++] = 1U;
@@ -794,6 +835,8 @@ int main(int argc, char **argv) {
     }
     if (counts[ncounts - 1U] != maximum) counts[ncounts++] = maximum;
   }
+  if (use_metal)
+    counts[ncounts++] = BENCH_METAL_THREADS;
   for (point = 0; point < ncounts; point++) {
     if (counts[point] > max_req) max_req = counts[point];
     if (counts[point] == 1U) serial_index = (int)point;
@@ -842,7 +885,10 @@ int main(int argc, char **argv) {
       bench_result_t *run = runs + (size_t)index * repeats + repeat;
       uint64_t mask, *result;
       unsigned int format;
-      printf("BEGIN repeat %u/%u, threads %u\n", repeat + 1U, repeats, counts[index]);
+      if (counts[index] == BENCH_METAL_THREADS)
+        printf("BEGIN repeat %u/%u, metal GPU\n", repeat + 1U, repeats);
+      else
+        printf("BEGIN repeat %u/%u, threads %u\n", repeat + 1U, repeats, counts[index]);
       result = bench_solve(rows, count, cols, counts[index], run, &mask);
       run->dependencies = bench_verify(rows, count, cols, result, mask);
       if (dep_file != NULL) {
@@ -859,10 +905,15 @@ int main(int argc, char **argv) {
           croak("bench-lanczos: solve differs from the same-format reference");
         free(result);
       }
-      printf("DONE  threads %u (actual %u): %.3f wall, %.3f CPU, %u dependencies, %u attempt(s)%s\n",
-        run->requested, run->effective, run->wall, run->cpu,
-        run->dependencies, run->attempts,
-        run->effective == run->requested ? "" : run->effective == 1U ? " [SERIAL]" : " [CAPPED]");
+      if (run->metal) {
+        printf("DONE  metal GPU: %.3f wall, %.3f CPU, %u dependencies, %u attempt(s) [METAL]\n",
+          run->wall, run->cpu, run->dependencies, run->attempts);
+      } else {
+        printf("DONE  threads %u (actual %u): %.3f wall, %.3f CPU, %u dependencies, %u attempt(s)%s\n",
+          run->requested, run->effective, run->wall, run->cpu,
+          run->dependencies, run->attempts,
+          run->effective == run->requested ? "" : run->effective == 1U ? " [SERIAL]" : " [CAPPED]");
+      }
       if (tsv != NULL) {
         fprintf(tsv, "%u\t%u\t%lu\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%.9f\t%.9f\t%u\t%u\t1\n",
           rows, count, (unsigned long)entries, weight, head, seed, repeat + 1U,
@@ -891,7 +942,15 @@ int main(int argc, char **argv) {
       if (run->effective != effective) effective = 0U;
     }
     cpu = bench_median(times, repeats);
-    if (serial_index >= 0) {
+    if (counts[point] == BENCH_METAL_THREADS) {
+      if (serial_index >= 0) {
+        printf("   metal     GPU  %10.3fs  %7.3f..%-7.3f  %7.2fx  %10.3fs\n",
+          median, low, high, serial_median / median, cpu);
+      } else {
+        printf("   metal     GPU  %10.3fs  %7.3f..%-7.3f         -  %10.3fs\n",
+          median, low, high, cpu);
+      }
+    } else if (serial_index >= 0) {
       printf(" %7u  %6u  %10.3fs  %7.3f..%-7.3f  %7.2fx  %10.3fs\n",
         counts[point], effective, median, low, high, serial_median / median, cpu);
     } else {

@@ -68,8 +68,9 @@ typedef struct {
   unsigned long csr_row_begin, csr_row_end;
   unsigned long vector_begin, vector_end;
   size_t *csc_slab_off;
-  size_t csc_u32_off;
+  size_t *csc_u32_off;
   size_t *csr_u16_off;
+  size_t *csr_u32_off;
   nla_vec_t *rows;
   nla_vec_t *dense_product;
   nla_vec_t bins[8U * 256U];
@@ -81,13 +82,17 @@ struct nla_pool_t {
   nla_worker_t *workers;
   nla_vec_t *dense_products;
   size_t *csc_worker_off;
+  size_t *csc_u32_worker_off;
   int has_csr;
   unsigned long csr_nslabs;
   unsigned long csr_split_row;
   uint16_t *csr_u16_counts;
   uint16_t *csr_u16_cols;
   size_t *csr_u16_worker_off;
-  size_t *csr_off;
+  unsigned long csr_u32_nstripes;
+  unsigned long csr_u32_rows;
+  uint32_t *csr_u32_counts;
+  size_t *csr_u32_worker_off;
   uint32_t *csr_cols;
   uint32_t nthreads, created, pending;
   pthread_mutex_t mutex;
@@ -160,22 +165,50 @@ static void nla_pool_execute(nla_worker_t *worker) {
             }
           }
           if (worker->csr_row_begin < worker->csr_row_end) {
-            const size_t *RESTRICT csr_off = pool->csr_off;
-            const uint32_t *RESTRICT csr_cols = pool->csr_cols;
+            unsigned long r0 = worker->csr_row_begin, r1 = worker->csr_row_end;
+            unsigned long nr = r1 - r0;
             unsigned long split = pool->csr_split_row;
-            unsigned long row;
-            for (row = worker->csr_row_begin; row < worker->csr_row_end; row++) {
-              size_t idx = (size_t)(row - split);
-              size_t pos = csr_off[idx], end = csr_off[idx + 1U];
-              nla_vec_t value = nla_vec_zero();
-              for (; end - pos >= 4U; pos += 4U) {
-                value = nla_vec_xor(value,
-                    nla_vec_xor(nla_vec_xor(input[csr_cols[pos]], input[csr_cols[pos + 1U]]),
-                                nla_vec_xor(input[csr_cols[pos + 2U]], input[csr_cols[pos + 3U]])));
+            unsigned long u32_rows = pool->csr_u32_rows;
+            unsigned long st;
+            for (st = 0; st < pool->csr_u32_nstripes; st++) {
+              const uint32_t *RESTRICT cnt =
+                  pool->csr_u32_counts + (size_t)st * (size_t)u32_rows + (r0 - split);
+              const uint32_t *RESTRICT p =
+                  pool->csr_cols + worker->csr_u32_off[st];
+              unsigned long r;
+              if (st == 0) {
+                for (r = 0; r < nr; r++) {
+                  uint32_t w = cnt[r];
+                  nla_vec_t value = nla_vec_zero();
+                  if (w != 0) {
+                    const uint32_t *RESTRICT end = p + w;
+                    for (; (size_t)(end - p) >= 4U; p += 4U) {
+                      value = nla_vec_xor(value,
+                          nla_vec_xor(nla_vec_xor(input[p[0]], input[p[1]]),
+                                      nla_vec_xor(input[p[2]], input[p[3]])));
+                    }
+                    for (; p < end; p++)
+                      value = nla_vec_xor(value, input[*p]);
+                  }
+                  output[r0 + r] = value;
+                }
+              } else {
+                for (r = 0; r < nr; r++) {
+                  uint32_t w = cnt[r];
+                  if (w != 0) {
+                    nla_vec_t value = nla_vec_zero();
+                    const uint32_t *RESTRICT end = p + w;
+                    for (; (size_t)(end - p) >= 4U; p += 4U) {
+                      value = nla_vec_xor(value,
+                          nla_vec_xor(nla_vec_xor(input[p[0]], input[p[1]]),
+                                      nla_vec_xor(input[p[2]], input[p[3]])));
+                    }
+                    for (; p < end; p++)
+                      value = nla_vec_xor(value, input[*p]);
+                    output[r0 + r] = nla_vec_xor(output[r0 + r], value);
+                  }
+                }
               }
-              for (; pos < end; pos++)
-                value = nla_vec_xor(value, input[csr_cols[pos]]);
-              output[row] = value;
             }
           }
         } else if (matrix->csc_rows != NULL) {
@@ -206,22 +239,26 @@ static void nla_pool_execute(nla_worker_t *worker) {
             }
           }
           if (matrix->csc_u32_rows != NULL) {
-            const uint32_t *RESTRICT cnt = matrix->csc_u32_counts + cb;
-            const uint32_t *RESTRICT p =
-                matrix->csc_u32_rows + worker->csc_u32_off;
-            for (i = 0; i < wc; i++) {
-              uint32_t w = cnt[i];
-              if (w != 0) {
-                nla_vec_t value = input[cb + i];
-                const uint32_t *RESTRICT end = p + w;
-                for (; (size_t)(end - p) >= 4U; p += 4U) {
-                  rows[p[0]] = nla_vec_xor(rows[p[0]], value);
-                  rows[p[1]] = nla_vec_xor(rows[p[1]], value);
-                  rows[p[2]] = nla_vec_xor(rows[p[2]], value);
-                  rows[p[3]] = nla_vec_xor(rows[p[3]], value);
+            unsigned long st;
+            for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+              const uint32_t *RESTRICT cnt =
+                  matrix->csc_u32_counts + (size_t)st * (size_t)matrix->ncols + cb;
+              const uint32_t *RESTRICT p =
+                  matrix->csc_u32_rows + worker->csc_u32_off[st];
+              for (i = 0; i < wc; i++) {
+                uint32_t w = cnt[i];
+                if (w != 0) {
+                  nla_vec_t value = input[cb + i];
+                  const uint32_t *RESTRICT end = p + w;
+                  for (; (size_t)(end - p) >= 4U; p += 4U) {
+                    rows[p[0]] = nla_vec_xor(rows[p[0]], value);
+                    rows[p[1]] = nla_vec_xor(rows[p[1]], value);
+                    rows[p[2]] = nla_vec_xor(rows[p[2]], value);
+                    rows[p[3]] = nla_vec_xor(rows[p[3]], value);
+                  }
+                  for (; p < end; p++)
+                    rows[*p] = nla_vec_xor(rows[*p], value);
                 }
-                for (; p < end; p++)
-                  rows[*p] = nla_vec_xor(rows[*p], value);
               }
             }
           }
@@ -327,22 +364,26 @@ static void nla_pool_execute(nla_worker_t *worker) {
             }
           }
           if (matrix->csc_u32_rows != NULL) {
-            const uint32_t *RESTRICT cnt = matrix->csc_u32_counts + cb;
-            const uint32_t *RESTRICT p =
-                matrix->csc_u32_rows + worker->csc_u32_off;
-            for (i = 0; i < wc; i++) {
-              uint32_t w = cnt[i];
-              if (w != 0) {
-                nla_vec_t value = nla_vec_zero();
-                const uint32_t *RESTRICT end = p + w;
-                for (; (size_t)(end - p) >= 4U; p += 4U) {
-                  value = nla_vec_xor(value,
-                      nla_vec_xor(nla_vec_xor(input[p[0]], input[p[1]]),
-                                  nla_vec_xor(input[p[2]], input[p[3]])));
+            unsigned long st;
+            for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+              const uint32_t *RESTRICT cnt =
+                  matrix->csc_u32_counts + (size_t)st * (size_t)matrix->ncols + cb;
+              const uint32_t *RESTRICT p =
+                  matrix->csc_u32_rows + worker->csc_u32_off[st];
+              for (i = 0; i < wc; i++) {
+                uint32_t w = cnt[i];
+                if (w != 0) {
+                  nla_vec_t value = nla_vec_zero();
+                  const uint32_t *RESTRICT end = p + w;
+                  for (; (size_t)(end - p) >= 4U; p += 4U) {
+                    value = nla_vec_xor(value,
+                        nla_vec_xor(nla_vec_xor(input[p[0]], input[p[1]]),
+                                    nla_vec_xor(input[p[2]], input[p[3]])));
+                  }
+                  for (; p < end; p++)
+                    value = nla_vec_xor(value, input[*p]);
+                  out_s[i] = nla_vec_xor(out_s[i], value);
                 }
-                for (; p < end; p++)
-                  value = nla_vec_xor(value, input[*p]);
-                out_s[i] = nla_vec_xor(out_s[i], value);
               }
             }
           }
@@ -449,13 +490,15 @@ static void nla_pool_destroy(nla_pool_t *pool) {
   pthread_mutex_destroy(&pool->mutex);
   for (t = 0; t < pool->nthreads; t++)
     free(pool->workers[t].rows);
+  free(pool->csc_u32_worker_off);
   free(pool->csc_worker_off);
   free(pool->dense_products);
   free(pool->csr_u16_worker_off);
   free(pool->csr_u16_cols);
   free(pool->csr_u16_counts);
+  free(pool->csr_u32_worker_off);
   free(pool->csr_cols);
-  free(pool->csr_off);
+  free(pool->csr_u32_counts);
   free(pool->workers);
   free(pool);
 }
@@ -470,13 +513,14 @@ static void nla_pool_destroy(nla_pool_t *pool) {
 static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
   unsigned long row_count = matrix->sparse_rows;
   unsigned long ncols = matrix->ncols;
-  unsigned long csr_nslabs, split_row = 0, u32_rows;
-  unsigned long column, row, cs;
+  unsigned long csr_nslabs, split_row = 0, u32_rows, u32_nstripes = 0UL;
+  unsigned long column, row, cs, cst;
   uint32_t *row_deg = NULL;
   uint16_t *u16_counts = NULL, *u16_cols = NULL;
   size_t *u16_worker_off = NULL, *u16_cursor = NULL, *rs_pos = NULL;
-  size_t *u32_off = NULL;
-  uint32_t *u32_cols = NULL;
+  size_t *csc_u32_pos = NULL;
+  uint32_t *u32_counts = NULL, *u32_cols = NULL;
+  size_t *u32_worker_off = NULL, *u32_cursor = NULL;
   size_t total = 0, u16_nnz = 0, u32_nnz = 0;
   uint64_t max_bytes = (uint64_t)(NLA_CSR_MAX_BYTES);
   uint32_t t;
@@ -555,6 +599,19 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
     u16_nnz += (size_t)row_deg[row];
   u32_nnz = total - u16_nnz;
   u32_rows = row_count - split_row;
+  if (u32_rows != 0) {
+    u32_nstripes = 1UL;
+#if NLA_U32_STRIPE_ELEMS > 0
+    if (ncols > (unsigned long)NLA_U32_STRIPE_MIN_ELEMS &&
+        ncols > (unsigned long)NLA_U32_STRIPE_ELEMS) {
+      unsigned long ns =
+          (ncols - 1UL) / (unsigned long)NLA_U32_STRIPE_ELEMS + 1UL;
+      if ((size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)u32_rows &&
+          (size_t)ns <= ((size_t)-1 / sizeof(size_t)) / (size_t)pool->nthreads)
+        u32_nstripes = ns;
+    }
+#endif
+  }
 
   /* Check size_t overflows and optional NLA_CSR_MAX_BYTES before allocating. */
   if ((u16_nnz != 0 && u16_nnz > (size_t)-1 / sizeof(*u16_cols)) ||
@@ -571,9 +628,11 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
       bytes = b1 + b2 + b3;
     }
     if (u32_rows != 0) {
-      uint64_t b4 = ((uint64_t)u32_rows + 1U) * sizeof(*u32_off);
+      uint64_t b4 = (uint64_t)u32_nstripes * (uint64_t)u32_rows * sizeof(*u32_counts);
       uint64_t b5 = (uint64_t)u32_nnz * sizeof(*u32_cols);
-      if (b4 > max_bytes - bytes || b5 > max_bytes - bytes - b4)
+      uint64_t b6 = (uint64_t)pool->nthreads * (uint64_t)u32_nstripes * sizeof(*u32_worker_off);
+      if (b4 > max_bytes - bytes || b5 > max_bytes - bytes - b4 ||
+          b6 > max_bytes - bytes - b4 - b5)
         goto fail;
     }
   }
@@ -590,40 +649,41 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
       goto fail;
   }
   if (u32_rows != 0) {
-    size_t acc = 0;
-    u32_off = (size_t *)malloc(((size_t)u32_rows + 1U) * sizeof(*u32_off));
-    if (u32_off == NULL)
+    u32_counts = (uint32_t *)calloc((size_t)u32_nstripes * (size_t)u32_rows,
+                                    sizeof(*u32_counts));
+    u32_worker_off = (size_t *)calloc((size_t)pool->nthreads * (size_t)u32_nstripes,
+                                      sizeof(*u32_worker_off));
+    u32_cursor = (size_t *)malloc((size_t)u32_rows * sizeof(*u32_cursor));
+    if (u32_counts == NULL || u32_worker_off == NULL || u32_cursor == NULL)
       goto fail;
-    if (u32_nnz != 0) {
-      u32_cols = (uint32_t *)malloc(u32_nnz * sizeof(*u32_cols));
-      if (u32_cols == NULL)
-        goto fail;
-    }
-    /* Shifted prefix sums: pass 2 advances u32_off[r + 1] in place. */
-    u32_off[0] = 0;
-    for (row = 0; row < u32_rows; row++) {
-      u32_off[row + 1U] = acc;
-      acc += (size_t)row_deg[split_row + row];
-    }
+    u32_cols = (uint32_t *)malloc((u32_nnz != 0 ? u32_nnz : 1U) * sizeof(*u32_cols));
+    if (u32_cols == NULL)
+      goto fail;
   }
 
-  /* Populate u16 slab CSR (rows < split_row) and u32 CSR (rows >= split_row). */
-  if (matrix->csc_rows != NULL) {
-    unsigned long rs_max = split_row != 0
-                             ? (split_row - 1UL) / NLA_U16_SLAB_SIZE + 1UL
-                             : 0UL;
-    unsigned long rs;
-    int u32_in_split = (matrix->csc_u32_rows != NULL &&
-                        split_row > matrix->csc_split_row);
-    if (rs_max > matrix->csc_nslabs)
-      rs_max = matrix->csc_nslabs;
-    if (split_row != 0) {
-      size_t slab_pos = 0, csc_u32_pos = 0;
+  /* Populate u16 slab CSR (rows < split_row). */
+  if (split_row != 0) {
+    size_t slab_pos = 0;
+    if (matrix->csc_rows != NULL) {
+      unsigned long rs_max = (split_row - 1UL) / NLA_U16_SLAB_SIZE + 1UL;
+      unsigned long rs, st;
+      int u32_in_split = (matrix->csc_u32_rows != NULL &&
+                          split_row > matrix->csc_split_row);
+      if (rs_max > matrix->csc_nslabs)
+        rs_max = matrix->csc_nslabs;
       if (rs_max != 0) {
         rs_pos = (size_t *)malloc((size_t)rs_max * sizeof(*rs_pos));
         if (rs_pos == NULL)
           goto fail;
         memcpy(rs_pos, matrix->csc_slab_off, (size_t)rs_max * sizeof(*rs_pos));
+      }
+      if (u32_in_split) {
+        csc_u32_pos = (size_t *)malloc((size_t)matrix->csc_u32_nstripes *
+                                       sizeof(*csc_u32_pos));
+        if (csc_u32_pos == NULL)
+          goto fail;
+        memcpy(csc_u32_pos, matrix->csc_u32_stripe_off,
+               (size_t)matrix->csc_u32_nstripes * sizeof(*csc_u32_pos));
       }
       for (cs = 0; cs < csr_nslabs; cs++) {
         unsigned long c_begin = cs * NLA_U16_SLAB_SIZE;
@@ -649,17 +709,20 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
           }
         }
         if (u32_in_split) {
-          size_t pos = csc_u32_pos;
-          const uint32_t *csc_cnt = matrix->csc_u32_counts;
-          const uint32_t *csc_r = matrix->csc_u32_rows;
-          for (column = c_begin; column < c_end; column++) {
-            uint32_t k, w = csc_cnt[column];
-            for (k = 0; k < w; k++) {
-              unsigned long r = csc_r[pos++];
-              if (r < split_row) {
-                if (cnt_row[r] == 65535U)
-                  goto fail;
-                cnt_row[r]++;
+          for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+            size_t pos = csc_u32_pos[st];
+            const uint32_t *csc_cnt =
+                matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+            const uint32_t *csc_r = matrix->csc_u32_rows;
+            for (column = c_begin; column < c_end; column++) {
+              uint32_t k, w = csc_cnt[column];
+              for (k = 0; k < w; k++) {
+                unsigned long r = csc_r[pos++];
+                if (r < split_row) {
+                  if (cnt_row[r] == 65535U)
+                    goto fail;
+                  cnt_row[r]++;
+                }
               }
             }
           }
@@ -677,71 +740,39 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
           for (column = c_begin; column < c_end; column++) {
             uint32_t k, w = csc_cnt[column];
             uint16_t col_lo = (uint16_t)(column - c_begin);
-            uint32_t col32 = (uint32_t)column;
             for (k = 0; k < w; k++) {
               unsigned long r = rbase + csc_rows[pos++];
               if (r < split_row)
                 u16_cols[u16_cursor[r]++] = col_lo;
-              else
-                u32_cols[u32_off[r - split_row + 1U]++] = col32;
             }
           }
           rs_pos[rs] = pos;
         }
         if (u32_in_split) {
-          size_t pos = csc_u32_pos;
-          const uint32_t *csc_cnt = matrix->csc_u32_counts;
-          const uint32_t *csc_r = matrix->csc_u32_rows;
-          for (column = c_begin; column < c_end; column++) {
-            uint32_t k, w = csc_cnt[column];
-            uint16_t col_lo = (uint16_t)(column - c_begin);
-            uint32_t col32 = (uint32_t)column;
-            for (k = 0; k < w; k++) {
-              unsigned long r = csc_r[pos++];
-              if (r < split_row)
-                u16_cols[u16_cursor[r]++] = col_lo;
-              else
-                u32_cols[u32_off[r - split_row + 1U]++] = col32;
+          for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+            size_t pos = csc_u32_pos[st];
+            const uint32_t *csc_cnt =
+                matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+            const uint32_t *csc_r = matrix->csc_u32_rows;
+            for (column = c_begin; column < c_end; column++) {
+              uint32_t k, w = csc_cnt[column];
+              uint16_t col_lo = (uint16_t)(column - c_begin);
+              for (k = 0; k < w; k++) {
+                unsigned long r = csc_r[pos++];
+                if (r < split_row)
+                  u16_cols[u16_cursor[r]++] = col_lo;
+              }
             }
+            csc_u32_pos[st] = pos;
           }
-          csc_u32_pos = pos;
         }
       }
+      free(csc_u32_pos);
+      csc_u32_pos = NULL;
       free(rs_pos);
       rs_pos = NULL;
-    }
-    for (rs = rs_max; rs < matrix->csc_nslabs; rs++) {
-      unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
-      size_t pos = matrix->csc_slab_off[rs];
-      const uint16_t *csc_cnt =
-          matrix->csc_counts + (size_t)rs * (size_t)ncols;
-      const uint16_t *csc_rows = matrix->csc_rows;
-      for (column = 0; column < ncols; column++) {
-        uint32_t k, w = csc_cnt[column];
-        uint32_t col32 = (uint32_t)column;
-        for (k = 0; k < w; k++) {
-          unsigned long r = rbase + csc_rows[pos++];
-          u32_cols[u32_off[r - split_row + 1U]++] = col32;
-        }
-      }
-    }
-    if (matrix->csc_u32_rows != NULL && !u32_in_split) {
-      size_t pos = 0;
-      const uint32_t *csc_cnt = matrix->csc_u32_counts;
-      const uint32_t *csc_r = matrix->csc_u32_rows;
-      for (column = 0; column < ncols; column++) {
-        uint32_t k, w = csc_cnt[column];
-        uint32_t col32 = (uint32_t)column;
-        for (k = 0; k < w; k++) {
-          unsigned long r = csc_r[pos++];
-          u32_cols[u32_off[r - split_row + 1U]++] = col32;
-        }
-      }
-    }
-  } else {
-    const la_col_t *cols = matrix->owned_cols;
-    if (split_row != 0) {
-      size_t slab_pos = 0;
+    } else {
+      const la_col_t *cols = matrix->owned_cols;
       for (cs = 0; cs < csr_nslabs; cs++) {
         unsigned long c_begin = cs * NLA_U16_SLAB_SIZE;
         unsigned long c_end = (ncols - c_begin > NLA_U16_SLAB_SIZE)
@@ -767,23 +798,159 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
           const uint32_t *data = cols[column].data;
           unsigned long i, weight = cols[column].weight;
           uint16_t col_lo = (uint16_t)(column - c_begin);
-          uint32_t col32 = (uint32_t)column;
           for (i = 0; i < weight; i++) {
             unsigned long r = data[i];
             if (r < split_row)
               u16_cols[u16_cursor[r]++] = col_lo;
-            else
-              u32_cols[u32_off[r - split_row + 1U]++] = col32;
           }
         }
       }
+    }
+  }
+
+  /* Populate u32 striped CSR (rows >= split_row). */
+  if (u32_rows != 0) {
+    size_t stripe_pos = 0;
+    unsigned long stripe_w = u32_nstripes > 1UL
+                               ? (unsigned long)NLA_U32_STRIPE_ELEMS : ncols;
+    if (matrix->csc_rows != NULL) {
+      unsigned long rs_min = split_row / NLA_U16_SLAB_SIZE;
+      unsigned long rs, st;
+      if (rs_min < matrix->csc_nslabs) {
+        rs_pos = (size_t *)malloc((size_t)matrix->csc_nslabs * sizeof(*rs_pos));
+        if (rs_pos == NULL)
+          goto fail;
+        memcpy(rs_pos, matrix->csc_slab_off,
+               (size_t)matrix->csc_nslabs * sizeof(*rs_pos));
+      }
+      if (matrix->csc_u32_rows != NULL) {
+        csc_u32_pos = (size_t *)malloc((size_t)matrix->csc_u32_nstripes *
+                                       sizeof(*csc_u32_pos));
+        if (csc_u32_pos == NULL)
+          goto fail;
+        memcpy(csc_u32_pos, matrix->csc_u32_stripe_off,
+               (size_t)matrix->csc_u32_nstripes * sizeof(*csc_u32_pos));
+      }
+      for (cst = 0; cst < u32_nstripes; cst++) {
+        unsigned long c_begin = cst * stripe_w;
+        unsigned long c_end = (ncols - c_begin > stripe_w)
+                                ? c_begin + stripe_w : ncols;
+        uint32_t *cnt_row = u32_counts + (size_t)cst * (size_t)u32_rows;
+        if (u32_nstripes == 1UL) {
+          for (row = 0; row < u32_rows; row++)
+            cnt_row[row] = row_deg[split_row + row];
+        } else {
+          for (rs = rs_min; rs < matrix->csc_nslabs; rs++) {
+            unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
+            size_t pos = rs_pos[rs];
+            const uint16_t *csc_cnt =
+                matrix->csc_counts + (size_t)rs * (size_t)ncols;
+            const uint16_t *csc_rows = matrix->csc_rows;
+            for (column = c_begin; column < c_end; column++) {
+              uint32_t k, w = csc_cnt[column];
+              for (k = 0; k < w; k++) {
+                unsigned long r = rbase + csc_rows[pos++];
+                if (r >= split_row)
+                  cnt_row[r - split_row]++;
+              }
+            }
+          }
+          if (matrix->csc_u32_rows != NULL) {
+            for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+              size_t pos = csc_u32_pos[st];
+              const uint32_t *csc_cnt =
+                  matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+              const uint32_t *csc_r = matrix->csc_u32_rows;
+              for (column = c_begin; column < c_end; column++) {
+                uint32_t k, w = csc_cnt[column];
+                for (k = 0; k < w; k++) {
+                  unsigned long r = csc_r[pos++];
+                  if (r >= split_row)
+                    cnt_row[r - split_row]++;
+                }
+              }
+            }
+          }
+        }
+        for (row = 0; row < u32_rows; row++) {
+          u32_cursor[row] = stripe_pos;
+          stripe_pos += (size_t)cnt_row[row];
+        }
+        for (rs = rs_min; rs < matrix->csc_nslabs; rs++) {
+          unsigned long rbase = rs * NLA_U16_SLAB_SIZE;
+          size_t pos = rs_pos[rs];
+          const uint16_t *csc_cnt =
+              matrix->csc_counts + (size_t)rs * (size_t)ncols;
+          const uint16_t *csc_rows = matrix->csc_rows;
+          for (column = c_begin; column < c_end; column++) {
+            uint32_t k, w = csc_cnt[column];
+            uint32_t col32 = (uint32_t)column;
+            for (k = 0; k < w; k++) {
+              unsigned long r = rbase + csc_rows[pos++];
+              if (r >= split_row)
+                u32_cols[u32_cursor[r - split_row]++] = col32;
+            }
+          }
+          rs_pos[rs] = pos;
+        }
+        if (matrix->csc_u32_rows != NULL) {
+          for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+            size_t pos = csc_u32_pos[st];
+            const uint32_t *csc_cnt =
+                matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
+            const uint32_t *csc_r = matrix->csc_u32_rows;
+            for (column = c_begin; column < c_end; column++) {
+              uint32_t k, w = csc_cnt[column];
+              uint32_t col32 = (uint32_t)column;
+              for (k = 0; k < w; k++) {
+                unsigned long r = csc_r[pos++];
+                if (r >= split_row)
+                  u32_cols[u32_cursor[r - split_row]++] = col32;
+              }
+            }
+            csc_u32_pos[st] = pos;
+          }
+        }
+      }
+      free(csc_u32_pos);
+      csc_u32_pos = NULL;
+      free(rs_pos);
+      rs_pos = NULL;
     } else {
-      for (column = 0; column < ncols; column++) {
-        const uint32_t *data = cols[column].data;
-        unsigned long i, weight = cols[column].weight;
-        uint32_t col32 = (uint32_t)column;
-        for (i = 0; i < weight; i++)
-          u32_cols[u32_off[data[i] + 1U]++] = col32;
+      const la_col_t *cols = matrix->owned_cols;
+      for (cst = 0; cst < u32_nstripes; cst++) {
+        unsigned long c_begin = cst * stripe_w;
+        unsigned long c_end = (ncols - c_begin > stripe_w)
+                                ? c_begin + stripe_w : ncols;
+        uint32_t *cnt_row = u32_counts + (size_t)cst * (size_t)u32_rows;
+        if (u32_nstripes == 1UL) {
+          for (row = 0; row < u32_rows; row++)
+            cnt_row[row] = row_deg[split_row + row];
+        } else {
+          for (column = c_begin; column < c_end; column++) {
+            const uint32_t *data = cols[column].data;
+            unsigned long i, weight = cols[column].weight;
+            for (i = 0; i < weight; i++) {
+              unsigned long r = data[i];
+              if (r >= split_row)
+                cnt_row[r - split_row]++;
+            }
+          }
+        }
+        for (row = 0; row < u32_rows; row++) {
+          u32_cursor[row] = stripe_pos;
+          stripe_pos += (size_t)cnt_row[row];
+        }
+        for (column = c_begin; column < c_end; column++) {
+          const uint32_t *data = cols[column].data;
+          unsigned long i, weight = cols[column].weight;
+          uint32_t col32 = (uint32_t)column;
+          for (i = 0; i < weight; i++) {
+            unsigned long r = data[i];
+            if (r >= split_row)
+              u32_cols[u32_cursor[r - split_row]++] = col32;
+          }
+        }
       }
     }
   }
@@ -820,8 +987,9 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
     }
   }
   if (u32_rows != 0) {
-    uint64_t u32_cost = (uint64_t)u32_nnz + (uint64_t)u32_rows;
+    uint64_t u32_cost = (uint64_t)u32_nnz + (uint64_t)u32_rows * (uint64_t)u32_nstripes;
     uint64_t cum = 0;
+    size_t pos = 0;
     row = split_row;
     for (t = 0; t < pool->nthreads; t++) {
       nla_worker_t *worker = pool->workers + t;
@@ -829,16 +997,27 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
                         ((u32_cost % pool->nthreads) * (t + 1U)) /
                         pool->nthreads;
       worker->csr_row_begin = row;
+      worker->csr_u32_off = u32_worker_off + (size_t)t * (size_t)u32_nstripes;
       while (row < row_count && cum < target) {
-        cum += (uint64_t)row_deg[row] + 1U;
+        cum += (uint64_t)row_deg[row] + (uint64_t)u32_nstripes;
         row++;
       }
       if (t + 1U == pool->nthreads)
         row = row_count;
       worker->csr_row_end = row;
     }
+    for (cst = 0; cst < u32_nstripes; cst++) {
+      const uint32_t *cnt_row = u32_counts + (size_t)cst * (size_t)u32_rows;
+      for (t = 0; t < pool->nthreads; t++) {
+        nla_worker_t *worker = pool->workers + t;
+        worker->csr_u32_off[cst] = pos;
+        for (row = worker->csr_row_begin; row < worker->csr_row_end; row++)
+          pos += (size_t)cnt_row[row - split_row];
+      }
+    }
   }
 
+  free(u32_cursor);
   free(u16_cursor);
   free(row_deg);
   pool->csr_nslabs = csr_nslabs;
@@ -846,19 +1025,25 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
   pool->csr_u16_counts = u16_counts;
   pool->csr_u16_cols = u16_cols;
   pool->csr_u16_worker_off = u16_worker_off;
-  pool->csr_off = u32_off;
+  pool->csr_u32_nstripes = u32_nstripes;
+  pool->csr_u32_rows = u32_rows;
+  pool->csr_u32_counts = u32_counts;
+  pool->csr_u32_worker_off = u32_worker_off;
   pool->csr_cols = u32_cols;
   pool->has_csr = 1;
   return 1;
 
 fail:
+  free(csc_u32_pos);
   free(rs_pos);
+  free(u32_cursor);
   free(u16_cursor);
+  free(u32_worker_off);
   free(u16_worker_off);
   free(u16_cols);
   free(u16_counts);
   free(u32_cols);
-  free(u32_off);
+  free(u32_counts);
   free(row_deg);
   return 0;
 }
@@ -939,6 +1124,19 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
       nla_pool_destroy(pool);
       return NULL;
     }
+    if (matrix->csc_u32_rows != NULL) {
+      if ((size_t)matrix->csc_u32_nstripes >
+          ((size_t)-1 / sizeof(size_t)) / nthreads) {
+        nla_pool_destroy(pool);
+        return NULL;
+      }
+      pool->csc_u32_worker_off = (size_t *)calloc(
+          (size_t)nthreads * (size_t)matrix->csc_u32_nstripes, sizeof(size_t));
+      if (pool->csc_u32_worker_off == NULL) {
+        nla_pool_destroy(pool);
+        return NULL;
+      }
+    }
   }
 
   if (matrix->dense_bits != NULL && matrix->dense_slabs > 1U) {
@@ -1011,12 +1209,21 @@ static nla_pool_t *nla_pool_create(const nla_matrix_t *matrix, uint32_t nthreads
       }
     }
     if (matrix->csc_u32_rows != NULL) {
-      size_t pos = 0;
-      for (t = 0; t < nthreads; t++) {
-        nla_worker_t *worker = pool->workers + t;
-        worker->csc_u32_off = pos;
-        for (column = worker->col_begin; column < worker->col_end; column++)
-          pos += (size_t)matrix->csc_u32_counts[column];
+      unsigned long st;
+      for (t = 0; t < nthreads; t++)
+        pool->workers[t].csc_u32_off =
+            pool->csc_u32_worker_off +
+            (size_t)t * (size_t)matrix->csc_u32_nstripes;
+      for (st = 0; st < matrix->csc_u32_nstripes; st++) {
+        const uint32_t *cnt =
+            matrix->csc_u32_counts + (size_t)st * (size_t)matrix->ncols;
+        size_t pos = matrix->csc_u32_stripe_off[st];
+        for (t = 0; t < nthreads; t++) {
+          nla_worker_t *worker = pool->workers + t;
+          worker->csc_u32_off[st] = pos;
+          for (column = worker->col_begin; column < worker->col_end; column++)
+            pos += (size_t)cnt[column];
+        }
       }
     }
   }

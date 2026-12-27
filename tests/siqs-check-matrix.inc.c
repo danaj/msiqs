@@ -1089,6 +1089,38 @@ static void matrix_multislab_dense_case(void) {
   }
 #endif
 #endif
+#if NLA_USE_METAL
+  /* Exercise Metal on multi-slab dense_bits (dense_slabs > 1), owned_cols
+   * upload path (csc_rows == NULL), and srows <= 65536 (empty u32 tail). */
+  {
+    nla_matrix_t matrix;
+    nla_metal_ctx_t mctx;
+    nla_matrix_init(&matrix, rows, 0, count, cols, NLA_POST_ROWS, 2U, 0);
+    CHECK(!matrix.packed && matrix.dense_slabs == expected_slabs &&
+          matrix.csc_rows == NULL && matrix.sparse_rows <= 65536UL);
+    if (nla_metal_init_device(&mctx, 0)) {
+      int hw_err = 0;
+      uint64_t m_rng = UINT64_C(0x517cc1b727220a95), m_mask = 0;
+      uint64_t *m_deps = NULL;
+      unsigned int attempt;
+      CHECK(nla_metal_upload_matrix(&mctx, &matrix, 0));
+      for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+        m_deps = nla_metal_lanczos_once(&matrix, &mctx, &m_rng, &m_mask, 0, NULL, &hw_err);
+        CHECK(!hw_err);
+        if (m_deps != NULL && m_mask != 0)
+          break;
+        free(m_deps);
+        m_deps = NULL;
+      }
+      matrix_verify_dependencies(rows, count, 0, cols, m_deps, m_mask);
+      CHECK(m_mask == serial_mask);
+      CHECK(memcmp(m_deps, serial, (size_t)count * sizeof(uint64_t)) == 0);
+      free(m_deps);
+      nla_metal_ctx_destroy(&mctx);
+    }
+    nla_matrix_clear(&matrix);
+  }
+#endif
   free(serial);
   matrix_free(cols, count);
 }
@@ -1436,6 +1468,29 @@ static void matrix_u16_slab_case(void) {
     matrix_free(sc, scols);
   }
 #endif
+#endif
+
+#if NLA_USE_METAL
+  /* When a Metal GPU is available (non-sandboxed Apple Silicon), verify
+   * bit-for-bit equality between the pure-C Metal backend and CPU solver. */
+  if (!matrix.packed && matrix.dense_bits != NULL) {
+    nla_metal_ctx_t mctx;
+    if (nla_metal_init_device(&mctx, 0)) {
+      int hw_err = 0;
+      uint64_t m_rng = UINT64_C(0x1122334455667788), m_mask = 0;
+      uint64_t c_rng = UINT64_C(0x1122334455667788), c_mask = 0;
+      uint64_t *m_res = NULL, *c_res = NULL;
+      CHECK(nla_metal_upload_matrix(&mctx, &matrix, 0));
+      m_res = nla_metal_lanczos_once(&matrix, &mctx, &m_rng, &m_mask, 0, NULL, &hw_err);
+      c_res = nla_block_lanczos_once(&matrix, &c_rng, &c_mask, 0, NULL);
+      CHECK(!hw_err);
+      CHECK(m_res != NULL && c_res != NULL && m_mask != 0 && m_mask == c_mask);
+      CHECK(memcmp(m_res, c_res, (size_t)count * sizeof(uint64_t)) == 0);
+      free(m_res);
+      free(c_res);
+      nla_metal_ctx_destroy(&mctx);
+    }
+  }
 #endif
 
   nla_matrix_clear(&matrix);
