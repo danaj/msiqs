@@ -132,14 +132,18 @@
 #endif
 /* 1D cache-striping for large u32 CSC/CSR tails: once the tail exceeds
  * NLA_U32_STRIPE_MIN_ELEMS, partition trailing rows (CSC) and columns (CSR)
- * into stripes of NLA_U32_STRIPE_ELEMS elements so random vector gathers stay
- * L2/L3-resident on multi-million-row matrices.  Set NLA_U32_STRIPE_ELEMS=0
- * to disable striping (single flat u32 pass). */
+ * into equal-width stripes of at most NLA_U32_STRIPE_ELEMS elements (capped
+ * so each stripe averages at least NLA_U32_STRIPE_MIN_AVG entries per
+ * column/row) so random vector gathers stay L2/L3-resident on multi-million-
+ * row matrices.  Set NLA_U32_STRIPE_ELEMS=0 to disable striping. */
 #ifndef NLA_U32_STRIPE_ELEMS
 #define NLA_U32_STRIPE_ELEMS 524288UL
 #endif
 #ifndef NLA_U32_STRIPE_MIN_ELEMS
 #define NLA_U32_STRIPE_MIN_ELEMS 1048576UL
+#endif
+#ifndef NLA_U32_STRIPE_MIN_AVG
+#define NLA_U32_STRIPE_MIN_AVG 2U
 #endif
 /* Optional Apple Silicon Metal GPU acceleration (macOS arm64, VBITS=128).
  * Loads Metal at runtime via dlopen with zero extra linker flags or Xcode
@@ -192,6 +196,7 @@ typedef struct {
   uint32_t *csc_u32_rows;
   size_t *csc_u32_stripe_off;
   unsigned long csc_u32_nstripes;
+  unsigned long csc_u32_stripe_w;
   size_t csc_u32_nnz;
   unsigned long input_rows;
   unsigned long input_dense_rows;
@@ -908,7 +913,7 @@ static void nla_matrix_append_u16_mapped(nla_matrix_t *matrix,
       size_t pos, cnt_idx;
 #if NLA_U32_STRIPE_ELEMS > 0
       if (matrix->csc_u32_nstripes > 1UL)
-        st = (sr - matrix->csc_split_row) / (unsigned long)NLA_U32_STRIPE_ELEMS;
+        st = (sr - matrix->csc_split_row) / matrix->csc_u32_stripe_w;
 #endif
       pos = u32_cursor[st]++;
       cnt_idx = (size_t)st * (size_t)matrix->ncols + (size_t)column;
@@ -1227,6 +1232,7 @@ static void nla_matrix_init(nla_matrix_t *matrix,
       matrix->csc_rows = (uint16_t *)nla_malloc(
           u16_nnz, sizeof(*matrix->csc_rows));
       if (u32_nnz != 0) {
+        unsigned long u32_stripe_w = matrix->sparse_rows - split_row;
         u32_nstripes = 1UL;
 #if NLA_U32_STRIPE_ELEMS > 0
         {
@@ -1235,19 +1241,32 @@ static void nla_matrix_init(nla_matrix_t *matrix,
               tail_rows > (unsigned long)NLA_U32_STRIPE_ELEMS) {
             unsigned long ns =
                 (tail_rows - 1UL) / (unsigned long)NLA_U32_STRIPE_ELEMS + 1UL;
-            if ((size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)ncols)
+#if NLA_U32_STRIPE_MIN_AVG > 0
+            if ((uint64_t)NLA_U32_STRIPE_MIN_AVG <= UINT64_MAX / (uint64_t)ncols) {
+              uint64_t min_per_stripe =
+                  (uint64_t)NLA_U32_STRIPE_MIN_AVG * (uint64_t)ncols;
+              uint64_t max_ns = (uint64_t)u32_nnz / min_per_stripe;
+              if (max_ns < 1U) max_ns = 1U;
+              if ((uint64_t)ns > max_ns) ns = (unsigned long)max_ns;
+            }
+#endif
+            if (ns > 1UL &&
+                (size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)ncols) {
               u32_nstripes = ns;
+              u32_stripe_w = (tail_rows - 1UL) / ns + 1UL;
+            }
           }
         }
 #endif
         matrix->csc_u32_nstripes = u32_nstripes;
+        matrix->csc_u32_stripe_w = u32_stripe_w;
         matrix->csc_u32_stripe_off = (size_t *)nla_calloc(
             (size_t)u32_nstripes + 1U, sizeof(*matrix->csc_u32_stripe_off));
         for (row = split_row; row < matrix->sparse_rows; row++) {
           unsigned long s = 0UL;
 #if NLA_U32_STRIPE_ELEMS > 0
           if (u32_nstripes > 1UL)
-            s = (row - split_row) / (unsigned long)NLA_U32_STRIPE_ELEMS;
+            s = (row - split_row) / u32_stripe_w;
 #endif
           matrix->csc_u32_stripe_off[s + 1U] +=
               (size_t)row_info[matrix->post_rows +

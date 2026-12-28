@@ -53,6 +53,15 @@
 #ifndef NLA_U16_CSR_MIN_SLAB_ENTRIES
 #define NLA_U16_CSR_MIN_SLAB_ENTRIES 16U
 #endif
+/* Per-(row, slab/stripe) overhead weight when partitioning CSR rows across
+ * workers, balancing light tail rows' output RMW & branch overhead against
+ * heavy rows' nonzero gathers. */
+#ifndef NLA_CSR_U16_ROW_COST
+#define NLA_CSR_U16_ROW_COST 3U
+#endif
+#ifndef NLA_CSR_U32_ROW_COST
+#define NLA_CSR_U32_ROW_COST 4U
+#endif
 
 typedef enum {
   NLA_JOB_FORWARD, NLA_JOB_REDUCE, NLA_JOB_TRANSPOSE,
@@ -606,7 +615,17 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
         ncols > (unsigned long)NLA_U32_STRIPE_ELEMS) {
       unsigned long ns =
           (ncols - 1UL) / (unsigned long)NLA_U32_STRIPE_ELEMS + 1UL;
-      if ((size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)u32_rows &&
+#if NLA_U32_STRIPE_MIN_AVG > 0
+      if ((uint64_t)NLA_U32_STRIPE_MIN_AVG <= UINT64_MAX / (uint64_t)u32_rows) {
+        uint64_t min_per_stripe =
+            (uint64_t)NLA_U32_STRIPE_MIN_AVG * (uint64_t)u32_rows;
+        uint64_t max_ns = (uint64_t)u32_nnz / min_per_stripe;
+        if (max_ns < 1U) max_ns = 1U;
+        if ((uint64_t)ns > max_ns) ns = (unsigned long)max_ns;
+      }
+#endif
+      if (ns > 1UL &&
+          (size_t)ns <= ((size_t)-1 / sizeof(uint32_t)) / (size_t)u32_rows &&
           (size_t)ns <= ((size_t)-1 / sizeof(size_t)) / (size_t)pool->nthreads)
         u32_nstripes = ns;
     }
@@ -811,8 +830,6 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
   /* Populate u32 striped CSR (rows >= split_row). */
   if (u32_rows != 0) {
     size_t stripe_pos = 0;
-    unsigned long stripe_w = u32_nstripes > 1UL
-                               ? (unsigned long)NLA_U32_STRIPE_ELEMS : ncols;
     if (matrix->csc_rows != NULL) {
       unsigned long rs_min = split_row / NLA_U16_SLAB_SIZE;
       unsigned long rs, st;
@@ -832,9 +849,10 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
                (size_t)matrix->csc_u32_nstripes * sizeof(*csc_u32_pos));
       }
       for (cst = 0; cst < u32_nstripes; cst++) {
-        unsigned long c_begin = cst * stripe_w;
-        unsigned long c_end = (ncols - c_begin > stripe_w)
-                                ? c_begin + stripe_w : ncols;
+        unsigned long c_begin =
+            (unsigned long)(((uint64_t)ncols * cst) / u32_nstripes);
+        unsigned long c_end =
+            (unsigned long)(((uint64_t)ncols * (cst + 1UL)) / u32_nstripes);
         uint32_t *cnt_row = u32_counts + (size_t)cst * (size_t)u32_rows;
         if (u32_nstripes == 1UL) {
           for (row = 0; row < u32_rows; row++)
@@ -919,9 +937,10 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
     } else {
       const la_col_t *cols = matrix->owned_cols;
       for (cst = 0; cst < u32_nstripes; cst++) {
-        unsigned long c_begin = cst * stripe_w;
-        unsigned long c_end = (ncols - c_begin > stripe_w)
-                                ? c_begin + stripe_w : ncols;
+        unsigned long c_begin =
+            (unsigned long)(((uint64_t)ncols * cst) / u32_nstripes);
+        unsigned long c_end =
+            (unsigned long)(((uint64_t)ncols * (cst + 1UL)) / u32_nstripes);
         uint32_t *cnt_row = u32_counts + (size_t)cst * (size_t)u32_rows;
         if (u32_nstripes == 1UL) {
           for (row = 0; row < u32_rows; row++)
@@ -957,7 +976,10 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
 
   /* Partition workers across u16 rows and u32 rows by balanced work cost. */
   if (split_row != 0) {
-    uint64_t u16_cost = (uint64_t)u16_nnz + (uint64_t)split_row * (uint64_t)csr_nslabs;
+    uint64_t u16_row_w =
+        (uint64_t)(csr_nslabs > 1UL ? (unsigned long)NLA_CSR_U16_ROW_COST : 1UL) *
+        (uint64_t)csr_nslabs;
+    uint64_t u16_cost = (uint64_t)u16_nnz + (uint64_t)split_row * u16_row_w;
     uint64_t cum = 0;
     size_t pos = 0;
     row = 0;
@@ -969,7 +991,7 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
       worker->csr_u16_r0 = row;
       worker->csr_u16_off = u16_worker_off + (size_t)t * (size_t)csr_nslabs;
       while (row < split_row && cum < target) {
-        cum += (uint64_t)row_deg[row] + (uint64_t)csr_nslabs;
+        cum += (uint64_t)row_deg[row] + u16_row_w;
         row++;
       }
       if (t + 1U == pool->nthreads)
@@ -987,7 +1009,10 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
     }
   }
   if (u32_rows != 0) {
-    uint64_t u32_cost = (uint64_t)u32_nnz + (uint64_t)u32_rows * (uint64_t)u32_nstripes;
+    uint64_t u32_row_w =
+        (uint64_t)(u32_nstripes > 1UL ? (unsigned long)NLA_CSR_U32_ROW_COST : 1UL) *
+        (uint64_t)u32_nstripes;
+    uint64_t u32_cost = (uint64_t)u32_nnz + (uint64_t)u32_rows * u32_row_w;
     uint64_t cum = 0;
     size_t pos = 0;
     row = split_row;
@@ -999,7 +1024,7 @@ static int nla_pool_build_csr(nla_pool_t *pool, const nla_matrix_t *matrix) {
       worker->csr_row_begin = row;
       worker->csr_u32_off = u32_worker_off + (size_t)t * (size_t)u32_nstripes;
       while (row < row_count && cum < target) {
-        cum += (uint64_t)row_deg[row] + (uint64_t)u32_nstripes;
+        cum += (uint64_t)row_deg[row] + u32_row_w;
         row++;
       }
       if (t + 1U == pool->nthreads)
