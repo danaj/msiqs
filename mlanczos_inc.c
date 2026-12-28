@@ -320,37 +320,51 @@ static const char * const nla_metal_msl_chunks[] = {
   "  device const uint4 *v_in [[buffer(1)]], device uint4 *partials [[buffer(2)]],\n"
   "  constant DenseParams &p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]],\n"
   "  uint lid [[thread_index_in_threadgroup]]) {\n"
-  "  uint g=tgid.x, slab=tgid.y, ncols=p.ncols, ng=p.num_groups;\n"
-  "  uint c0=(uint)(((ulong)ncols*g)/ng), c1=(uint)(((ulong)ncols*(g+1u))/ng);\n",
+  "  uint g=tgid.x, s0=tgid.y*4u, ncols=p.ncols, ng=p.num_groups;\n"
+  "  uint nsl=(p.dense_slabs>s0)?min(4u,p.dense_slabs-s0):0u;\n",
 
-  "  device const uint2 *sb=dense_bits+(ulong)slab*ncols;\n"
-  "  threadgroup uint tlo[64], thi[64];\n"
+  "  if (nsl==0u) return;\n"
+  "  uint c0=(uint)(((ulong)ncols*g)/ng), c1=(uint)(((ulong)ncols*(g+1u))/ng);\n"
+  "  threadgroup uint tlo[4][64], thi[4][64];\n"
   "  threadgroup uint4 tv[64], comb[16][16];\n"
-  "  uint hi=lid>>5, sh=lid&31u; uint4 acc=uint4(0);\n"
+  "  uint hi=lid>>5, sh=lid&31u;\n"
+  "  uint4 a0=uint4(0), a1=uint4(0), a2=uint4(0), a3=uint4(0);\n"
   "  for (uint base=c0; base<c1; base+=64u) {\n"
   "    uint tile=min(64u,c1-base);\n"
-  "    if (lid<tile) { uint2 b=sb[base+lid]; tlo[lid]=b.x; thi[lid]=b.y; tv[lid]=v_in[base+lid]; }\n"
-  "    else { tlo[lid]=0u; thi[lid]=0u; tv[lid]=uint4(0); }\n"
-  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+  "    tv[lid]=(lid<tile)?v_in[base+lid]:uint4(0);\n",
 
+  "    for (uint j=0u; j<nsl; j++) {\n"
+  "      uint2 b=(lid<tile)?dense_bits[(ulong)(s0+j)*ncols+base+lid]:uint2(0);\n"
+  "      tlo[j][lid]=b.x; thi[j][lid]=b.y;\n"
+  "    }\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
   "    { uint m=lid&15u, gb=lid>>4;\n"
   "      for (uint q=0u; q<4u; q++) {\n"
   "        uint gg=q*4u+gb, k0=gg*4u;\n"
   "        comb[gg][m]=(tv[k0]&(-(m&1u)))^(tv[k0+1u]&(-((m>>1)&1u)))\n"
   "                  ^(tv[k0+2u]&(-((m>>2)&1u)))^(tv[k0+3u]&(-((m>>3)&1u)));\n"
-  "      } }\n"
-  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+  "      } }\n",
 
-  "    threadgroup const uint *tb=hi?thi:tlo;\n"
-  "    for (uint gg=0u; gg<16u; gg++) {\n"
-  "      uint k0=gg*4u;\n"
-  "      uint m=((tb[k0]>>sh)&1u)|(((tb[k0+1u]>>sh)&1u)<<1)\n"
-  "           |(((tb[k0+2u]>>sh)&1u)<<2)|(((tb[k0+3u]>>sh)&1u)<<3);\n"
-  "      acc^=comb[gg][m];\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+  "    for (uint j=0u; j<nsl; j++) {\n"
+  "      threadgroup const uint *tb=hi?thi[j]:tlo[j];\n"
+  "      uint4 aj=uint4(0);\n"
+  "      for (uint gg=0u; gg<16u; gg++) {\n"
+  "        uint k0=gg*4u;\n"
+  "        uint m=((tb[k0]>>sh)&1u)|(((tb[k0+1u]>>sh)&1u)<<1)\n"
+  "             |(((tb[k0+2u]>>sh)&1u)<<2)|(((tb[k0+3u]>>sh)&1u)<<3);\n"
+  "        aj^=comb[gg][m];\n"
+  "      }\n",
+
+  "      if (j==0u) a0^=aj; else if (j==1u) a1^=aj;\n"
+  "      else if (j==2u) a2^=aj; else a3^=aj;\n"
   "    }\n"
   "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
   "  }\n"
-  "  partials[((ulong)slab*ng+g)*64u+lid]=acc;\n}\n",
+  "  partials[((ulong)(s0+0u)*ng+g)*64u+lid]=a0;\n"
+  "  if (nsl>1u) partials[((ulong)(s0+1u)*ng+g)*64u+lid]=a1;\n"
+  "  if (nsl>2u) partials[((ulong)(s0+2u)*ng+g)*64u+lid]=a2;\n"
+  "  if (nsl>3u) partials[((ulong)(s0+3u)*ng+g)*64u+lid]=a3;\n}\n",
 
   "kernel void dense_fwd_reduce_tbl(device const uint4 *partials [[buffer(0)]],\n"
   "  device uint4 *dense_tbl [[buffer(1)]], constant DenseParams &p [[buffer(2)]],\n"
@@ -444,15 +458,26 @@ static const char * const nla_metal_msl_chunks[] = {
 
   "kernel void dense_trans_extra(device const uint2 *dense_bits [[buffer(0)]],\n"
   "  device const uint4 *dense_tbl [[buffer(1)]], device uint4 *v_out [[buffer(2)]],\n"
-  "  constant CscParams &cp [[buffer(3)]], uint gid [[thread_position_in_grid]],\n"
+  "  constant CscParams &cp [[buffer(3)]], uint tgid [[threadgroup_position_in_grid]],\n"
   "  uint lid [[thread_index_in_threadgroup]]) {\n"
-  "  threadgroup uint4 tg_tbl[256]; uint col=gid; bool ok=(col<cp.ncols);\n"
-  "  uint4 acc=ok?v_out[col]:uint4(0);\n",
+  "  threadgroup uint4 tg_tbl[256];\n"
+  "  uint ncols=cp.ncols, base=tgid*1024u+lid;\n"
+  "  uint c0=base, c1=base+256u, c2=base+512u, c3=base+768u;\n",
+
+  "  uint4 a0=(c0<ncols)?v_out[c0]:uint4(0), a1=(c1<ncols)?v_out[c1]:uint4(0);\n"
+  "  uint4 a2=(c2<ncols)?v_out[c2]:uint4(0), a3=(c3<ncols)?v_out[c3]:uint4(0);\n"
   "  for (uint s=1u; s<cp.dense_slabs; s++) {\n"
-  "    tg_tbl[lid]=dense_tbl[(ulong)s*256u+lid]; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-  "    if (ok) acc^=apply_nibble_64_tg(dense_bits[(ulong)s*cp.ncols+col],tg_tbl);\n"
-  "    threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
-  "  if (ok) v_out[col]=acc;\n}\n",
+  "    tg_tbl[lid]=dense_tbl[(ulong)s*256u+lid];\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+  "    ulong sb=(ulong)s*ncols;\n",
+
+  "    if (c0<ncols) a0^=apply_nibble_64_tg(dense_bits[sb+c0],tg_tbl);\n"
+  "    if (c1<ncols) a1^=apply_nibble_64_tg(dense_bits[sb+c1],tg_tbl);\n"
+  "    if (c2<ncols) a2^=apply_nibble_64_tg(dense_bits[sb+c2],tg_tbl);\n"
+  "    if (c3<ncols) a3^=apply_nibble_64_tg(dense_bits[sb+c3],tg_tbl);\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n"
+  "  if (c0<ncols) v_out[c0]=a0; if (c1<ncols) v_out[c1]=a1;\n"
+  "  if (c2<ncols) v_out[c2]=a2; if (c3<ncols) v_out[c3]=a3;\n}\n",
 
   "struct InnerParams { uint ncols; uint num_groups; };\n"
   "kernel void inner_both_partial(device const uint4 *a_in [[buffer(0)]],\n"
@@ -878,7 +903,7 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
   ctx->ncols = ncols;
   ctx->sparse_rows = srows;
   ctx->dense_slabs = matrix->dense_slabs;
-  ctx->dense_groups = (matrix->dense_slabs <= 2U) ? 512U : 256U;
+  ctx->dense_groups = (matrix->dense_slabs <= 4U) ? 512U : 256U;
   ctx->inner_groups = 512U;
   ctx->csr_nstripes = csr_ns;
   ctx->csc_nstripes = csc_ns;
@@ -1344,7 +1369,7 @@ static void nla_metal_encode_mul_sym(const nla_metal_ctx_t *ctx,
     nla_m_set_buf(rt, enc, buf_in, 0, 1);
     nla_m_set_buf(rt, enc, ctx->buf_dense_part, 0, 2);
     nla_m_set_bytes(rt, enc, &dp, sizeof(dp), 3);
-    nla_m_dispatch(rt, enc, ctx->dense_groups, ctx->dense_slabs, 1, 64, 1, 1);
+    nla_m_dispatch(rt, enc, ctx->dense_groups, (ctx->dense_slabs + 3U) / 4U, 1, 64, 1, 1);
 
     nla_m_set_pso(rt, enc, ctx->pso_dense_reduce);
     nla_m_set_buf(rt, enc, ctx->buf_dense_part, 0, 0);
@@ -1395,7 +1420,7 @@ static void nla_metal_encode_mul_sym(const nla_metal_ctx_t *ctx,
       nla_m_set_buf(rt, enc, ctx->buf_dense_tbl, 0, 1);
       nla_m_set_buf(rt, enc, buf_out, 0, 2);
       nla_m_set_bytes(rt, enc, &cp, sizeof(cp), 3);
-      nla_m_dispatch(rt, enc, ((ctx->ncols - 1U) / 256U) + 1U, 1, 1, 256, 1, 1);
+      nla_m_dispatch(rt, enc, ((ctx->ncols - 1U) / 1024U) + 1U, 1, 1, 256, 1, 1);
     }
   }
 }
