@@ -19,6 +19,9 @@
 #ifndef NLA_VK_CSR_COLS
 #define NLA_VK_CSR_COLS    (256U * 1024U)
 #endif
+#ifndef NLA_VK_CSR_ROW_CHUNK
+#define NLA_VK_CSR_ROW_CHUNK (1024U * 1024U)
+#endif
 #ifndef NLA_VK_WAVE32
 #define NLA_VK_WAVE32      1
 #endif
@@ -1105,6 +1108,7 @@ static int nla_vk_init_device(nla_vk_ctx_t *ctx, int verbose) {
 static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
                                 const nla_matrix_t *matrix, int verbose) {
   uint32_t ncols, srows, csr_w, csr_ns, u16_limit, tail_rows, csc_w, csc_ns;
+  uint32_t csc_tail_base;
   uint32_t s, c, r;
   uint64_t total_sparse = 0, u16_nnz = 0;
   size_t *rs_pos = NULL, *u32_pos = NULL;
@@ -1121,9 +1125,20 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
   csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
   u16_limit = (srows < 65536U) ? srows : 65536U;
   tail_rows = srows - u16_limit;
-  csc_w = (tail_rows > 1500000U) ? (1024U * 1024U) : (tail_rows ? tail_rows : 1U);
-  csc_ns = (tail_rows == 0U || csc_w >= tail_rows)
-             ? 1U : (((tail_rows - 1U) / csc_w) + 1U);
+  /* Above 1.5M tail rows (w_in > 24 MiB), split the 1 MiB u16 head into its
+   * own L2-resident pass and stripe the u32 tail at 768k rows (12 MiB) so
+   * random w_in gathers do not evict u16 from a 4 MiB L2 or thrash a 32 MiB
+   * last-level cache. */
+  if (tail_rows > 1500000U) {
+    csc_w = 768U * 1024U;
+    csc_tail_base = (u16_limit > 0U) ? 1U : 0U;
+  } else {
+    csc_w = tail_rows ? tail_rows : 1U;
+    csc_tail_base = 0U;
+  }
+  csc_ns = csc_tail_base +
+           ((tail_rows == 0U || csc_w >= tail_rows)
+              ? 1U : (((tail_rows - 1U) / csc_w) + 1U));
   if (csr_ns > NLA_VK_MAX_STRIPES || csc_ns > NLA_VK_MAX_STRIPES)
     return 0;
 
@@ -1326,7 +1341,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
             uint32_t rv = rbase + r16[pos++];
             if (rv < u16_limit) { off16[c + 1U]++; u16_nnz++; }
             else {
-              uint32_t ts = (rv - u16_limit) / csc_w;
+              uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
               tail_off[ts][c + 1U]++;
               tail_cnt[ts]++;
             }
@@ -1345,7 +1360,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
               uint32_t rv = r32[pos++];
               if (rv < u16_limit) { off16[c + 1U]++; u16_nnz++; }
               else {
-                uint32_t ts = (rv - u16_limit) / csc_w;
+                uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
                 tail_off[ts][c + 1U]++;
                 tail_cnt[ts]++;
               }
@@ -1361,7 +1376,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
           uint32_t rv = d[k];
           if (rv < u16_limit) { off16[c + 1U]++; u16_nnz++; }
           else {
-            uint32_t ts = (rv - u16_limit) / csc_w;
+            uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
             tail_off[ts][c + 1U]++;
             tail_cnt[ts]++;
           }
@@ -1421,7 +1436,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
             if (rv < u16_limit)
               rows16_out[cur16[c]++] = (uint16_t)rv;
             else {
-              uint32_t ts = (rv - u16_limit) / csc_w;
+              uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
               tail_rows_out[ts][cur32[ts][c]++] = rv;
             }
           }
@@ -1440,7 +1455,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
               if (rv < u16_limit)
                 rows16_out[cur16[c]++] = (uint16_t)rv;
               else {
-                uint32_t ts = (rv - u16_limit) / csc_w;
+                uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
                 tail_rows_out[ts][cur32[ts][c]++] = rv;
               }
             }
@@ -1460,7 +1475,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
           if (rv < u16_limit)
             rows16_out[pos16++] = (uint16_t)rv;
           else {
-            uint32_t ts = (rv - u16_limit) / csc_w;
+            uint32_t ts = csc_tail_base + (rv - u16_limit) / csc_w;
             tail_rows_out[ts][tail_pos[ts]++] = rv;
           }
         }
@@ -1501,11 +1516,15 @@ csc_done:
   free(rs_pos);
 
   if (verbose > 2) {
-    printf("# siqs Lanczos Vulkan stripes: csr=%u (w=%uk), csc=%u "
-           "(u16=%lu [%.1f%%], tail_w=%uk), dense_slabs=%u\n",
-           csr_ns, csr_w / 1024U, csc_ns,
+    uint32_t rc = (csr_ns > 1U && srows > 1500000U)
+                    ? (uint32_t)NLA_VK_CSR_ROW_CHUNK : srows;
+    if (rc == 0U || rc >= srows) rc = srows;
+    printf("# siqs Lanczos Vulkan stripes: csr=%u (w=%uk, rc=%uk), csc=%u "
+           "(u16=%lu [%.1f%%]%s, tail_w=%uk), dense_slabs=%u\n",
+           csr_ns, csr_w / 1024U, (rc + 1023U) / 1024U, csc_ns,
            (unsigned long)u16_nnz,
            total_sparse ? 100.0 * (double)u16_nnz / (double)total_sparse : 0.0,
+           csc_tail_base ? " split" : "",
            csc_w / 1024U, ctx->dense_slabs);
     fflush(stdout);
   }
@@ -1650,22 +1669,46 @@ static int nla_vk_rec_mul_sym(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
     ctx->fn.cmdDispatch(cb, ctx->dense_slabs, 1U, 1U);
   }
 
-  for (s = 0; s < ctx->csr_nstripes; s++) {
-    uint32_t add = (s > 0U) ? 1U : 0U;
-    uint32_t b0 = ctx->stripe_band[s][0];
-    uint32_t b1 = ctx->stripe_band[s][1];
-    uint32_t b2 = ctx->stripe_band[s][2];
-    b[0] = ctx->buf_csr_off[s].buf;
-    b[1] = ctx->buf_csr_cols[s].buf;
-    b[2] = buf_in;
-    b[3] = ctx->buf_w.buf;
-    ds = nla_vk_make_ds(ctx, dpool, b, 4U);
-    if (!ds) return 0;
-    nla_vk_cmd_csr_band(ctx, cb, ds, 0U, b0, add, 256);
-    nla_vk_cmd_csr_band(ctx, cb, ds, b0, b1, add, 32);
-    nla_vk_cmd_csr_band(ctx, cb, ds, b1, b2, add, 16);
-    nla_vk_cmd_csr_band(ctx, cb, ds, b2, ctx->sparse_rows, add, 8);
-    nla_vk_cmd_compute_barrier(ctx, cb);
+  {
+    nla_vk_handle_t csr_ds[NLA_VK_MAX_STRIPES];
+    uint32_t chunk = (ctx->csr_nstripes > 1U && ctx->sparse_rows > 1500000U)
+                       ? (uint32_t)NLA_VK_CSR_ROW_CHUNK : ctx->sparse_rows;
+    uint32_t rc0;
+    if (chunk == 0U || chunk > ctx->sparse_rows)
+      chunk = ctx->sparse_rows;
+    for (s = 0; s < ctx->csr_nstripes; s++) {
+      b[0] = ctx->buf_csr_off[s].buf;
+      b[1] = ctx->buf_csr_cols[s].buf;
+      b[2] = buf_in;
+      b[3] = ctx->buf_w.buf;
+      csr_ds[s] = nla_vk_make_ds(ctx, dpool, b, 4U);
+      if (!csr_ds[s]) return 0;
+    }
+    for (rc0 = 0; rc0 < ctx->sparse_rows; ) {
+      uint32_t rc1 = (ctx->sparse_rows - rc0 > chunk)
+                       ? (rc0 + chunk) : ctx->sparse_rows;
+      for (s = 0; s < ctx->csr_nstripes; s++) {
+        uint32_t add = (s > 0U) ? 1U : 0U;
+        uint32_t b0 = ctx->stripe_band[s][0];
+        uint32_t b1 = ctx->stripe_band[s][1];
+        uint32_t b2 = ctx->stripe_band[s][2];
+        uint32_t r0, r1;
+        r0 = rc0;
+        r1 = (b0 < rc1) ? b0 : rc1;
+        nla_vk_cmd_csr_band(ctx, cb, csr_ds[s], r0, r1, add, 256);
+        r0 = (b0 > rc0) ? b0 : rc0;
+        r1 = (b1 < rc1) ? b1 : rc1;
+        nla_vk_cmd_csr_band(ctx, cb, csr_ds[s], r0, r1, add, 32);
+        r0 = (b1 > rc0) ? b1 : rc0;
+        r1 = (b2 < rc1) ? b2 : rc1;
+        nla_vk_cmd_csr_band(ctx, cb, csr_ds[s], r0, r1, add, 16);
+        r0 = (b2 > rc0) ? b2 : rc0;
+        r1 = rc1;
+        nla_vk_cmd_csr_band(ctx, cb, csr_ds[s], r0, r1, add, 8);
+        nla_vk_cmd_compute_barrier(ctx, cb);
+      }
+      rc0 = rc1;
+    }
   }
 
   {
