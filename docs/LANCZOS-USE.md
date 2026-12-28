@@ -226,8 +226,7 @@ disable striping.
 
 On Apple Silicon (macOS arm64, `NLA_VBITS=128`), `mlanczos_inc.c` adds an
 automatic pure-C Metal GPU backend (loaded dynamically via `dlopen` with no
-Xcode, Objective-C, or `-framework` linker flags, using 19-bit packed 512k-col
-CSR stripes and hybrid `u16`/striped `u32` CSC), falling back silently to
+Xcode, Objective-C, or `-framework` linker flags), falling back silently to
 CPU if no Metal GPU is available or if any GPU operation fails. Auto-dispatch
 is chip-aware via `machdep.cpu.brand_string`: Max/Ultra (or unrecognized)
 chips use Metal from `NLA_METAL_MIN_COLS` columns (default 49152), Pro chips

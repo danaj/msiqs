@@ -14,8 +14,7 @@
 #include <dlfcn.h>
 
 #define NLA_METAL_MAX_STRIPES 64U
-#define NLA_METAL_CSR_BITS    19U
-#define NLA_METAL_CSR_COLS    (1U << NLA_METAL_CSR_BITS)
+#define NLA_METAL_CSR_COLS    (512U * 1024U)
 #define NLA_MTL_STORAGE_SHARED  (0UL << 4)
 #define NLA_MTL_STORAGE_PRIVATE (2UL << 4)
 #define NLA_MTL_CB_COMPLETED    UINT64_C(4)
@@ -354,10 +353,6 @@ static const char * const nla_metal_msl_chunks[] = {
   "  if (val&1u) t^=dp[nib*4u+0u]; if (val&2u) t^=dp[nib*4u+1u];\n"
   "  if (val&4u) t^=dp[nib*4u+2u]; if (val&8u) t^=dp[nib*4u+3u];\n"
   "  dense_tbl[(ulong)slab*256u+lid]=t;\n}\n"
-  "inline uint unpack19(device const uint *p, uint i) {\n"
-  "  uint lo=i*19u, hi=mulhi(i,19u), w=(lo>>5)|(hi<<27), sh=lo&31u;\n"
-  "  return ((p[w]>>sh)|((p[w+1u]<<1)<<(31u-sh)))&0x7ffffu;\n}\n",
-
   "struct BandParams { uint row_begin; uint row_count; uint add_mode; uint pad; };\n"
   "kernel void csr_spmv_tg(device const uint *csr_off [[buffer(0)]],\n"
   "  device const uint *csr_cols [[buffer(1)]], device const uint4 *v_in [[buffer(2)]],\n",
@@ -369,7 +364,7 @@ static const char * const nla_metal_msl_chunks[] = {
   "  uint row=bp.row_begin+tgid, s=csr_off[row], e=csr_off[row+1u];\n"
   "  if (s==e) { if (bp.add_mode==0u && lid==0u) w_out[row]=uint4(0); return; }\n"
   "  uint4 acc=uint4(0);\n"
-  "  for (uint i=s+lid; i<e; i+=256u) acc^=v_in[unpack19(csr_cols,i)];\n",
+  "  for (uint i=s+lid; i<e; i+=256u) acc^=v_in[csr_cols[i]];\n",
 
   "  acc=simd_xor_u4_32(acc); threadgroup uint4 sa[8];\n"
   "  if (lane==0u) sa[sg]=acc; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -383,7 +378,7 @@ static const char * const nla_metal_msl_chunks[] = {
   "  uint lr=gid>>5; if (lr>=bp.row_count) return;\n"
   "  uint row=bp.row_begin+lr, s=csr_off[row], e=csr_off[row+1u];\n"
   "  if (s==e) { if (bp.add_mode==0u && lane==0u) w_out[row]=uint4(0); return; }\n"
-  "  uint4 acc=uint4(0); for (uint i=s+lane; i<e; i+=32u) acc^=v_in[unpack19(csr_cols,i)];\n"
+  "  uint4 acc=uint4(0); for (uint i=s+lane; i<e; i+=32u) acc^=v_in[csr_cols[i]];\n"
   "  acc=simd_xor_u4_32(acc);\n"
   "  if (lane==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n",
 
@@ -395,7 +390,7 @@ static const char * const nla_metal_msl_chunks[] = {
   "  uint sub=gid&15u, row=bp.row_begin+lr, s=csr_off[row], e=csr_off[row+1u];\n"
   "  if (s==e) { if (bp.add_mode==0u && sub==0u) w_out[row]=uint4(0); return; }\n",
 
-  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=16u) acc^=v_in[unpack19(csr_cols,i)];\n"
+  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=16u) acc^=v_in[csr_cols[i]];\n"
   "  acc=simd_xor_u4_16(acc);\n"
   "  if (sub==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n",
   "kernel void csr_spmv_simd8(device const uint *csr_off [[buffer(0)]],\n"
@@ -406,7 +401,7 @@ static const char * const nla_metal_msl_chunks[] = {
 
   "  uint sub=gid&7u, row=bp.row_begin+lr, s=csr_off[row], e=csr_off[row+1u];\n"
   "  if (s==e) { if (bp.add_mode==0u && sub==0u) w_out[row]=uint4(0); return; }\n"
-  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=8u) acc^=v_in[unpack19(csr_cols,i)];\n"
+  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=8u) acc^=v_in[csr_cols[i]];\n"
   "  acc=simd_xor_u4_8(acc);\n"
   "  if (sub==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n"
   "struct CscParams { uint ncols; uint dense_slabs; uint add_mode; uint has_u16; };\n",
@@ -956,7 +951,7 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
     ctx->stripe_band[s][2] = b2;
 
     cur = (uint32_t *)malloc((size_t)srows * sizeof(*cur));
-    ccols = (uint32_t *)malloc(((size_t)snnz + 2U) * sizeof(*ccols));
+    ccols = (uint32_t *)malloc((size_t)(snnz ? snnz : 1U) * sizeof(*ccols));
     if (cur == NULL || ccols == NULL) {
       free(ccols);
       free(cur);
@@ -975,9 +970,9 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
         const uint16_t *cnt = matrix->csc_counts + (size_t)sl * (size_t)ncols;
         const uint16_t *rows16 = matrix->csc_rows;
         for (c = c0; c < c1; c++) {
-          uint32_t k, w = cnt[c], lc = c - c0;
+          uint32_t k, w = cnt[c];
           for (k = 0; k < w; k++)
-            ccols[cur[rbase + rows16[pos++]]++] = lc;
+            ccols[cur[rbase + rows16[pos++]]++] = c;
         }
         rs_pos[sl] = pos;
       }
@@ -988,47 +983,27 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
               matrix->csc_u32_counts + (size_t)st * (size_t)ncols;
           const uint32_t *rows32 = matrix->csc_u32_rows;
           for (c = c0; c < c1; c++) {
-            uint32_t k, w = cnt[c], lc = c - c0;
+            uint32_t k, w = cnt[c];
             for (k = 0; k < w; k++)
-              ccols[cur[rows32[pos++]]++] = lc;
+              ccols[cur[rows32[pos++]]++] = c;
           }
           u32_pos[st] = pos;
         }
       }
     } else {
       for (c = c0; c < c1; c++) {
-        uint32_t k, w = matrix->owned_cols[c].weight, lc = c - c0;
+        uint32_t k, w = matrix->owned_cols[c].weight;
         const uint32_t *d = matrix->owned_cols[c].data;
         for (k = 0; k < w; k++)
-          ccols[cur[d[k]]++] = lc;
+          ccols[cur[d[k]]++] = c;
       }
     }
     free(cur);
 
-    /* Pack local 19-bit column offsets in-place with +1 trailing zero word. */
-    {
-      size_t pwords = 0;
-      if (snnz != 0) {
-        uint64_t j, acc = 0;
-        unsigned int fill = 0;
-        for (j = 0; j < snnz; j++) {
-          acc |= (uint64_t)ccols[j] << fill;
-          fill += NLA_METAL_CSR_BITS;
-          if (fill >= 32U) {
-            ccols[pwords++] = (uint32_t)acc;
-            acc >>= 32;
-            fill -= 32U;
-          }
-        }
-        if (fill > 0U)
-          ccols[pwords++] = (uint32_t)acc;
-        ccols[pwords++] = 0U;
-      }
-      ctx->buf_csr_off[s] = nla_metal_upload(rt, ctx->dev, ctx->queue, off,
-                                             ((size_t)srows + 1U) * 4U);
-      ctx->buf_csr_cols[s] = nla_metal_upload(rt, ctx->dev, ctx->queue, ccols,
-                                              pwords * 4U);
-    }
+    ctx->buf_csr_off[s] = nla_metal_upload(rt, ctx->dev, ctx->queue, off,
+                                           ((size_t)srows + 1U) * 4U);
+    ctx->buf_csr_cols[s] = nla_metal_upload(rt, ctx->dev, ctx->queue, ccols,
+                                            (size_t)snnz * 4U);
     free(ccols);
     free(off);
     if (ctx->buf_csr_off[s] == NULL || ctx->buf_csr_cols[s] == NULL) {
@@ -1299,7 +1274,6 @@ static void nla_metal_encode_csr_band(const nla_metal_ctx_t *ctx,
   nla_m_band_p_t bp;
   nla_objc_id pso;
   uint32_t rpt;
-  size_t in_off = (size_t)s * (size_t)NLA_METAL_CSR_COLS * sizeof(nla_vec_t);
   if (r1 <= r0)
     return;
   bp.row_begin = r0;
@@ -1310,7 +1284,7 @@ static void nla_metal_encode_csr_band(const nla_metal_ctx_t *ctx,
     nla_m_set_pso(rt, enc, ctx->pso_csr_tg);
     nla_m_set_buf(rt, enc, ctx->buf_csr_off[s], 0, 0);
     nla_m_set_buf(rt, enc, ctx->buf_csr_cols[s], 0, 1);
-    nla_m_set_buf(rt, enc, buf_in, in_off, 2);
+    nla_m_set_buf(rt, enc, buf_in, 0, 2);
     nla_m_set_buf(rt, enc, ctx->buf_w, 0, 3);
     nla_m_set_bytes(rt, enc, &bp, sizeof(bp), 4);
     nla_m_dispatch(rt, enc, bp.row_count, 1, 1, 256, 1, 1);
@@ -1322,7 +1296,7 @@ static void nla_metal_encode_csr_band(const nla_metal_ctx_t *ctx,
   nla_m_set_pso(rt, enc, pso);
   nla_m_set_buf(rt, enc, ctx->buf_csr_off[s], 0, 0);
   nla_m_set_buf(rt, enc, ctx->buf_csr_cols[s], 0, 1);
-  nla_m_set_buf(rt, enc, buf_in, in_off, 2);
+  nla_m_set_buf(rt, enc, buf_in, 0, 2);
   nla_m_set_buf(rt, enc, ctx->buf_w, 0, 3);
   nla_m_set_bytes(rt, enc, &bp, sizeof(bp), 4);
   nla_m_dispatch(rt, enc, ((bp.row_count - 1U) / rpt) + 1U, 1, 1, 256, 1, 1);
