@@ -324,19 +324,30 @@ static const char * const nla_metal_msl_chunks[] = {
   "  uint c0=(uint)(((ulong)ncols*g)/ng), c1=(uint)(((ulong)ncols*(g+1u))/ng);\n",
 
   "  device const uint2 *sb=dense_bits+(ulong)slab*ncols;\n"
-  "  threadgroup uint tlo[64], thi[64]; threadgroup uint4 tv[64];\n"
+  "  threadgroup uint tlo[64], thi[64];\n"
+  "  threadgroup uint4 tv[64], comb[16][16];\n"
   "  uint hi=lid>>5, sh=lid&31u; uint4 acc=uint4(0);\n"
   "  for (uint base=c0; base<c1; base+=64u) {\n"
   "    uint tile=min(64u,c1-base);\n"
   "    if (lid<tile) { uint2 b=sb[base+lid]; tlo[lid]=b.x; thi[lid]=b.y; tv[lid]=v_in[base+lid]; }\n"
-  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-  "    threadgroup const uint *tb=hi?thi:tlo; uint k=0u;\n",
+  "    else { tlo[lid]=0u; thi[lid]=0u; tv[lid]=uint4(0); }\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n",
 
-  "    for (; k+4u<=tile; k+=4u) {\n"
-  "      acc^=(tv[k+0u]&(-((tb[k+0u]>>sh)&1u)))^(tv[k+1u]&(-((tb[k+1u]>>sh)&1u)))\n"
-  "         ^(tv[k+2u]&(-((tb[k+2u]>>sh)&1u)))^(tv[k+3u]&(-((tb[k+3u]>>sh)&1u)));\n"
+  "    { uint m=lid&15u, gb=lid>>4;\n"
+  "      for (uint q=0u; q<4u; q++) {\n"
+  "        uint gg=q*4u+gb, k0=gg*4u;\n"
+  "        comb[gg][m]=(tv[k0]&(-(m&1u)))^(tv[k0+1u]&(-((m>>1)&1u)))\n"
+  "                  ^(tv[k0+2u]&(-((m>>2)&1u)))^(tv[k0+3u]&(-((m>>3)&1u)));\n"
+  "      } }\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+
+  "    threadgroup const uint *tb=hi?thi:tlo;\n"
+  "    for (uint gg=0u; gg<16u; gg++) {\n"
+  "      uint k0=gg*4u;\n"
+  "      uint m=((tb[k0]>>sh)&1u)|(((tb[k0+1u]>>sh)&1u)<<1)\n"
+  "           |(((tb[k0+2u]>>sh)&1u)<<2)|(((tb[k0+3u]>>sh)&1u)<<3);\n"
+  "      acc^=comb[gg][m];\n"
   "    }\n"
-  "    for (; k<tile; k++) acc^=(tv[k]&(-((tb[k]>>sh)&1u)));\n"
   "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
   "  }\n"
   "  partials[((ulong)slab*ng+g)*64u+lid]=acc;\n}\n",
@@ -423,6 +434,7 @@ static const char * const nla_metal_msl_chunks[] = {
   "    for (uint i=s16+sub; i<e16; i+=16u) acc^=w_in[(uint)u16_rows[i]]; }\n",
 
   "  uint s32=u32_off[col], e32=u32_off[col+1u];\n"
+  "  if (cp.add_mode!=0u && cp.has_u16==0u && s32==e32) return;\n"
   "  for (uint i=s32+sub; i<e32; i+=16u) acc^=w_in[u32_rows[i]];\n"
   "  acc=simd_xor_u4_16(acc);\n"
   "  if (sub==0u) {\n"
@@ -450,25 +462,38 @@ static const char * const nla_metal_msl_chunks[] = {
   "  uint c0=(uint)(((ulong)ip.ncols*tgid)/ip.num_groups);\n"
   "  uint c1=(uint)(((ulong)ip.ncols*(tgid+1u))/ip.num_groups);\n",
 
-  "  threadgroup uint aw[4][128], bw[4][128]; threadgroup uint4 tb[128];\n"
-  "  uint word=lid>>5, sh=lid&31u; uint4 ab=uint4(0), bb=uint4(0);\n"
-  "  for (uint base=c0; base<c1; base+=128u) {\n"
-  "    uint tile=min(128u,c1-base);\n"
-  "    if (lid<tile) { uint4 a=a_in[base+lid], b=b_in[base+lid];\n"
-  "      aw[0][lid]=a.x; aw[1][lid]=a.y; aw[2][lid]=a.z; aw[3][lid]=a.w;\n"
-  "      bw[0][lid]=b.x; bw[1][lid]=b.y; bw[2][lid]=b.z; bw[3][lid]=b.w; tb[lid]=b; }\n"
-  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+  "  threadgroup uint aw[4][64], bw[4][64];\n"
+  "  threadgroup uint4 tb[64], comb[16][16];\n"
+  "  uint word=lid>>5, sh=lid&31u, c=lid&63u; uint4 ab=uint4(0), bb=uint4(0);\n"
+  "  for (uint base=c0; base<c1; base+=64u) {\n"
+  "    uint tile=min(64u,c1-base);\n"
+  "    if (lid<64u) {\n"
+  "      uint4 a=(c<tile)?a_in[base+c]:uint4(0);\n"
+  "      aw[0][c]=a.x; aw[1][c]=a.y; aw[2][c]=a.z; aw[3][c]=a.w;\n"
+  "    } else {\n"
+  "      uint4 b=(c<tile)?b_in[base+c]:uint4(0);\n",
 
-  "    threadgroup const uint *pa=aw[word], *pb=bw[word]; uint k=0u;\n"
-  "    for (; k+4u<=tile; k+=4u) {\n"
-  "      uint4 b0=tb[k+0u], b1=tb[k+1u], b2=tb[k+2u], b3=tb[k+3u];\n"
-  "      ab^=(b0&(-((pa[k+0u]>>sh)&1u)))^(b1&(-((pa[k+1u]>>sh)&1u)))\n"
-  "        ^(b2&(-((pa[k+2u]>>sh)&1u)))^(b3&(-((pa[k+3u]>>sh)&1u)));\n",
-  "      bb^=(b0&(-((pb[k+0u]>>sh)&1u)))^(b1&(-((pb[k+1u]>>sh)&1u)))\n"
-  "        ^(b2&(-((pb[k+2u]>>sh)&1u)))^(b3&(-((pb[k+3u]>>sh)&1u))); }\n"
-  "    for (; k<tile; k++) { uint4 bv=tb[k];\n"
-  "      ab^=(bv&(-((pa[k]>>sh)&1u))); bb^=(bv&(-((pb[k]>>sh)&1u))); }\n",
+  "      bw[0][c]=b.x; bw[1][c]=b.y; bw[2][c]=b.z; bw[3][c]=b.w; tb[c]=b;\n"
+  "    }\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+  "    { uint m=lid&15u, g0=lid>>4, g1=g0+8u, k0=g0*4u, k1=g1*4u;\n"
+  "      comb[g0][m]=(tb[k0]&(-(m&1u)))^(tb[k0+1u]&(-((m>>1)&1u)))\n"
+  "                ^(tb[k0+2u]&(-((m>>2)&1u)))^(tb[k0+3u]&(-((m>>3)&1u)));\n",
 
+  "      comb[g1][m]=(tb[k1]&(-(m&1u)))^(tb[k1+1u]&(-((m>>1)&1u)))\n"
+  "                ^(tb[k1+2u]&(-((m>>2)&1u)))^(tb[k1+3u]&(-((m>>3)&1u)));\n"
+  "    }\n"
+  "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+  "    threadgroup const uint *pa=aw[word], *pb=bw[word];\n",
+
+  "    for (uint gg=0u; gg<16u; gg++) {\n"
+  "      uint k0=gg*4u;\n"
+  "      uint ma=((pa[k0]>>sh)&1u)|(((pa[k0+1u]>>sh)&1u)<<1)\n"
+  "            |(((pa[k0+2u]>>sh)&1u)<<2)|(((pa[k0+3u]>>sh)&1u)<<3);\n"
+  "      uint mb=((pb[k0]>>sh)&1u)|(((pb[k0+1u]>>sh)&1u)<<1)\n"
+  "            |(((pb[k0+2u]>>sh)&1u)<<2)|(((pb[k0+3u]>>sh)&1u)<<3);\n"
+  "      ab^=comb[gg][ma]; bb^=comb[gg][mb];\n"
+  "    }\n"
   "    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n"
   "  part_ab[(ulong)tgid*128u+lid]=ab; part_bb[(ulong)tgid*128u+lid]=bb;\n}\n",
   "kernel void inner_both_reduce(device const uint4 *p1 [[buffer(0)]],\n"
