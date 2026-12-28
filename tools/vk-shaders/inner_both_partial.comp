@@ -1,0 +1,84 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_ain     { uvec4 a_in[]; };
+layout(std430, binding = 1) readonly buffer B_bin     { uvec4 b_in[]; };
+layout(std430, binding = 2) writeonly buffer B_partab { uvec4 part_ab[]; };
+layout(std430, binding = 3) writeonly buffer B_partbb { uvec4 part_bb[]; };
+
+layout(push_constant) uniform InnerParams {
+  uint ncols;
+  uint num_groups;
+  uint out_base;
+  uint pad;
+} ip;
+
+shared uint aw[4][64];
+shared uint bw[4][64];
+shared uvec4 tb[64];
+shared uvec4 comb[16][16];
+
+void main() {
+  uint tgid = gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint ncols = ip.ncols;
+  uint ng = ip.num_groups;
+  uint qn = ncols / ng;
+  uint rn = ncols - qn * ng;
+  uint c0 = qn * tgid + (rn * tgid) / ng;
+  uint c1 = qn * (tgid + 1u) + (rn * (tgid + 1u)) / ng;
+
+  uint word = lid >> 5;
+  uint sh = lid & 31u;
+  uint c = lid & 63u;
+  uvec4 ab = uvec4(0u), bb = uvec4(0u);
+
+  for (uint base = c0; base < c1; base += 64u) {
+    uint tile = min(64u, c1 - base);
+    if (lid < 64u) {
+      uvec4 a = (c < tile) ? a_in[base + c] : uvec4(0u);
+      aw[0][c] = a.x; aw[1][c] = a.y; aw[2][c] = a.z; aw[3][c] = a.w;
+    } else {
+      uvec4 b = (c < tile) ? b_in[base + c] : uvec4(0u);
+      bw[0][c] = b.x; bw[1][c] = b.y; bw[2][c] = b.z; bw[3][c] = b.w;
+      tb[c] = b;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint m = lid & 15u;
+    uint g0 = lid >> 4;
+    uint g1 = g0 + 8u;
+    uint k0 = g0 * 4u;
+    uint k1 = g1 * 4u;
+    uvec4 m0 = uvec4(0u - (m & 1u));
+    uvec4 m1 = uvec4(0u - ((m >> 1u) & 1u));
+    uvec4 m2 = uvec4(0u - ((m >> 2u) & 1u));
+    uvec4 m3 = uvec4(0u - ((m >> 3u) & 1u));
+    comb[g0][m] = (tb[k0] & m0) ^ (tb[k0 + 1u] & m1)
+                ^ (tb[k0 + 2u] & m2) ^ (tb[k0 + 3u] & m3);
+    comb[g1][m] = (tb[k1] & m0) ^ (tb[k1 + 1u] & m1)
+                ^ (tb[k1 + 2u] & m2) ^ (tb[k1 + 3u] & m3);
+    memoryBarrierShared();
+    barrier();
+
+    for (uint gg = 0u; gg < 16u; gg++) {
+      uint kg = gg * 4u;
+      uint ma = ((aw[word][kg] >> sh) & 1u)
+              | (((aw[word][kg + 1u] >> sh) & 1u) << 1u)
+              | (((aw[word][kg + 2u] >> sh) & 1u) << 2u)
+              | (((aw[word][kg + 3u] >> sh) & 1u) << 3u);
+      uint mb = ((bw[word][kg] >> sh) & 1u)
+              | (((bw[word][kg + 1u] >> sh) & 1u) << 1u)
+              | (((bw[word][kg + 2u] >> sh) & 1u) << 2u)
+              | (((bw[word][kg + 3u] >> sh) & 1u) << 3u);
+      ab ^= comb[gg][ma];
+      bb ^= comb[gg][mb];
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  part_ab[tgid * 128u + lid] = ab;
+  part_bb[tgid * 128u + lid] = bb;
+}

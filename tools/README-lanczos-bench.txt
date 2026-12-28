@@ -30,11 +30,12 @@ Thread selection: --max-threads N sweeps 1, 2, 4, 8, ... up to N (including
 the exact maximum if not a power of two). Alternatively, --threads LIST runs
 exact comma-separated thread counts (e.g. --threads 16 or --threads 8,16);
 it cannot be combined with --max-threads. On Apple Silicon (macOS arm64,
-NLA_VBITS=128), --metal (alias --gpu) benchmarks the pure-C Metal GPU solver
-(alone if neither --threads nor --max-threads is given, or appended alongside
-CPU counts with bit-for-bit verification against CPU; --output TSV records 0 for
-requested_threads and effective_threads on Metal rows); --nogpu (alias
---nometal) explicitly disables GPU benchmarking. Counts include the caller,
+NLA_VBITS=128) and Linux with Vulkan (NLA_VBITS=128), --gpu (aliases --metal,
+--vulkan) benchmarks the pure-C GPU solver (alone if neither --threads nor
+--max-threads is given, or appended alongside CPU counts with bit-for-bit
+verification against CPU; --output TSV records 0 for requested_threads and
+effective_threads on GPU rows); --nogpu (aliases --nometal, --novulkan)
+explicitly disables GPU benchmarking. Counts include the caller,
 as in the production solver. Repeated sweeps alternate ascending/descending order;
 the summary gives median, min/max, median CPU, and wall speedup against the
 serial median (or "-" if 1 thread was not run). TSV records every solve and

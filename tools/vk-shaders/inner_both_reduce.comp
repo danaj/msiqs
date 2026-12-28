@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_p1  { uvec4 p1[]; };
+layout(std430, binding = 1) readonly buffer B_p2  { uvec4 p2[]; };
+layout(std430, binding = 2) writeonly buffer B_out { uvec4 out_v[]; };
+
+layout(push_constant) uniform InnerParams {
+  uint ncols;
+  uint num_groups;
+  uint out_base;
+  uint pad;
+} ip;
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uvec4 ab = uvec4(0u), bb = uvec4(0u);
+  for (uint g = 0u; g < ip.num_groups; g++) {
+    ab ^= p1[g * 128u + lid];
+    bb ^= p2[g * 128u + lid];
+  }
+  out_v[lid] = ab;
+  out_v[128u + lid] = bb;
+}

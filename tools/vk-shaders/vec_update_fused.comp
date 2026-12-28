@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_v0    { uvec4 v0[]; };
+layout(std430, binding = 1) readonly buffer B_v1    { uvec4 v1[]; };
+layout(std430, binding = 2) readonly buffer B_v2    { uvec4 v2[]; };
+layout(std430, binding = 3) buffer          B_vnext { uvec4 vnext[]; };
+layout(std430, binding = 4) buffer          B_xvec  { uvec4 x_vec[]; };
+layout(std430, binding = 5) readonly buffer B_upd {
+  uvec4 mask0;
+  uint ncols;
+  uint use_f;
+  uint p0;
+  uint p1;
+  uvec4 tbl_D[512];
+  uvec4 tbl_E[512];
+  uvec4 tbl_F[512];
+  uvec4 tbl_DX[512];
+} u;
+
+#define APPLY_NIB128(v, t) \
+  (((t[0u*16u+((v).x&15u)] ^ t[1u*16u+(((v).x>>4u)&15u)] \
+   ^ t[2u*16u+(((v).x>>8u)&15u)] ^ t[3u*16u+(((v).x>>12u)&15u)] \
+   ^ t[4u*16u+(((v).x>>16u)&15u)] ^ t[5u*16u+(((v).x>>20u)&15u)] \
+   ^ t[6u*16u+(((v).x>>24u)&15u)] ^ t[7u*16u+((v).x>>28u)]) \
+  ^ (t[8u*16u+((v).y&15u)] ^ t[9u*16u+(((v).y>>4u)&15u)] \
+   ^ t[10u*16u+(((v).y>>8u)&15u)] ^ t[11u*16u+(((v).y>>12u)&15u)] \
+   ^ t[12u*16u+(((v).y>>16u)&15u)] ^ t[13u*16u+(((v).y>>20u)&15u)] \
+   ^ t[14u*16u+(((v).y>>24u)&15u)] ^ t[15u*16u+((v).y>>28u)])) \
+  ^ ((t[16u*16u+((v).z&15u)] ^ t[17u*16u+(((v).z>>4u)&15u)] \
+   ^ t[18u*16u+(((v).z>>8u)&15u)] ^ t[19u*16u+(((v).z>>12u)&15u)] \
+   ^ t[20u*16u+(((v).z>>16u)&15u)] ^ t[21u*16u+(((v).z>>20u)&15u)] \
+   ^ t[22u*16u+(((v).z>>24u)&15u)] ^ t[23u*16u+((v).z>>28u)]) \
+  ^ (t[24u*16u+((v).w&15u)] ^ t[25u*16u+(((v).w>>4u)&15u)] \
+   ^ t[26u*16u+(((v).w>>8u)&15u)] ^ t[27u*16u+(((v).w>>12u)&15u)] \
+   ^ t[28u*16u+(((v).w>>16u)&15u)] ^ t[29u*16u+(((v).w>>20u)&15u)] \
+   ^ t[30u*16u+(((v).w>>24u)&15u)] ^ t[31u*16u+((v).w>>28u)])))
+
+void main() {
+  uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint gid = (wg << 8) + gl_LocalInvocationID.x;
+  if (gid >= u.ncols) return;
+  uvec4 cv0 = v0[gid];
+  uvec4 cv1 = v1[gid];
+  uvec4 cvn = (vnext[gid] & u.mask0)
+            ^ APPLY_NIB128(cv0, u.tbl_D)
+            ^ APPLY_NIB128(cv1, u.tbl_E);
+  if (u.use_f != 0u)
+    cvn ^= APPLY_NIB128(v2[gid], u.tbl_F);
+  vnext[gid] = cvn;
+  x_vec[gid] ^= APPLY_NIB128(cv0, u.tbl_DX);
+}

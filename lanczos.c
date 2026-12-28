@@ -166,6 +166,37 @@
 #ifndef NLA_METAL_MIN_COLS_PRO
 #define NLA_METAL_MIN_COLS_PRO 98304UL
 #endif
+/* Optional Linux Vulkan Compute GPU acceleration (VBITS=128).
+ * Compiled in by default on 64-bit little-endian Linux (glibc >= 2.34 or musl,
+ * where dlopen needs no -ldl) with zero Vulkan headers or linker flags, and
+ * opt-in at runtime via SIQS_LANCZOS_VULKAN=1 / SIQS_LANCZOS_GPU=1 (or --gpu
+ * in bench-lanczos) so Linux systems with weak integrated GPUs stay on CPU by
+ * default.  Falls back silently to CPU if unavailable.  Disable at compile
+ * time with -DNLA_USE_VULKAN=0. */
+#ifndef NLA_USE_VULKAN
+#if defined(__linux__) && defined(__LP64__) && !defined(__ANDROID__) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && \
+    NLA_VBITS == 128 && !NLA_USE_METAL && \
+    (!defined(__GLIBC__) || __GLIBC__ > 2 || \
+     (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+#define NLA_USE_VULKAN 1
+#else
+#define NLA_USE_VULKAN 0
+#endif
+#endif
+#if NLA_USE_VULKAN && NLA_VBITS != 128
+#error "NLA_USE_VULKAN requires NLA_VBITS=128"
+#endif
+#if NLA_USE_VULKAN && (!defined(__LP64__) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__))
+#error "NLA_USE_VULKAN requires 64-bit LP64 little-endian"
+#endif
+#if NLA_USE_VULKAN && NLA_USE_METAL
+#error "NLA_USE_VULKAN and NLA_USE_METAL cannot both be enabled"
+#endif
+#ifndef NLA_VULKAN_MIN_COLS
+#define NLA_VULKAN_MIN_COLS 65536UL
+#endif
 #define NLA_DENSE_PANEL_BITS 8U
 #if NLA_DENSE_PANEL_BITS < 2 || NLA_DENSE_PANEL_BITS > 8
 #error "NLA_DENSE_PANEL_BITS must be between 2 and 8"
@@ -2662,6 +2693,8 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
 
 #if NLA_USE_METAL
 #include "mlanczos_inc.c"
+#elif NLA_USE_VULKAN
+#include "vlanczos_inc.c"
 #endif
 
 static uint64_t *nla_block_lanczos(unsigned long nrows,
@@ -2747,6 +2780,58 @@ static uint64_t *nla_block_lanczos(unsigned long nrows,
             memset(stats, 0, sizeof(*stats));
         } else {
           nla_metal_ctx_destroy(&mctx);
+        }
+      }
+    }
+  }
+#elif NLA_USE_VULKAN
+  {
+    int want_vk = nla_vk_want_auto(ncols, nthreads);
+    nla_matrix_init(&matrix, nrows, dense_rows, ncols, cols, post_rows,
+                    (want_vk && nthreads <= 1U) ? 2U : nthreads, verbose);
+    if (want_vk && !matrix.packed && matrix.dense_bits != NULL) {
+      nla_vk_ctx_t vctx;
+      if (nla_vk_init_device(&vctx, verbose)) {
+        if (nla_vk_upload_matrix(&vctx, &matrix, verbose)) {
+          int hw_error = 0;
+          if (stats != NULL)
+            stats->threads = 1U;
+          if (verbose > 0) {
+            printf("# siqs Lanczos%s using Vulkan GPU\n",
+                   post_rows == 0 ? " with all rows" : "");
+            fflush(stdout);
+          }
+          for (attempt = 0; attempt < NLA_MAX_ATTEMPTS; attempt++) {
+            result = nla_vk_lanczos_once(&matrix, &vctx, &rng_state, mask,
+                                         verbose, stats, &hw_error);
+            if (result != NULL && *mask != 0)
+              break;
+            free(result);
+            result = NULL;
+            if (hw_error)
+              break;
+            if (verbose > 0) {
+              if (attempt + 1U < NLA_MAX_ATTEMPTS)
+                printf("# siqs Lanczos retrying after attempt %u\n", attempt + 1U);
+              else
+                printf("# siqs Lanczos exhausted %u attempts\n", NLA_MAX_ATTEMPTS);
+              fflush(stdout);
+            }
+          }
+          nla_vk_ctx_destroy(&vctx);
+          if (!hw_error) {
+            nla_matrix_clear(&matrix);
+            return result;
+          }
+          if (verbose > 0) {
+            printf("# siqs Lanczos Vulkan GPU error; falling back to CPU\n");
+            fflush(stdout);
+          }
+          rng_state = seed;
+          if (stats != NULL)
+            memset(stats, 0, sizeof(*stats));
+        } else {
+          nla_vk_ctx_destroy(&vctx);
         }
       }
     }

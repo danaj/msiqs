@@ -15,7 +15,7 @@ CHECK_BUILD_ARGS = $(filter --serial,$(CHECK_ARGS))
 
 SOURCES = msiqs.c siqs.c lanczos.c pr32_iter.c tinyecm64.c
 HEADERS = siqs.h lanczos.h siqs_choose_inc.c siqs_sieve_kernel_inc.c siqs_journal_inc.c siqs_journal_space_inc.c \
-	psiqs_inc.c siqs_lp_inc.c planczos_inc.c mlanczos_inc.c ptypes.h mont64.h pr32_iter.h \
+	psiqs_inc.c siqs_lp_inc.c planczos_inc.c mlanczos_inc.c vlanczos_inc.c vlanczos_spv.inc.h ptypes.h mont64.h pr32_iter.h \
 	tinyecm64.h siqs_batch_gcd_inc.c siqs_3lp_inc.c siqs_eta_inc.c
 BUILD = $(PERL) tools/build-siqs.pl --cc "$(CC)" \
 	--cppflags "$(CPPFLAGS)" --cflags "$(CFLAGS) $(EXTRA_FLAGS)" \
@@ -69,7 +69,7 @@ tuned: bench-sieve tools/siqs-autotune.pl
 tuned8:
 	$(MAKE) tuned TUNE_ARGS='--threads 8'
 
-bench-lanczos: tools/lanczos-bench.c tools/lanczos-bench-matrix.h lanczos.c lanczos.h planczos_inc.c mlanczos_inc.c ptypes.h $(BUILD_DEPS) Makefile
+bench-lanczos: tools/lanczos-bench.c tools/lanczos-bench-matrix.h lanczos.c lanczos.h planczos_inc.c mlanczos_inc.c vlanczos_inc.c vlanczos_spv.inc.h ptypes.h $(BUILD_DEPS) Makefile
 	@$(BUILD) --ldlibs "-lm" --output $@ tools/lanczos-bench.c
 
 bench-solvers: tools/siqs-la-bench.c $(BENCH_DEPS) $(BUILD_DEPS) Makefile

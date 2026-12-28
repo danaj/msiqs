@@ -1,0 +1,38 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_partials   { uvec4 partials[]; };
+layout(std430, binding = 1) writeonly buffer B_dense_tbl { uvec4 dense_tbl[]; };
+
+layout(push_constant) uniform DenseParams {
+  uint ncols;
+  uint dense_slabs;
+  uint num_groups;
+  uint pad;
+} p;
+
+shared uvec4 dp[64];
+
+void main() {
+  uint slab = gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint ng = p.num_groups;
+  if (lid < 64u) {
+    uvec4 a = uvec4(0u);
+    uint b = slab * ng * 64u + lid;
+    for (uint g = 0u; g < ng; g++)
+      a ^= partials[b + g * 64u];
+    dp[lid] = a;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  uint nib = lid >> 4;
+  uint val = lid & 15u;
+  uvec4 t = uvec4(0u);
+  if ((val & 1u) != 0u) t ^= dp[nib * 4u + 0u];
+  if ((val & 2u) != 0u) t ^= dp[nib * 4u + 1u];
+  if ((val & 4u) != 0u) t ^= dp[nib * 4u + 2u];
+  if ((val & 8u) != 0u) t ^= dp[nib * 4u + 3u];
+  dense_tbl[slab * 256u + lid] = t;
+}

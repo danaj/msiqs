@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_off  { uint csr_off[]; };
+layout(std430, binding = 1) readonly buffer B_cols { uint csr_cols[]; };
+layout(std430, binding = 2) readonly buffer B_vin  { uvec4 v_in[]; };
+layout(std430, binding = 3) buffer          B_wout { uvec4 w_out[]; };
+
+layout(push_constant) uniform BandParams {
+  uint row_begin;
+  uint row_count;
+  uint add_mode;
+  uint pad;
+} bp;
+
+uvec4 simd_xor_u4_16(uvec4 v) {
+  v ^= subgroupShuffleXor(v, 8u);
+  v ^= subgroupShuffleXor(v, 4u);
+  v ^= subgroupShuffleXor(v, 2u);
+  v ^= subgroupShuffleXor(v, 1u);
+  return v;
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+  uint gid = (wg << 8) + lid;
+  uint lr = gid >> 4;
+  if (lr >= bp.row_count) return;
+  uint sub = gid & 15u;
+  uint row = bp.row_begin + lr;
+  uint s = csr_off[row];
+  uint e = csr_off[row + 1u];
+  if (s == e) {
+    if (bp.add_mode == 0u && sub == 0u) w_out[row] = uvec4(0u);
+    return;
+  }
+  uvec4 acc = uvec4(0u);
+  for (uint i = s + sub; i < e; i += 16u)
+    acc ^= v_in[csr_cols[i]];
+  acc = simd_xor_u4_16(acc);
+  if (sub == 0u) {
+    if (bp.add_mode != 0u) w_out[row] ^= acc;
+    else w_out[row] = acc;
+  }
+}

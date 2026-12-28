@@ -1,0 +1,57 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_dense_bits { uvec2 dense_bits[]; };
+layout(std430, binding = 1) readonly buffer B_dense_tbl  { uvec4 dense_tbl[]; };
+layout(std430, binding = 2) buffer          B_vout       { uvec4 v_out[]; };
+
+layout(push_constant) uniform CscParams {
+  uint ncols;
+  uint dense_slabs;
+  uint add_mode;
+  uint has_u16;
+} cp;
+
+shared uvec4 tg_tbl[256];
+
+uvec4 apply_nibble_64_tg(uvec2 bits) {
+  uint lo = bits.x, hi = bits.y;
+  uvec4 a = tg_tbl[0u * 16u + (lo & 15u)] ^ tg_tbl[1u * 16u + ((lo >> 4u) & 15u)]
+          ^ tg_tbl[2u * 16u + ((lo >> 8u) & 15u)] ^ tg_tbl[3u * 16u + ((lo >> 12u) & 15u)]
+          ^ tg_tbl[4u * 16u + ((lo >> 16u) & 15u)] ^ tg_tbl[5u * 16u + ((lo >> 20u) & 15u)]
+          ^ tg_tbl[6u * 16u + ((lo >> 24u) & 15u)] ^ tg_tbl[7u * 16u + (lo >> 28u)];
+  uvec4 b = tg_tbl[8u * 16u + (hi & 15u)] ^ tg_tbl[9u * 16u + ((hi >> 4u) & 15u)]
+          ^ tg_tbl[10u * 16u + ((hi >> 8u) & 15u)] ^ tg_tbl[11u * 16u + ((hi >> 12u) & 15u)]
+          ^ tg_tbl[12u * 16u + ((hi >> 16u) & 15u)] ^ tg_tbl[13u * 16u + ((hi >> 20u) & 15u)]
+          ^ tg_tbl[14u * 16u + ((hi >> 24u) & 15u)] ^ tg_tbl[15u * 16u + (hi >> 28u)];
+  return a ^ b;
+}
+
+void main() {
+  uint tgid = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint lid = gl_LocalInvocationID.x;
+  uint ncols = cp.ncols;
+  uint base = tgid * 1024u + lid;
+  uint c0 = base, c1 = base + 256u, c2 = base + 512u, c3 = base + 768u;
+  uvec4 a0 = (c0 < ncols) ? v_out[c0] : uvec4(0u);
+  uvec4 a1 = (c1 < ncols) ? v_out[c1] : uvec4(0u);
+  uvec4 a2 = (c2 < ncols) ? v_out[c2] : uvec4(0u);
+  uvec4 a3 = (c3 < ncols) ? v_out[c3] : uvec4(0u);
+
+  for (uint s = 1u; s < cp.dense_slabs; s++) {
+    tg_tbl[lid] = dense_tbl[s * 256u + lid];
+    memoryBarrierShared();
+    barrier();
+    uint sb = s * ncols;
+    if (c0 < ncols) a0 ^= apply_nibble_64_tg(dense_bits[sb + c0]);
+    if (c1 < ncols) a1 ^= apply_nibble_64_tg(dense_bits[sb + c1]);
+    if (c2 < ncols) a2 ^= apply_nibble_64_tg(dense_bits[sb + c2]);
+    if (c3 < ncols) a3 ^= apply_nibble_64_tg(dense_bits[sb + c3]);
+    memoryBarrierShared();
+    barrier();
+  }
+  if (c0 < ncols) v_out[c0] = a0;
+  if (c1 < ncols) v_out[c1] = a1;
+  if (c2 < ncols) v_out[c2] = a2;
+  if (c3 < ncols) v_out[c3] = a3;
+}

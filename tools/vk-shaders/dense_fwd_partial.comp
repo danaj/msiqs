@@ -1,0 +1,86 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_dense_bits { uvec2 dense_bits[]; };
+layout(std430, binding = 1) readonly buffer B_v_in       { uvec4 v_in[]; };
+layout(std430, binding = 2) writeonly buffer B_partials  { uvec4 partials[]; };
+
+layout(push_constant) uniform DenseParams {
+  uint ncols;
+  uint dense_slabs;
+  uint num_groups;
+  uint pad;
+} p;
+
+shared uint tbits[4][2][64];
+shared uvec4 tv[64];
+shared uvec4 comb[16][16];
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint s0 = gl_WorkGroupID.y * 4u;
+  uint lid = gl_LocalInvocationID.x;
+  uint ncols = p.ncols;
+  uint ng = p.num_groups;
+  uint nsl = (p.dense_slabs > s0) ? min(4u, p.dense_slabs - s0) : 0u;
+  if (nsl == 0u) return;
+
+  uint qn = ncols / ng;
+  uint rn = ncols - qn * ng;
+  uint c0 = qn * g + (rn * g) / ng;
+  uint c1 = qn * (g + 1u) + (rn * (g + 1u)) / ng;
+
+  uint hi = lid >> 5;
+  uint sh = lid & 31u;
+  uvec4 a0 = uvec4(0u), a1 = uvec4(0u), a2 = uvec4(0u), a3 = uvec4(0u);
+
+  for (uint base = c0; base < c1; base += 64u) {
+    uint tile = min(64u, c1 - base);
+    tv[lid] = (lid < tile) ? v_in[base + lid] : uvec4(0u);
+    for (uint j = 0u; j < nsl; j++) {
+      uvec2 b = (lid < tile) ? dense_bits[(s0 + j) * ncols + base + lid] : uvec2(0u);
+      tbits[j][0][lid] = b.x;
+      tbits[j][1][lid] = b.y;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint m = lid & 15u;
+    uint gb = lid >> 4;
+    uvec4 m0 = uvec4(0u - (m & 1u));
+    uvec4 m1 = uvec4(0u - ((m >> 1u) & 1u));
+    uvec4 m2 = uvec4(0u - ((m >> 2u) & 1u));
+    uvec4 m3 = uvec4(0u - ((m >> 3u) & 1u));
+    for (uint q = 0u; q < 4u; q++) {
+      uint gg = q * 4u + gb;
+      uint k0 = gg * 4u;
+      comb[gg][m] = (tv[k0] & m0) ^ (tv[k0 + 1u] & m1)
+                  ^ (tv[k0 + 2u] & m2) ^ (tv[k0 + 3u] & m3);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint j = 0u; j < nsl; j++) {
+      uvec4 aj = uvec4(0u);
+      for (uint gg = 0u; gg < 16u; gg++) {
+        uint k0 = gg * 4u;
+        uint mk = ((tbits[j][hi][k0] >> sh) & 1u)
+                | (((tbits[j][hi][k0 + 1u] >> sh) & 1u) << 1u)
+                | (((tbits[j][hi][k0 + 2u] >> sh) & 1u) << 2u)
+                | (((tbits[j][hi][k0 + 3u] >> sh) & 1u) << 3u);
+        aj ^= comb[gg][mk];
+      }
+      if (j == 0u) a0 ^= aj;
+      else if (j == 1u) a1 ^= aj;
+      else if (j == 2u) a2 ^= aj;
+      else a3 ^= aj;
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  partials[((s0 + 0u) * ng + g) * 64u + lid] = a0;
+  if (nsl > 1u) partials[((s0 + 1u) * ng + g) * 64u + lid] = a1;
+  if (nsl > 2u) partials[((s0 + 2u) * ng + g) * 64u + lid] = a2;
+  if (nsl > 3u) partials[((s0 + 3u) * ng + g) * 64u + lid] = a3;
+}

@@ -143,13 +143,14 @@ before calling either. This is separate from automatic internal packing.
 
 ## Parallel Lanczos from the main project
 
-Use the main project's lanczos.c, lanczos.h, ptypes.h, planczos_inc.c, and
-mlanczos_inc.c, compiling caller and solver with `-DPSIQS -pthread`. Do not
-compile planczos_inc.c or mlanczos_inc.c separately. Serial builds using the
-main project's lanczos.c on macOS arm64 also include mlanczos_inc.c unless
-compiled with `-DNLA_USE_METAL=0`. No GMP, libm, Xcode, Objective-C, or
-`-framework` linker flags are needed. The serial entry points remain available,
-and the threaded call is:
+Use the main project's lanczos.c, lanczos.h, ptypes.h, planczos_inc.c,
+mlanczos_inc.c, vlanczos_inc.c, and vlanczos_spv.inc.h, compiling caller and
+solver with `-DPSIQS -pthread`. Do not compile the `*_inc.c` files separately.
+Serial builds using the main project's lanczos.c also include mlanczos_inc.c
+on macOS arm64 (unless `-DNLA_USE_METAL=0`) and vlanczos_inc.c on modern Linux
+(unless `-DNLA_USE_VULKAN=0`). No GMP, libm, Xcode, Objective-C, Vulkan SDK,
+`-framework`, or `-lvulkan` linker flags are needed. The serial entry points
+remain available, and the threaded call is:
 
 ```c
 uint64_t *deps = la_block_lanczos_threaded(nrows, 0, ncols, cols, seed, &mask, 0, 0, 4);
@@ -235,5 +236,21 @@ from `NLA_METAL_MIN_COLS_PRO` (default 98304) when using 4+ CPU threads (or
 solves on CPU while using Metal from `NLA_METAL_MIN_COLS` below 4 threads.
 Disable at compile time with `-DNLA_USE_METAL=0` or at runtime with
 `SIQS_LANCZOS_NO_METAL=1` (or force it for any matrix with
-`SIQS_LANCZOS_METAL=1`). For scaling measurements, see
-[the Lanczos benchmark](../tools/README-lanczos-bench.txt).
+`SIQS_LANCZOS_METAL=1`).
+
+On Linux (`NLA_VBITS=128`, 64-bit little-endian, glibc ≥ 2.34 or musl),
+`vlanczos_inc.c` compiles in a pure-C Vulkan Compute GPU backend (loaded
+dynamically via `dlopen` of `libvulkan.so.1` with precompiled SPIR-V shaders
+in `vlanczos_spv.inc.h`, rebuilt from `tools/vk-shaders/*.comp` via
+`tools/vk-shaders/build-spv.sh`). Because Linux integrated GPU performance
+varies widely, the Vulkan backend is **opt-in at runtime** (leaving CPU-only
+and weak-iGPU systems untouched by default): set `SIQS_LANCZOS_VULKAN=1` or
+`SIQS_LANCZOS_GPU=1` to enable it for matrices of at least
+`NLA_VULKAN_MIN_COLS` columns (default 65536), or `=force` for any unpacked
+matrix (or pass `--gpu` / `--vulkan` in `bench-lanczos`). It prefers discrete
+then integrated GPUs, ignores CPU/software devices such as `llvmpipe`, uses
+Vulkan 1.3 `subgroupSizeControl` (`wave32`) when available, and falls back
+silently to CPU if no compatible Vulkan GPU is present or any GPU operation
+fails. Disable at compile time with `-DNLA_USE_VULKAN=0` or at runtime with
+`SIQS_LANCZOS_NO_VULKAN=1` / `SIQS_LANCZOS_NO_GPU=1`. For scaling
+measurements, see [the Lanczos benchmark](../tools/README-lanczos-bench.txt).

@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_u16_off    { uint u16_off[]; };
+layout(std430, binding = 1) readonly buffer B_u16_rows   { uint u16_rows[]; };
+layout(std430, binding = 2) readonly buffer B_u32_off    { uint u32_off[]; };
+layout(std430, binding = 3) readonly buffer B_u32_rows   { uint u32_rows[]; };
+layout(std430, binding = 4) readonly buffer B_win        { uvec4 w_in[]; };
+layout(std430, binding = 5) readonly buffer B_dense_bits { uvec2 dense_bits[]; };
+layout(std430, binding = 6) readonly buffer B_dense_tbl  { uvec4 dense_tbl[]; };
+layout(std430, binding = 7) buffer          B_vout       { uvec4 v_out[]; };
+
+layout(push_constant) uniform CscParams {
+  uint ncols;
+  uint dense_slabs;
+  uint add_mode;
+  uint has_u16;
+} cp;
+
+shared uvec4 tg_tbl[256];
+
+uvec4 simd_xor_u4_16(uvec4 v) {
+  v ^= subgroupShuffleXor(v, 8u);
+  v ^= subgroupShuffleXor(v, 4u);
+  v ^= subgroupShuffleXor(v, 2u);
+  v ^= subgroupShuffleXor(v, 1u);
+  return v;
+}
+
+uvec4 apply_nibble_64_tg(uvec2 bits) {
+  uint lo = bits.x, hi = bits.y;
+  uvec4 a = tg_tbl[0u * 16u + (lo & 15u)] ^ tg_tbl[1u * 16u + ((lo >> 4u) & 15u)]
+          ^ tg_tbl[2u * 16u + ((lo >> 8u) & 15u)] ^ tg_tbl[3u * 16u + ((lo >> 12u) & 15u)]
+          ^ tg_tbl[4u * 16u + ((lo >> 16u) & 15u)] ^ tg_tbl[5u * 16u + ((lo >> 20u) & 15u)]
+          ^ tg_tbl[6u * 16u + ((lo >> 24u) & 15u)] ^ tg_tbl[7u * 16u + (lo >> 28u)];
+  uvec4 b = tg_tbl[8u * 16u + (hi & 15u)] ^ tg_tbl[9u * 16u + ((hi >> 4u) & 15u)]
+          ^ tg_tbl[10u * 16u + ((hi >> 8u) & 15u)] ^ tg_tbl[11u * 16u + ((hi >> 12u) & 15u)]
+          ^ tg_tbl[12u * 16u + ((hi >> 16u) & 15u)] ^ tg_tbl[13u * 16u + ((hi >> 20u) & 15u)]
+          ^ tg_tbl[14u * 16u + ((hi >> 24u) & 15u)] ^ tg_tbl[15u * 16u + (hi >> 28u)];
+  return a ^ b;
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+  uint gid = (wg << 8) + lid;
+  if (cp.add_mode == 0u && cp.dense_slabs > 0u) {
+    tg_tbl[lid] = dense_tbl[lid];
+    memoryBarrierShared();
+    barrier();
+  }
+  uint col = gid >> 4;
+  if (col >= cp.ncols) return;
+  uint sub = gid & 15u;
+  uvec4 acc = uvec4(0u);
+  if (cp.has_u16 != 0u) {
+    uint s16 = u16_off[col];
+    uint e16 = u16_off[col + 1u];
+    for (uint i = s16 + sub; i < e16; i += 16u) {
+      uint r16 = (u16_rows[i >> 1] >> ((i & 1u) << 4u)) & 0xffffu;
+      acc ^= w_in[r16];
+    }
+  }
+  uint s32 = u32_off[col];
+  uint e32 = u32_off[col + 1u];
+  if (cp.add_mode != 0u && cp.has_u16 == 0u && s32 == e32) return;
+  for (uint i = s32 + sub; i < e32; i += 16u)
+    acc ^= w_in[u32_rows[i]];
+  acc = simd_xor_u4_16(acc);
+  if (sub == 0u) {
+    if (cp.add_mode == 0u) {
+      if (cp.dense_slabs > 0u) acc ^= apply_nibble_64_tg(dense_bits[col]);
+      v_out[col] = acc;
+    } else {
+      v_out[col] ^= acc;
+    }
+  }
+}
