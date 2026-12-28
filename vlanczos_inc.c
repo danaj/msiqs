@@ -1121,7 +1121,7 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
   csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
   u16_limit = (srows < 65536U) ? srows : 65536U;
   tail_rows = srows - u16_limit;
-  csc_w = (tail_rows > 2500000U) ? (1024U * 1024U) : (tail_rows ? tail_rows : 1U);
+  csc_w = (tail_rows > 1500000U) ? (1024U * 1024U) : (tail_rows ? tail_rows : 1U);
   csc_ns = (tail_rows == 0U || csc_w >= tail_rows)
              ? 1U : (((tail_rows - 1U) / csc_w) + 1U);
   if (csr_ns > NLA_VK_MAX_STRIPES || csc_ns > NLA_VK_MAX_STRIPES)
