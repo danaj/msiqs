@@ -2,6 +2,7 @@
 /dmsiqs
 /dmsiqs-worker-*.tar.gz
 /check-dmsiqs-collector
+/mat2dep
 /bench-lanczos
 /bench-solvers
 /bench-sieve

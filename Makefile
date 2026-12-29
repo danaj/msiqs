@@ -72,6 +72,9 @@ tuned8:
 bench-lanczos: tools/lanczos-bench.c tools/lanczos-bench-matrix.h lanczos.c lanczos.h planczos_inc.c mlanczos_inc.c vlanczos_inc.c vlanczos_spv.inc.h ptypes.h $(BUILD_DEPS) Makefile
 	@$(BUILD) --ldlibs "-lm" --output $@ tools/lanczos-bench.c
 
+mat2dep: tools/mat2dep.c lanczos.c lanczos.h planczos_inc.c mlanczos_inc.c vlanczos_inc.c vlanczos_spv.inc.h ptypes.h $(BUILD_DEPS) Makefile
+	@$(BUILD) --ldlibs "-lm" --output $@ tools/mat2dep.c
+
 bench-solvers: tools/siqs-la-bench.c $(BENCH_DEPS) $(BUILD_DEPS) Makefile
 	@$(BUILD) --serial --output $@ tools/siqs-la-bench.c siqs.c pr32_iter.c tinyecm64.c
 
@@ -124,4 +127,4 @@ check-embedded:
 	$(PYTHON) tests/check-embedded.py
 
 clean:
-	rm -f msiqs dmsiqs bench-lanczos bench-solvers bench-sieve check-pr32 check-autotune check-lp check-3lp check-dmsiqs-collector
+	rm -f msiqs dmsiqs mat2dep bench-lanczos bench-solvers bench-sieve check-pr32 check-autotune check-lp check-3lp check-dmsiqs-collector
