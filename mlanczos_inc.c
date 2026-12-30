@@ -15,9 +15,12 @@
 
 #define NLA_METAL_MAX_STRIPES 64U
 #define NLA_METAL_CSR_COLS    (512U * 1024U)
+#define NLA_METAL_CSC_ROWS    (512U * 1024U)
 #define NLA_MTL_STORAGE_SHARED  (0UL << 4)
 #define NLA_MTL_STORAGE_PRIVATE (2UL << 4)
 #define NLA_MTL_CB_COMPLETED    UINT64_C(4)
+#define NLA_MTL_DISPATCH_CONCURRENT 1UL
+#define NLA_MTL_BARRIER_BUFFERS     1UL
 
 typedef void *nla_objc_id;
 typedef void *nla_objc_sel;
@@ -60,7 +63,8 @@ typedef struct {
   nla_objc_sel s_newBufferWithBytes;
   nla_objc_sel s_contents;
   nla_objc_sel s_commandBuffer;
-  nla_objc_sel s_computeCommandEncoder;
+  nla_objc_sel s_computeCommandEncoderWithDispatchType;
+  nla_objc_sel s_memoryBarrierWithScope;
   nla_objc_sel s_blitCommandEncoder;
   nla_objc_sel s_endEncoding;
   nla_objc_sel s_commit;
@@ -198,6 +202,21 @@ static void nla_m_blit_fill(const nla_metal_rt_t *rt, nla_objc_id blit,
   fn(blit, rt->s_fillBuffer, buf, r, val);
 }
 
+static nla_objc_id nla_m_compute_enc(const nla_metal_rt_t *rt, nla_objc_id cb) {
+  nla_objc_id (*fn)(nla_objc_id, nla_objc_sel, unsigned long);
+  if (cb == NULL)
+    return NULL;
+  memcpy(&fn, &rt->msgSend, sizeof(fn));
+  return fn(cb, rt->s_computeCommandEncoderWithDispatchType,
+            NLA_MTL_DISPATCH_CONCURRENT);
+}
+
+static void nla_m_barrier(const nla_metal_rt_t *rt, nla_objc_id enc) {
+  void (*fn)(nla_objc_id, nla_objc_sel, unsigned long);
+  memcpy(&fn, &rt->msgSend, sizeof(fn));
+  fn(enc, rt->s_memoryBarrierWithScope, NLA_MTL_BARRIER_BUFFERS);
+}
+
 static int nla_metal_commit_wait(const nla_metal_rt_t *rt, nla_objc_id cb) {
   nla_mv0(rt, cb, rt->s_commit);
   nla_mv0(rt, cb, rt->s_waitUntilCompleted);
@@ -244,7 +263,9 @@ static int nla_metal_rt_init(nla_metal_rt_t *rt) {
   rt->s_newBufferWithBytes = rt->selReg("newBufferWithBytes:length:options:");
   rt->s_contents = rt->selReg("contents");
   rt->s_commandBuffer = rt->selReg("commandBuffer");
-  rt->s_computeCommandEncoder = rt->selReg("computeCommandEncoder");
+  rt->s_computeCommandEncoderWithDispatchType =
+      rt->selReg("computeCommandEncoderWithDispatchType:");
+  rt->s_memoryBarrierWithScope = rt->selReg("memoryBarrierWithScope:");
   rt->s_blitCommandEncoder = rt->selReg("blitCommandEncoder");
   rt->s_endEncoding = rt->selReg("endEncoding");
   rt->s_commit = rt->selReg("commit");
@@ -265,19 +286,24 @@ static int nla_metal_rt_init(nla_metal_rt_t *rt) {
 static const char * const nla_metal_msl_chunks[] = {
   "#include <metal_stdlib>\n"
   "using namespace metal;\n"
+  "inline uint4 simd_xor_u4_2(uint4 v) {\n"
+  "  v.x^=simd_shuffle_xor(v.x,1); v.y^=simd_shuffle_xor(v.y,1);\n"
+  "  v.z^=simd_shuffle_xor(v.z,1); v.w^=simd_shuffle_xor(v.w,1);\n"
+  "  return v;\n}\n"
+  "inline uint4 simd_xor_u4_4(uint4 v) {\n"
+  "  v.x^=simd_shuffle_xor(v.x,2); v.y^=simd_shuffle_xor(v.y,2);\n"
+  "  v.z^=simd_shuffle_xor(v.z,2); v.w^=simd_shuffle_xor(v.w,2);\n"
+  "  return simd_xor_u4_2(v);\n}\n",
+
   "inline uint4 simd_xor_u4_8(uint4 v) {\n"
   "  v.x^=simd_shuffle_xor(v.x,4); v.y^=simd_shuffle_xor(v.y,4);\n"
   "  v.z^=simd_shuffle_xor(v.z,4); v.w^=simd_shuffle_xor(v.w,4);\n"
-  "  v.x^=simd_shuffle_xor(v.x,2); v.y^=simd_shuffle_xor(v.y,2);\n"
-  "  v.z^=simd_shuffle_xor(v.z,2); v.w^=simd_shuffle_xor(v.w,2);\n"
-  "  v.x^=simd_shuffle_xor(v.x,1); v.y^=simd_shuffle_xor(v.y,1);\n"
-  "  v.z^=simd_shuffle_xor(v.z,1); v.w^=simd_shuffle_xor(v.w,1);\n"
-  "  return v;\n}\n",
-
+  "  return simd_xor_u4_4(v);\n}\n"
   "inline uint4 simd_xor_u4_16(uint4 v) {\n"
   "  v.x^=simd_shuffle_xor(v.x,8); v.y^=simd_shuffle_xor(v.y,8);\n"
   "  v.z^=simd_shuffle_xor(v.z,8); v.w^=simd_shuffle_xor(v.w,8);\n"
-  "  return simd_xor_u4_8(v);\n}\n"
+  "  return simd_xor_u4_8(v);\n}\n",
+
   "inline uint4 simd_xor_u4_32(uint4 v) {\n"
   "  v.x^=simd_shuffle_xor(v.x,16); v.y^=simd_shuffle_xor(v.y,16);\n"
   "  v.z^=simd_shuffle_xor(v.z,16); v.w^=simd_shuffle_xor(v.w,16);\n"
@@ -417,44 +443,47 @@ static const char * const nla_metal_msl_chunks[] = {
 
   "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=16u) acc^=v_in[csr_cols[i]];\n"
   "  acc=simd_xor_u4_16(acc);\n"
-  "  if (sub==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n",
-  "kernel void csr_spmv_simd8(device const uint *csr_off [[buffer(0)]],\n"
+  "  if (sub==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n"
+  "kernel void csr_spmv_simd2(device const uint *csr_off [[buffer(0)]],\n"
   "  device const uint *csr_cols [[buffer(1)]], device const uint4 *v_in [[buffer(2)]],\n"
   "  device uint4 *w_out [[buffer(3)]], constant BandParams &bp [[buffer(4)]],\n"
   "  uint gid [[thread_position_in_grid]]) {\n"
-  "  uint lr=gid>>3; if (lr>=bp.row_count) return;\n",
+  "  uint lr=gid>>1; if (lr>=bp.row_count) return;\n",
 
-  "  uint sub=gid&7u, row=bp.row_begin+lr, s=csr_off[row], e=csr_off[row+1u];\n"
+  "  uint sub=gid&1u, row=bp.row_begin+lr, s=csr_off[row], e=csr_off[row+1u];\n"
   "  if (s==e) { if (bp.add_mode==0u && sub==0u) w_out[row]=uint4(0); return; }\n"
-  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=8u) acc^=v_in[csr_cols[i]];\n"
-  "  acc=simd_xor_u4_8(acc);\n"
+  "  uint4 acc=uint4(0); for (uint i=s+sub; i<e; i+=2u) acc^=v_in[csr_cols[i]];\n"
+  "  acc=simd_xor_u4_2(acc);\n"
   "  if (sub==0u) { if (bp.add_mode!=0u) w_out[row]^=acc; else w_out[row]=acc; }\n}\n"
   "struct CscParams { uint ncols; uint dense_slabs; uint add_mode; uint has_u16; };\n",
 
-  "kernel void csc_spmv_simd16(device const uint *u16_off [[buffer(0)]],\n"
-  "  device const ushort *u16_rows [[buffer(1)]], device const uint *u32_off [[buffer(2)]],\n"
-  "  device const uint *u32_rows [[buffer(3)]], device const uint4 *w_in [[buffer(4)]],\n"
-  "  device const uint2 *dense_bits [[buffer(5)]], device const uint4 *dense_tbl [[buffer(6)]],\n"
-  "  device uint4 *v_out [[buffer(7)]], constant CscParams &cp [[buffer(8)]],\n"
+  "kernel void csc_u16_s8(device const uint *u16_off [[buffer(0)]],\n"
+  "  device const ushort *u16_rows [[buffer(1)]], device const uint4 *w_in [[buffer(2)]],\n"
+  "  device const uint2 *dense_bits [[buffer(3)]], device const uint4 *dense_tbl [[buffer(4)]],\n"
+  "  device uint4 *v_out [[buffer(5)]], constant CscParams &cp [[buffer(6)]],\n"
   "  uint gid [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n",
 
   "  threadgroup uint4 tg_tbl[256];\n"
-  "  if (cp.add_mode==0u && cp.dense_slabs>0u) {\n"
+  "  if (cp.dense_slabs>0u) {\n"
   "    tg_tbl[lid]=dense_tbl[lid]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
-  "  uint col=gid>>4; if (col>=cp.ncols) return;\n"
-  "  uint sub=gid&15u; uint4 acc=uint4(0);\n"
-  "  if (cp.has_u16!=0u) {\n"
-  "    uint s16=u16_off[col], e16=u16_off[col+1u];\n"
-  "    for (uint i=s16+sub; i<e16; i+=16u) acc^=w_in[(uint)u16_rows[i]]; }\n",
+  "  uint col=gid>>3; if (col>=cp.ncols) return;\n"
+  "  uint sub=gid&7u, s16=u16_off[col], e16=u16_off[col+1u]; uint4 acc=uint4(0);\n"
+  "  for (uint i=s16+sub; i<e16; i+=8u) acc^=w_in[(uint)u16_rows[i]];\n",
 
-  "  uint s32=u32_off[col], e32=u32_off[col+1u];\n"
-  "  if (cp.add_mode!=0u && cp.has_u16==0u && s32==e32) return;\n"
-  "  for (uint i=s32+sub; i<e32; i+=16u) acc^=w_in[u32_rows[i]];\n"
-  "  acc=simd_xor_u4_16(acc);\n"
+  "  acc=simd_xor_u4_8(acc);\n"
   "  if (sub==0u) {\n"
-  "    if (cp.add_mode==0u) {\n"
-  "      if (cp.dense_slabs>0u) acc^=apply_nibble_64_tg(dense_bits[col],tg_tbl);\n"
-  "      v_out[col]=acc; } else v_out[col]^=acc; }\n}\n",
+  "    if (cp.dense_slabs>0u) acc^=apply_nibble_64_tg(dense_bits[col],tg_tbl);\n"
+  "    v_out[col]=acc; }\n}\n"
+  "kernel void csc_u32_s4(device const uint *u32_off [[buffer(0)]],\n"
+  "  device const uint *u32_rows [[buffer(1)]], device const uint4 *w_in [[buffer(2)]],\n",
+
+  "  device uint4 *v_out [[buffer(3)]], constant CscParams &cp [[buffer(4)]],\n"
+  "  uint gid [[thread_position_in_grid]]) {\n"
+  "  uint col=gid>>2; if (col>=cp.ncols) return;\n"
+  "  uint sub=gid&3u, s32=u32_off[col], e32=u32_off[col+1u];\n"
+  "  if (s32==e32) return;\n"
+  "  uint4 acc=uint4(0); for (uint i=s32+sub; i<e32; i+=4u) acc^=w_in[u32_rows[i]];\n"
+  "  acc=simd_xor_u4_4(acc); if (sub==0u) v_out[col]^=acc;\n}\n",
 
   "kernel void dense_trans_extra(device const uint2 *dense_bits [[buffer(0)]],\n"
   "  device const uint4 *dense_tbl [[buffer(1)]], device uint4 *v_out [[buffer(2)]],\n"
@@ -584,8 +613,9 @@ typedef struct {
   nla_objc_id pso_csr_tg;
   nla_objc_id pso_csr_s32;
   nla_objc_id pso_csr_s16;
-  nla_objc_id pso_csr_s8;
-  nla_objc_id pso_csc_s16;
+  nla_objc_id pso_csr_s2;
+  nla_objc_id pso_csc_u16_s8;
+  nla_objc_id pso_csc_u32_s4;
   nla_objc_id pso_dense_extra;
   nla_objc_id pso_inner_both_p;
   nla_objc_id pso_inner_both_r;
@@ -613,7 +643,6 @@ typedef struct {
   uint32_t dense_groups, inner_groups;
   uint32_t csr_nstripes, csc_nstripes;
   uint32_t stripe_band[NLA_METAL_MAX_STRIPES][3];
-  int use_u16_csc;
 } nla_metal_ctx_t;
 
 static void nla_metal_release(const nla_metal_rt_t *rt, nla_objc_id *p) {
@@ -754,8 +783,9 @@ static void nla_metal_ctx_destroy(nla_metal_ctx_t *ctx) {
   nla_metal_release(rt, &ctx->pso_csr_tg);
   nla_metal_release(rt, &ctx->pso_csr_s32);
   nla_metal_release(rt, &ctx->pso_csr_s16);
-  nla_metal_release(rt, &ctx->pso_csr_s8);
-  nla_metal_release(rt, &ctx->pso_csc_s16);
+  nla_metal_release(rt, &ctx->pso_csr_s2);
+  nla_metal_release(rt, &ctx->pso_csc_u16_s8);
+  nla_metal_release(rt, &ctx->pso_csc_u32_s4);
   nla_metal_release(rt, &ctx->pso_dense_extra);
   nla_metal_release(rt, &ctx->pso_inner_both_p);
   nla_metal_release(rt, &ctx->pso_inner_both_r);
@@ -851,8 +881,9 @@ static int nla_metal_init_device(nla_metal_ctx_t *ctx, int verbose) {
   ctx->pso_csr_tg        = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csr_spmv_tg");
   ctx->pso_csr_s32       = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csr_spmv_simd32");
   ctx->pso_csr_s16       = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csr_spmv_simd16");
-  ctx->pso_csr_s8        = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csr_spmv_simd8");
-  ctx->pso_csc_s16       = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csc_spmv_simd16");
+  ctx->pso_csr_s2        = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csr_spmv_simd2");
+  ctx->pso_csc_u16_s8    = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csc_u16_s8");
+  ctx->pso_csc_u32_s4    = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "csc_u32_s4");
   ctx->pso_dense_extra   = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "dense_trans_extra");
   ctx->pso_inner_both_p  = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "inner_both_partial");
   ctx->pso_inner_both_r  = nla_metal_make_pso(rt, ctx->dev, ctx->lib, "inner_both_reduce");
@@ -863,8 +894,9 @@ static int nla_metal_init_device(nla_metal_ctx_t *ctx, int verbose) {
 
   if (ctx->pso_dense_partial == NULL || ctx->pso_dense_reduce == NULL ||
       ctx->pso_csr_tg == NULL || ctx->pso_csr_s32 == NULL ||
-      ctx->pso_csr_s16 == NULL || ctx->pso_csr_s8 == NULL ||
-      ctx->pso_csc_s16 == NULL || ctx->pso_dense_extra == NULL ||
+      ctx->pso_csr_s16 == NULL || ctx->pso_csr_s2 == NULL ||
+      ctx->pso_csc_u16_s8 == NULL || ctx->pso_csc_u32_s4 == NULL ||
+      ctx->pso_dense_extra == NULL ||
       ctx->pso_inner_both_p == NULL || ctx->pso_inner_both_r == NULL ||
       ctx->pso_inner_s_p == NULL || ctx->pso_inner_s_r == NULL ||
       ctx->pso_vec_update == NULL) {
@@ -894,9 +926,10 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
   csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
   u16_limit = (srows < 65536U) ? srows : 65536U;
   tail_rows = srows - u16_limit;
-  csc_w = (tail_rows > 2500000U) ? (1024U * 1024U) : (tail_rows ? tail_rows : 1U);
-  csc_ns = (tail_rows == 0U || csc_w >= tail_rows)
-             ? 1U : (((tail_rows - 1U) / csc_w) + 1U);
+  csc_w = (tail_rows > NLA_METAL_CSC_ROWS)
+            ? NLA_METAL_CSC_ROWS : (tail_rows ? tail_rows : 1U);
+  csc_ns = (tail_rows == 0U)
+             ? 0U : ((csc_w >= tail_rows) ? 1U : (((tail_rows - 1U) / csc_w) + 1U));
   if (csr_ns > NLA_METAL_MAX_STRIPES || csc_ns > NLA_METAL_MAX_STRIPES)
     return 0;
 
@@ -907,7 +940,6 @@ static int nla_metal_upload_matrix(nla_metal_ctx_t *ctx,
   ctx->inner_groups = 512U;
   ctx->csr_nstripes = csr_ns;
   ctx->csc_nstripes = csc_ns;
-  ctx->use_u16_csc = (u16_limit > 0U);
 
   if (matrix->csc_rows != NULL) {
     rs_pos = (size_t *)malloc((size_t)matrix->csc_nslabs * sizeof(*rs_pos));
@@ -1340,9 +1372,9 @@ static void nla_metal_encode_csr_band(const nla_metal_ctx_t *ctx,
     nla_m_dispatch(rt, enc, bp.row_count, 1, 1, 256, 1, 1);
     return;
   }
-  rpt = (width == 32) ? 8U : (width == 16 ? 16U : 32U);
+  rpt = (width == 32) ? 8U : (width == 16 ? 16U : 128U);
   pso = (width == 32) ? ctx->pso_csr_s32
-                      : (width == 16 ? ctx->pso_csr_s16 : ctx->pso_csr_s8);
+                      : (width == 16 ? ctx->pso_csr_s16 : ctx->pso_csr_s2);
   nla_m_set_pso(rt, enc, pso);
   nla_m_set_buf(rt, enc, ctx->buf_csr_off[s], 0, 0);
   nla_m_set_buf(rt, enc, ctx->buf_csr_cols[s], 0, 1);
@@ -1352,67 +1384,96 @@ static void nla_metal_encode_csr_band(const nla_metal_ctx_t *ctx,
   nla_m_dispatch(rt, enc, ((bp.row_count - 1U) / rpt) + 1U, 1, 1, 256, 1, 1);
 }
 
+static void nla_metal_encode_csr_stripe(const nla_metal_ctx_t *ctx,
+                                        nla_objc_id enc, uint32_t s,
+                                        nla_objc_id buf_in) {
+  uint32_t add = (s > 0U) ? 1U : 0U;
+  uint32_t b0 = ctx->stripe_band[s][0];
+  uint32_t b1 = ctx->stripe_band[s][1];
+  uint32_t b2 = ctx->stripe_band[s][2];
+  nla_metal_encode_csr_band(ctx, enc, s, buf_in, 0U, b0, add, 256);
+  nla_metal_encode_csr_band(ctx, enc, s, buf_in, b0, b1, add, 32);
+  nla_metal_encode_csr_band(ctx, enc, s, buf_in, b1, b2, add, 16);
+  nla_metal_encode_csr_band(ctx, enc, s, buf_in, b2, ctx->sparse_rows, add, 2);
+}
+
 static void nla_metal_encode_mul_sym(const nla_metal_ctx_t *ctx,
                                      nla_objc_id enc, nla_objc_id buf_in,
                                      nla_objc_id buf_out) {
   const nla_metal_rt_t *rt = &ctx->rt;
+  nla_m_dense_p_t dp;
   uint32_t s;
 
+  /* Wave 0: overlap dense_fwd_partial with CSR stripe 0 (disjoint buffers).
+   * Within each CSR stripe, all 4 bands touch disjoint rows of buf_w. */
+  dp.ncols = ctx->ncols;
+  dp.dense_slabs = ctx->dense_slabs;
+  dp.num_groups = ctx->dense_groups;
+  dp.pad = 0U;
   if (ctx->dense_slabs > 0U) {
-    nla_m_dense_p_t dp;
-    dp.ncols = ctx->ncols;
-    dp.dense_slabs = ctx->dense_slabs;
-    dp.num_groups = ctx->dense_groups;
-    dp.pad = 0U;
     nla_m_set_pso(rt, enc, ctx->pso_dense_partial);
     nla_m_set_buf(rt, enc, ctx->buf_dense_bits, 0, 0);
     nla_m_set_buf(rt, enc, buf_in, 0, 1);
     nla_m_set_buf(rt, enc, ctx->buf_dense_part, 0, 2);
     nla_m_set_bytes(rt, enc, &dp, sizeof(dp), 3);
     nla_m_dispatch(rt, enc, ctx->dense_groups, (ctx->dense_slabs + 3U) / 4U, 1, 64, 1, 1);
+  }
+  nla_metal_encode_csr_stripe(ctx, enc, 0U, buf_in);
+  nla_m_barrier(rt, enc);
 
+  /* Wave 1: overlap dense_fwd_reduce_tbl with CSR stripe 1 (if present). */
+  if (ctx->dense_slabs > 0U) {
     nla_m_set_pso(rt, enc, ctx->pso_dense_reduce);
     nla_m_set_buf(rt, enc, ctx->buf_dense_part, 0, 0);
     nla_m_set_buf(rt, enc, ctx->buf_dense_tbl, 0, 1);
     nla_m_set_bytes(rt, enc, &dp, sizeof(dp), 2);
     nla_m_dispatch(rt, enc, ctx->dense_slabs, 1, 1, 256, 1, 1);
   }
+  if (ctx->csr_nstripes > 1U)
+    nla_metal_encode_csr_stripe(ctx, enc, 1U, buf_in);
+  if (ctx->dense_slabs > 0U || ctx->csr_nstripes > 1U)
+    nla_m_barrier(rt, enc);
 
-  for (s = 0; s < ctx->csr_nstripes; s++) {
-    uint32_t add = (s > 0U) ? 1U : 0U;
-    uint32_t b0 = ctx->stripe_band[s][0];
-    uint32_t b1 = ctx->stripe_band[s][1];
-    uint32_t b2 = ctx->stripe_band[s][2];
-    nla_metal_encode_csr_band(ctx, enc, s, buf_in, 0U, b0, add, 256);
-    nla_metal_encode_csr_band(ctx, enc, s, buf_in, b0, b1, add, 32);
-    nla_metal_encode_csr_band(ctx, enc, s, buf_in, b1, b2, add, 16);
-    nla_metal_encode_csr_band(ctx, enc, s, buf_in, b2, ctx->sparse_rows, add, 8);
+  for (s = 2U; s < ctx->csr_nstripes; s++) {
+    nla_metal_encode_csr_stripe(ctx, enc, s, buf_in);
+    nla_m_barrier(rt, enc);
   }
 
+  /* Split CSC: u16 head (8 threads/col, fused with dense slab 0) then 512k u32
+   * tail stripes (4 threads/col), keeping each w_in stripe inside GPU L2. */
   {
-    uint32_t tg = ((ctx->ncols - 1U) / 16U) + 1U;
-    for (s = 0; s < ctx->csc_nstripes; s++) {
-      nla_m_csc_p_t cp;
-      cp.ncols = ctx->ncols;
-      cp.dense_slabs = ctx->dense_slabs;
-      cp.add_mode = (s > 0U) ? 1U : 0U;
-      cp.has_u16 = (s == 0U && ctx->use_u16_csc) ? 1U : 0U;
-      nla_m_set_pso(rt, enc, ctx->pso_csc_s16);
-      nla_m_set_buf(rt, enc, ctx->buf_csc_u16_off, 0, 0);
-      nla_m_set_buf(rt, enc, ctx->buf_csc_u16_rows, 0, 1);
-      nla_m_set_buf(rt, enc, ctx->buf_csc_u32_off[s], 0, 2);
-      nla_m_set_buf(rt, enc, ctx->buf_csc_u32_rows[s], 0, 3);
-      nla_m_set_buf(rt, enc, ctx->buf_w, 0, 4);
-      nla_m_set_buf(rt, enc, ctx->buf_dense_bits, 0, 5);
-      nla_m_set_buf(rt, enc, ctx->buf_dense_tbl, 0, 6);
-      nla_m_set_buf(rt, enc, buf_out, 0, 7);
-      nla_m_set_bytes(rt, enc, &cp, sizeof(cp), 8);
-      nla_m_dispatch(rt, enc, tg, 1, 1, 256, 1, 1);
+    nla_m_csc_p_t cp;
+    cp.ncols = ctx->ncols;
+    cp.dense_slabs = ctx->dense_slabs;
+    cp.add_mode = 0U;
+    cp.has_u16 = 1U;
+    nla_m_set_pso(rt, enc, ctx->pso_csc_u16_s8);
+    nla_m_set_buf(rt, enc, ctx->buf_csc_u16_off, 0, 0);
+    nla_m_set_buf(rt, enc, ctx->buf_csc_u16_rows, 0, 1);
+    nla_m_set_buf(rt, enc, ctx->buf_w, 0, 2);
+    nla_m_set_buf(rt, enc, ctx->buf_dense_bits, 0, 3);
+    nla_m_set_buf(rt, enc, ctx->buf_dense_tbl, 0, 4);
+    nla_m_set_buf(rt, enc, buf_out, 0, 5);
+    nla_m_set_bytes(rt, enc, &cp, sizeof(cp), 6);
+    nla_m_dispatch(rt, enc, ((ctx->ncols - 1U) / 32U) + 1U, 1, 1, 256, 1, 1);
+    nla_m_barrier(rt, enc);
+
+    if (ctx->csc_nstripes > 0U) {
+      uint32_t tg4 = ((ctx->ncols - 1U) / 64U) + 1U;
+      cp.add_mode = 1U;
+      cp.has_u16 = 0U;
+      for (s = 0; s < ctx->csc_nstripes; s++) {
+        nla_m_set_pso(rt, enc, ctx->pso_csc_u32_s4);
+        nla_m_set_buf(rt, enc, ctx->buf_csc_u32_off[s], 0, 0);
+        nla_m_set_buf(rt, enc, ctx->buf_csc_u32_rows[s], 0, 1);
+        nla_m_set_buf(rt, enc, ctx->buf_w, 0, 2);
+        nla_m_set_buf(rt, enc, buf_out, 0, 3);
+        nla_m_set_bytes(rt, enc, &cp, sizeof(cp), 4);
+        nla_m_dispatch(rt, enc, tg4, 1, 1, 256, 1, 1);
+        nla_m_barrier(rt, enc);
+      }
     }
     if (ctx->dense_slabs > 1U) {
-      nla_m_csc_p_t cp;
-      cp.ncols = ctx->ncols;
-      cp.dense_slabs = ctx->dense_slabs;
       cp.add_mode = 0U;
       cp.has_u16 = 0U;
       nla_m_set_pso(rt, enc, ctx->pso_dense_extra);
@@ -1421,6 +1482,7 @@ static void nla_metal_encode_mul_sym(const nla_metal_ctx_t *ctx,
       nla_m_set_buf(rt, enc, buf_out, 0, 2);
       nla_m_set_bytes(rt, enc, &cp, sizeof(cp), 3);
       nla_m_dispatch(rt, enc, ((ctx->ncols - 1U) / 1024U) + 1U, 1, 1, 256, 1, 1);
+      nla_m_barrier(rt, enc);
     }
   }
 }
@@ -1439,6 +1501,7 @@ static void nla_metal_encode_inner_both(const nla_metal_ctx_t *ctx,
   nla_m_set_buf(rt, enc, ctx->buf_inner_p2, 0, 3);
   nla_m_set_bytes(rt, enc, &ip, sizeof(ip), 4);
   nla_m_dispatch(rt, enc, ctx->inner_groups, 1, 1, 128, 1, 1);
+  nla_m_barrier(rt, enc);
 
   nla_m_set_pso(rt, enc, ctx->pso_inner_both_r);
   nla_m_set_buf(rt, enc, ctx->buf_inner_p1, 0, 0);
@@ -1462,6 +1525,7 @@ static void nla_metal_encode_inner_single(const nla_metal_ctx_t *ctx,
   nla_m_set_buf(rt, enc, ctx->buf_inner_p3, 0, 2);
   nla_m_set_bytes(rt, enc, &ip, sizeof(ip), 3);
   nla_m_dispatch(rt, enc, ctx->inner_groups, 1, 1, 128, 1, 1);
+  nla_m_barrier(rt, enc);
 
   nla_m_set_pso(rt, enc, ctx->pso_inner_s_r);
   nla_m_set_buf(rt, enc, ctx->buf_inner_p3, 0, 0);
@@ -1548,7 +1612,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
   {
     void *ap = rt->poolPush();
     nla_objc_id cb = nla_m0(rt, ctx->queue, rt->s_commandBuffer);
-    nla_objc_id enc = cb != NULL ? nla_m0(rt, cb, rt->s_computeCommandEncoder) : NULL;
+    nla_objc_id enc = nla_m_compute_enc(rt, cb);
     nla_objc_id blit = NULL, enc2 = NULL;
     int ok = 0;
     if (enc != NULL) {
@@ -1559,7 +1623,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
     if (blit != NULL) {
       nla_m_blit_copy(rt, blit, buf_v[0], 0, buf_initial, 0, vec_bytes);
       nla_mv0(rt, blit, rt->s_endEncoding);
-      enc2 = nla_m0(rt, cb, rt->s_computeCommandEncoder);
+      enc2 = nla_m_compute_enc(rt, cb);
     }
     if (enc2 != NULL) {
       nla_metal_encode_mul_sym(ctx, enc2, buf_v[0], buf_vnext);
@@ -1672,7 +1736,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
     {
       void *ap = rt->poolPush();
       nla_objc_id cb = nla_m0(rt, ctx->queue, rt->s_commandBuffer);
-      nla_objc_id enc = cb != NULL ? nla_m0(rt, cb, rt->s_computeCommandEncoder) : NULL;
+      nla_objc_id enc = nla_m_compute_enc(rt, cb);
       int ok = 0;
       if (enc != NULL) {
         nla_m_set_pso(rt, enc, ctx->pso_vec_update);
@@ -1683,6 +1747,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
         nla_m_set_buf(rt, enc, buf_x, 0, 4);
         nla_m_set_buf(rt, enc, ctx->buf_update, 0, 5);
         nla_m_dispatch(rt, enc, ((ncols - 1U) / 256U) + 1U, 1, 1, 256, 1, 1);
+        nla_m_barrier(rt, enc);
 
         nla_metal_encode_mul_sym(ctx, enc, buf_vnext, buf_v[2]);
         nla_metal_encode_inner_both(ctx, enc, buf_vnext, buf_v[2]);
