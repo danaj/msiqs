@@ -33,12 +33,13 @@ void main() {
   uint ncols = cp.ncols;
   uint base = tgid * 1024u + lid;
   uint c0 = base, c1 = base + 256u, c2 = base + 512u, c3 = base + 768u;
-  uvec4 a0 = (c0 < ncols) ? v_out[c0] : uvec4(0u);
-  uvec4 a1 = (c1 < ncols) ? v_out[c1] : uvec4(0u);
-  uvec4 a2 = (c2 < ncols) ? v_out[c2] : uvec4(0u);
-  uvec4 a3 = (c3 < ncols) ? v_out[c3] : uvec4(0u);
+  uint s0 = (cp.add_mode != 0u) ? 0u : 1u;
+  uvec4 a0 = (cp.add_mode == 0u && c0 < ncols) ? v_out[c0] : uvec4(0u);
+  uvec4 a1 = (cp.add_mode == 0u && c1 < ncols) ? v_out[c1] : uvec4(0u);
+  uvec4 a2 = (cp.add_mode == 0u && c2 < ncols) ? v_out[c2] : uvec4(0u);
+  uvec4 a3 = (cp.add_mode == 0u && c3 < ncols) ? v_out[c3] : uvec4(0u);
 
-  for (uint s = 1u; s < cp.dense_slabs; s++) {
+  for (uint s = s0; s < cp.dense_slabs; s++) {
     tg_tbl[lid] = dense_tbl[s * 256u + lid];
     memoryBarrierShared();
     barrier();

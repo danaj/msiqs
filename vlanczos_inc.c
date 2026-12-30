@@ -17,14 +17,31 @@
 
 #define NLA_VK_MAX_STRIPES 64U
 #ifndef NLA_VK_CSR_COLS
-#define NLA_VK_CSR_COLS    (256U * 1024U)
+#define NLA_VK_CSR_COLS    0U
 #endif
 #ifndef NLA_VK_CSR_ROW_CHUNK
 #define NLA_VK_CSR_ROW_CHUNK (1024U * 1024U)
 #endif
+#ifndef NLA_VK_CSC_ROWS
+#define NLA_VK_CSC_ROWS    0U
+#endif
+#ifndef NLA_VK_CSC_SPLIT_U16
+#define NLA_VK_CSC_SPLIT_U16 (-1)
+#endif
+#ifndef NLA_VK_FLAT_PACKED
+#define NLA_VK_FLAT_PACKED (-1)
+#endif
+#ifndef NLA_VK_WARP_ITEMS
+#define NLA_VK_WARP_ITEMS  256U
+#endif
+#if (NLA_VK_WARP_ITEMS < 32U) || (NLA_VK_WARP_ITEMS > 0x00ffffffU) || \
+    ((NLA_VK_WARP_ITEMS & 31U) != 0U)
+#error "NLA_VK_WARP_ITEMS must be a multiple of 32 in [32, 0x00ffffff]"
+#endif
 #ifndef NLA_VK_WAVE32
 #define NLA_VK_WAVE32      1
 #endif
+#define NLA_VK_VENDOR_NVIDIA 0x10deU
 #define NLA_VK_MAX_BIND    8U
 
 /* Minimal Khronos Vulkan 1.1-1.3 C ABI declarations (64-bit LP64). */
@@ -455,6 +472,7 @@ typedef struct { uint32_t ncols, dense_slabs, num_groups, pad; } nla_v_dense_p_t
 typedef struct { uint32_t row_begin, row_count, add_mode, pad; } nla_v_band_p_t;
 typedef struct { uint32_t ncols, dense_slabs, add_mode, has_u16; } nla_v_csc_p_t;
 typedef struct { uint32_t ncols, num_groups, out_base, pad; } nla_v_inner_p_t;
+typedef struct { uint32_t total_nnz, num_warps, warp_items, pad; } nla_v_flat_p_t;
 typedef struct {
   uint32_t mask0[4];
   uint32_t ncols, use_f, p0, p1;
@@ -468,7 +486,10 @@ typedef struct {
   nla_vk_dev_t dev;
   nla_vk_queue_t queue;
   uint32_t qfam;
+  uint32_t vendor_id;
   int use_wave32;
+  uint32_t subgroup_size;
+  int use_flat_packed;
   nla_vk_mem_props_t mem_props;
   nla_vk_handle_t dsl;
   nla_vk_handle_t pl;
@@ -488,13 +509,20 @@ typedef struct {
   nla_vk_handle_t p_inner_s_p;
   nla_vk_handle_t p_inner_s_r;
   nla_vk_handle_t p_vec_update;
+  nla_vk_handle_t p_ss_u16;
+  nla_vk_handle_t p_ss_packed;
 
   nla_vk_buf_t buf_csr_off[NLA_VK_MAX_STRIPES];
+  nla_vk_buf_t buf_csr_rids[NLA_VK_MAX_STRIPES];
   nla_vk_buf_t buf_csr_cols[NLA_VK_MAX_STRIPES];
+  nla_vk_buf_t buf_csr_trows[NLA_VK_MAX_STRIPES];
   nla_vk_buf_t buf_csc_u16_off;
   nla_vk_buf_t buf_csc_u16_rows;
+  nla_vk_buf_t buf_csc_u16_trows;
   nla_vk_buf_t buf_csc_u32_off[NLA_VK_MAX_STRIPES];
+  nla_vk_buf_t buf_csc_u32_rids[NLA_VK_MAX_STRIPES];
   nla_vk_buf_t buf_csc_u32_rows[NLA_VK_MAX_STRIPES];
+  nla_vk_buf_t buf_csc_u32_trows[NLA_VK_MAX_STRIPES];
   nla_vk_buf_t buf_dense_bits;
   nla_vk_buf_t buf_dense_part;
   nla_vk_buf_t buf_dense_tbl;
@@ -509,6 +537,13 @@ typedef struct {
   uint32_t dense_groups, inner_groups;
   uint32_t csr_nstripes, csc_nstripes;
   uint32_t stripe_band[NLA_VK_MAX_STRIPES][3];
+  uint32_t csr_nnz[NLA_VK_MAX_STRIPES];
+  uint32_t csr_xbase[NLA_VK_MAX_STRIPES];
+  uint32_t csr_bits[NLA_VK_MAX_STRIPES];
+  uint32_t csc_u16_nnz;
+  uint32_t csc_u32_nnz[NLA_VK_MAX_STRIPES];
+  uint32_t csc_u32_xbase[NLA_VK_MAX_STRIPES];
+  uint32_t csc_u32_bits[NLA_VK_MAX_STRIPES];
   int use_u16_csc;
 } nla_vk_ctx_t;
 
@@ -763,12 +798,17 @@ static void nla_vk_ctx_destroy(nla_vk_ctx_t *ctx) {
       ctx->fn.devWaitIdle(ctx->dev);
     for (s = 0; s < NLA_VK_MAX_STRIPES; s++) {
       nla_vk_buf_destroy(ctx, &ctx->buf_csr_off[s]);
+      nla_vk_buf_destroy(ctx, &ctx->buf_csr_rids[s]);
       nla_vk_buf_destroy(ctx, &ctx->buf_csr_cols[s]);
+      nla_vk_buf_destroy(ctx, &ctx->buf_csr_trows[s]);
       nla_vk_buf_destroy(ctx, &ctx->buf_csc_u32_off[s]);
+      nla_vk_buf_destroy(ctx, &ctx->buf_csc_u32_rids[s]);
       nla_vk_buf_destroy(ctx, &ctx->buf_csc_u32_rows[s]);
+      nla_vk_buf_destroy(ctx, &ctx->buf_csc_u32_trows[s]);
     }
     nla_vk_buf_destroy(ctx, &ctx->buf_csc_u16_off);
     nla_vk_buf_destroy(ctx, &ctx->buf_csc_u16_rows);
+    nla_vk_buf_destroy(ctx, &ctx->buf_csc_u16_trows);
     nla_vk_buf_destroy(ctx, &ctx->buf_dense_bits);
     nla_vk_buf_destroy(ctx, &ctx->buf_dense_part);
     nla_vk_buf_destroy(ctx, &ctx->buf_dense_tbl);
@@ -792,6 +832,8 @@ static void nla_vk_ctx_destroy(nla_vk_ctx_t *ctx) {
     if (ctx->p_inner_s_p)     ctx->fn.destroyPipe(ctx->dev, ctx->p_inner_s_p, NULL);
     if (ctx->p_inner_s_r)     ctx->fn.destroyPipe(ctx->dev, ctx->p_inner_s_r, NULL);
     if (ctx->p_vec_update)    ctx->fn.destroyPipe(ctx->dev, ctx->p_vec_update, NULL);
+    if (ctx->p_ss_u16)        ctx->fn.destroyPipe(ctx->dev, ctx->p_ss_u16, NULL);
+    if (ctx->p_ss_packed)     ctx->fn.destroyPipe(ctx->dev, ctx->p_ss_packed, NULL);
     if (ctx->fence)           ctx->fn.destroyFence(ctx->dev, ctx->fence, NULL);
     if (ctx->cpool)           ctx->fn.destroyCPool(ctx->dev, ctx->cpool, NULL);
     if (ctx->pl)              ctx->fn.destroyPipeLayout(ctx->dev, ctx->pl, NULL);
@@ -943,6 +985,7 @@ static int nla_vk_init_device(nla_vk_ctx_t *ctx, int verbose) {
 
   ctx->pdev = best_pdev;
   ctx->qfam = best_qfam;
+  ctx->vendor_id = best_props.vendorID;
   ctx->use_wave32 = best_w32;
   ctx->fn.getPdevMemProps(ctx->pdev, &ctx->mem_props);
 
@@ -974,6 +1017,23 @@ static int nla_vk_init_device(nla_vk_ctx_t *ctx, int verbose) {
       nla_vk_ctx_destroy(ctx);
       return 0;
     }
+  }
+  ctx->subgroup_size = ctx->use_wave32 ? 32U : best_sg;
+  /* Flat bit-packed segmented-scan SpMV uses fire-and-forget L2 atomicXor
+   * reductions (RED.E.XOR), which wins strongly on NVIDIA GPUs (+48% on RTX
+   * PRO 6000) while AMD RDNA prefers the non-atomic banded/simd16 path.
+   * Shaders assume fixed subgroup size 32, so require wave32 control unless
+   * running on NVIDIA (where hardware warp size is always 32). */
+  if (ctx->use_wave32 ||
+      (ctx->vendor_id == NLA_VK_VENDOR_NVIDIA && ctx->subgroup_size == 32U)) {
+    if (NLA_VK_FLAT_PACKED > 0)
+      ctx->use_flat_packed = 1;
+    else if (NLA_VK_FLAT_PACKED == 0)
+      ctx->use_flat_packed = 0;
+    else
+      ctx->use_flat_packed = (ctx->vendor_id == NLA_VK_VENDOR_NVIDIA) ? 1 : 0;
+  } else {
+    ctx->use_flat_packed = 0;
   }
 
   if (!nla_vk_load_dev(&ctx->fn, ctx->dev, "vkDestroyDevice", &ctx->fn.destroyDevice) ||
@@ -1093,16 +1153,126 @@ static int nla_vk_init_device(nla_vk_ctx_t *ctx, int verbose) {
   ctx->p_inner_s_p     = nla_vk_make_pipe(ctx, nla_vk_spv_inner_single_partial, sizeof(nla_vk_spv_inner_single_partial), 0);
   ctx->p_inner_s_r     = nla_vk_make_pipe(ctx, nla_vk_spv_inner_single_reduce, sizeof(nla_vk_spv_inner_single_reduce), 0);
   ctx->p_vec_update    = nla_vk_make_pipe(ctx, nla_vk_spv_vec_update_fused, sizeof(nla_vk_spv_vec_update_fused), 0);
+  ctx->p_ss_u16        = nla_vk_make_pipe(ctx, nla_vk_spv_spmv_segscan_u16, sizeof(nla_vk_spv_spmv_segscan_u16), 1);
+  ctx->p_ss_packed     = nla_vk_make_pipe(ctx, nla_vk_spv_spmv_segscan_packed, sizeof(nla_vk_spv_spmv_segscan_packed), 1);
 
   if (!ctx->p_dense_partial || !ctx->p_dense_reduce || !ctx->p_csr_tg ||
       !ctx->p_csr_s32 || !ctx->p_csr_s16 || !ctx->p_csr_s8 ||
       !ctx->p_csc_s16 || !ctx->p_dense_extra || !ctx->p_inner_both_p ||
       !ctx->p_inner_both_r || !ctx->p_inner_s_p || !ctx->p_inner_s_r ||
-      !ctx->p_vec_update) {
+      !ctx->p_vec_update || !ctx->p_ss_u16 || !ctx->p_ss_packed) {
     nla_vk_ctx_destroy(ctx);
     return 0;
   }
   return 1;
+}
+
+static int nla_vk_upload_trows(const nla_vk_ctx_t *ctx, const uint32_t *off,
+                               uint32_t nrows, uint64_t nnz,
+                               nla_vk_buf_t *out) {
+  uint32_t wi = (uint32_t)NLA_VK_WARP_ITEMS;
+  uint32_t nwarps, tw, tr = 0U;
+  uint32_t *trows;
+  int ok;
+  if (nnz == 0)
+    return 1;
+  nwarps = (uint32_t)(((nnz - 1U) / wi) + 1U);
+  trows = (uint32_t *)malloc((size_t)nwarps * sizeof(*trows));
+  if (trows == NULL)
+    return 0;
+  for (tw = 0U; tw < nwarps; tw++) {
+    uint32_t j = tw * wi;
+    while (tr + 1U < nrows && off[tr + 1U] <= j)
+      tr++;
+    trows[tw] = tr;
+  }
+  ok = nla_vk_upload(ctx, trows, (size_t)nwarps * 4U, out);
+  free(trows);
+  return ok;
+}
+
+static uint32_t nla_vk_bits_for_span(uint32_t span) {
+  uint32_t b = 1U;
+  if (span <= 2U) return 1U;
+  while (b < 24U && (1U << b) < span)
+    b++;
+  return ((1U << b) >= span) ? b : 0U;
+}
+
+static int nla_vk_upload_packed_stripe(const nla_vk_ctx_t *ctx,
+                                       const uint32_t *off,
+                                       const uint32_t *raw_idx,
+                                       uint32_t nrows, uint64_t nnz,
+                                       uint32_t x_base, uint32_t span,
+                                       nla_vk_buf_t *buf_off,
+                                       nla_vk_buf_t *buf_rids,
+                                       nla_vk_buf_t *buf_idx,
+                                       nla_vk_buf_t *buf_trows,
+                                       uint32_t *bits_out) {
+  uint32_t bits, r, ne = 0U;
+  uint32_t *coff = NULL, *rids = NULL, *packed = NULL;
+  uint64_t j, nblocks, nwords;
+  int ok = 0;
+
+  *bits_out = 0U;
+  if (nnz == 0)
+    return 1;
+  bits = nla_vk_bits_for_span(span);
+  if (bits == 0U || bits > 24U)
+    return 0;
+
+  for (r = 0; r < nrows; r++)
+    if (off[r + 1U] > off[r])
+      ne++;
+  coff = (uint32_t *)malloc(((size_t)ne + 1U) * sizeof(*coff));
+  rids = (uint32_t *)malloc((size_t)(ne ? ne : 1U) * sizeof(*rids));
+  nblocks = (nnz + 31U) >> 5;
+  nwords = nblocks * (uint64_t)bits + 1U;
+  if (nwords * 4U > (uint64_t)(UINT32_MAX - 256U)) {
+    free(rids);
+    free(coff);
+    return 0;
+  }
+  packed = (uint32_t *)calloc((size_t)nwords, sizeof(*packed));
+  if (coff == NULL || rids == NULL || packed == NULL) {
+    free(packed);
+    free(rids);
+    free(coff);
+    return 0;
+  }
+
+  {
+    uint32_t k = 0U;
+    coff[0] = 0U;
+    for (r = 0; r < nrows; r++) {
+      if (off[r + 1U] > off[r]) {
+        rids[k] = r;
+        coff[k + 1U] = off[r + 1U];
+        k++;
+      }
+    }
+  }
+
+  for (j = 0; j < nnz; j++) {
+    uint32_t v = raw_idx[j] - x_base;
+    uint32_t bit = (uint32_t)(j & 31U) * bits;
+    uint32_t w = (uint32_t)((j >> 5) * (uint64_t)bits + (bit >> 5));
+    uint32_t sh = bit & 31U;
+    packed[w] |= v << sh;
+    if (sh + bits > 32U)
+      packed[w + 1U] |= v >> (32U - sh);
+  }
+
+  ok = nla_vk_upload(ctx, coff, ((size_t)ne + 1U) * 4U, buf_off) &&
+       nla_vk_upload(ctx, rids, (size_t)(ne ? ne : 1U) * 4U, buf_rids) &&
+       nla_vk_upload(ctx, packed, (size_t)nwords * 4U, buf_idx) &&
+       nla_vk_upload_trows(ctx, coff, ne, nnz, buf_trows);
+  free(packed);
+  free(rids);
+  free(coff);
+  if (ok)
+    *bits_out = bits;
+  return ok;
 }
 
 static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
@@ -1121,24 +1291,53 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
 
   ncols = (uint32_t)matrix->ncols;
   srows = (uint32_t)matrix->sparse_rows;
-  csr_w = NLA_VK_CSR_COLS;
-  csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
   u16_limit = (srows < 65536U) ? srows : 65536U;
   tail_rows = srows - u16_limit;
-  /* Above 1.5M tail rows (w_in > 24 MiB), split the 1 MiB u16 head into its
-   * own L2-resident pass and stripe the u32 tail at 768k rows (12 MiB) so
-   * random w_in gathers do not evict u16 from a 4 MiB L2 or thrash a 32 MiB
-   * last-level cache. */
-  if (tail_rows > 1500000U) {
-    csc_w = 768U * 1024U;
-    csc_tail_base = (u16_limit > 0U) ? 1U : 0U;
-  } else {
-    csc_w = tail_rows ? tail_rows : 1U;
-    csc_tail_base = 0U;
+
+  if (ctx->use_flat_packed) {
+    csr_w = (NLA_VK_CSR_COLS > 0U) ? (uint32_t)NLA_VK_CSR_COLS : (384U * 1024U);
+    csc_w = (NLA_VK_CSC_ROWS > 0U) ? (uint32_t)NLA_VK_CSC_ROWS : (384U * 1024U);
+    if (csr_w > (1U << 24) || csc_w > (1U << 24))
+      ctx->use_flat_packed = 0;
   }
-  csc_ns = csc_tail_base +
-           ((tail_rows == 0U || csc_w >= tail_rows)
-              ? 1U : (((tail_rows - 1U) / csc_w) + 1U));
+  if (ctx->use_flat_packed) {
+    csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
+    if (tail_rows == 0U) {
+      csc_w = 1U;
+      csc_tail_base = 0U;
+      csc_ns = 0U;
+    } else {
+      if (csc_w > tail_rows)
+        csc_w = tail_rows;
+      csc_tail_base = 0U;
+      csc_ns = ((tail_rows - 1U) / csc_w) + 1U;
+    }
+  } else {
+    csr_w = (NLA_VK_CSR_COLS > 0U) ? (uint32_t)NLA_VK_CSR_COLS : (256U * 1024U);
+    csr_ns = (csr_w >= ncols) ? 1U : (((ncols - 1U) / csr_w) + 1U);
+    /* Above 1.5M tail rows (w_in > 24 MiB), split the 1 MiB u16 head into its
+     * own L2-resident pass and stripe the u32 tail at 768k rows (12 MiB) so
+     * random w_in gathers do not evict u16 from a 4 MiB L2 or thrash a 32 MiB
+     * last-level cache. */
+    if (NLA_VK_CSC_ROWS > 0U) {
+      csc_w = (uint32_t)NLA_VK_CSC_ROWS;
+      if (tail_rows > 0U && csc_w > tail_rows)
+        csc_w = tail_rows;
+    } else if (tail_rows > 1500000U) {
+      csc_w = 768U * 1024U;
+    } else {
+      csc_w = tail_rows ? tail_rows : 1U;
+    }
+    if (NLA_VK_CSC_SPLIT_U16 >= 0) {
+      csc_tail_base = (NLA_VK_CSC_SPLIT_U16 != 0 && u16_limit > 0U &&
+                       tail_rows > 0U) ? 1U : 0U;
+    } else {
+      csc_tail_base = (tail_rows > 1500000U && u16_limit > 0U) ? 1U : 0U;
+    }
+    csc_ns = csc_tail_base +
+             ((tail_rows == 0U || csc_w >= tail_rows)
+                ? 1U : (((tail_rows - 1U) / csc_w) + 1U));
+  }
   if (csr_ns > NLA_VK_MAX_STRIPES || csc_ns > NLA_VK_MAX_STRIPES)
     return 0;
 
@@ -1294,8 +1493,20 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
     }
     free(cur);
 
-    ok = nla_vk_upload(ctx, off, ((size_t)srows + 1U) * 4U, &ctx->buf_csr_off[s]) &&
-         nla_vk_upload(ctx, ccols, (size_t)snnz * 4U, &ctx->buf_csr_cols[s]);
+    ctx->csr_nnz[s] = (uint32_t)snnz;
+    ctx->csr_xbase[s] = c0;
+    if (ctx->use_flat_packed) {
+      ok = nla_vk_upload_packed_stripe(ctx, off, ccols, srows, snnz,
+                                       c0, c1 - c0,
+                                       &ctx->buf_csr_off[s],
+                                       &ctx->buf_csr_rids[s],
+                                       &ctx->buf_csr_cols[s],
+                                       &ctx->buf_csr_trows[s],
+                                       &ctx->csr_bits[s]);
+    } else {
+      ok = nla_vk_upload(ctx, off, ((size_t)srows + 1U) * 4U, &ctx->buf_csr_off[s]) &&
+           nla_vk_upload(ctx, ccols, (size_t)snnz * 4U, &ctx->buf_csr_cols[s]);
+    }
     free(ccols);
     free(off);
     if (!ok) {
@@ -1482,16 +1693,34 @@ static int nla_vk_upload_matrix(nla_vk_ctx_t *ctx,
       }
     }
 
+    ctx->csc_u16_nnz = (uint32_t)u16_nnz;
     if (!nla_vk_upload(ctx, off16, ((size_t)ncols + 1U) * 4U, &ctx->buf_csc_u16_off) ||
-        !nla_vk_upload(ctx, rows16_out, u16_pad * 2U, &ctx->buf_csc_u16_rows))
+        !nla_vk_upload(ctx, rows16_out, u16_pad * 2U, &ctx->buf_csc_u16_rows) ||
+        (ctx->use_flat_packed &&
+         !nla_vk_upload_trows(ctx, off16, ncols, u16_nnz, &ctx->buf_csc_u16_trows)))
       goto csc_fail;
     free(rows16_out); rows16_out = NULL;
     free(off16);      off16 = NULL;
     for (s = 0; s < csc_ns; s++) {
-      int ok = nla_vk_upload(ctx, tail_off[s], ((size_t)ncols + 1U) * 4U,
-                             &ctx->buf_csc_u32_off[s]) &&
-               nla_vk_upload(ctx, tail_rows_out[s], (size_t)tail_cnt[s] * 4U,
-                             &ctx->buf_csc_u32_rows[s]);
+      int ok;
+      ctx->csc_u32_nnz[s] = (uint32_t)tail_cnt[s];
+      if (ctx->use_flat_packed) {
+        uint32_t r0 = u16_limit + s * csc_w;
+        uint32_t span = (s + 1U < csc_ns) ? csc_w : (srows - r0);
+        ctx->csc_u32_xbase[s] = r0;
+        ok = nla_vk_upload_packed_stripe(ctx, tail_off[s], tail_rows_out[s],
+                                         ncols, tail_cnt[s], r0, span,
+                                         &ctx->buf_csc_u32_off[s],
+                                         &ctx->buf_csc_u32_rids[s],
+                                         &ctx->buf_csc_u32_rows[s],
+                                         &ctx->buf_csc_u32_trows[s],
+                                         &ctx->csc_u32_bits[s]);
+      } else {
+        ok = nla_vk_upload(ctx, tail_off[s], ((size_t)ncols + 1U) * 4U,
+                           &ctx->buf_csc_u32_off[s]) &&
+             nla_vk_upload(ctx, tail_rows_out[s], (size_t)tail_cnt[s] * 4U,
+                           &ctx->buf_csc_u32_rows[s]);
+      }
       free(tail_rows_out[s]); tail_rows_out[s] = NULL;
       free(tail_off[s]);      tail_off[s] = NULL;
       if (!ok)
@@ -1516,16 +1745,25 @@ csc_done:
   free(rs_pos);
 
   if (verbose > 2) {
-    uint32_t rc = (csr_ns > 1U && srows > 1500000U)
-                    ? (uint32_t)NLA_VK_CSR_ROW_CHUNK : srows;
-    if (rc == 0U || rc >= srows) rc = srows;
-    printf("# siqs Lanczos Vulkan stripes: csr=%u (w=%uk, rc=%uk), csc=%u "
-           "(u16=%lu [%.1f%%]%s, tail_w=%uk), dense_slabs=%u\n",
-           csr_ns, csr_w / 1024U, (rc + 1023U) / 1024U, csc_ns,
-           (unsigned long)u16_nnz,
-           total_sparse ? 100.0 * (double)u16_nnz / (double)total_sparse : 0.0,
-           csc_tail_base ? " split" : "",
-           csc_w / 1024U, ctx->dense_slabs);
+    if (ctx->use_flat_packed) {
+      printf("# siqs Lanczos Vulkan stripes: csr=%u (w=%uk, packed), "
+             "csc=%u+u16 (u16=%lu [%.1f%%], tail_w=%uk, packed), dense_slabs=%u\n",
+             csr_ns, csr_w / 1024U, csc_ns,
+             (unsigned long)u16_nnz,
+             total_sparse ? 100.0 * (double)u16_nnz / (double)total_sparse : 0.0,
+             tail_rows ? (csc_w / 1024U) : 0U, ctx->dense_slabs);
+    } else {
+      uint32_t rc = (csr_ns > 1U && srows > 1500000U)
+                      ? (uint32_t)NLA_VK_CSR_ROW_CHUNK : srows;
+      if (rc == 0U || rc >= srows) rc = srows;
+      printf("# siqs Lanczos Vulkan stripes: csr=%u (w=%uk, rc=%uk), csc=%u "
+             "(u16=%lu [%.1f%%]%s, tail_w=%uk), dense_slabs=%u\n",
+             csr_ns, csr_w / 1024U, (rc + 1023U) / 1024U, csc_ns,
+             (unsigned long)u16_nnz,
+             total_sparse ? 100.0 * (double)u16_nnz / (double)total_sparse : 0.0,
+             csc_tail_base ? " split" : "",
+             csc_w / 1024U, ctx->dense_slabs);
+    }
     fflush(stdout);
   }
 
@@ -1635,6 +1873,90 @@ static void nla_vk_cmd_csr_band(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
   nla_vk_dispatch_1d(ctx, cb, ((bp.row_count - 1U) / rpt) + 1U);
 }
 
+static void nla_vk_cmd_fill_barrier(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb) {
+  nla_vk_mem_barrier_t mb;
+  mb.sType = NLA_VK_STYPE_MEM_BARRIER;
+  mb.pNext = NULL;
+  mb.srcAccessMask = NLA_VK_ACC_XFER_W;
+  mb.dstAccessMask = NLA_VK_ACC_SHADER_R | NLA_VK_ACC_SHADER_W;
+  ctx->fn.cmdBarrier(cb, NLA_VK_PS_TRANSFER, NLA_VK_PS_COMPUTE, 0U,
+                     1U, &mb, 0U, NULL, 0U, NULL);
+}
+
+static void nla_vk_cmd_pre_fill_barrier(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb) {
+  nla_vk_mem_barrier_t mb;
+  mb.sType = NLA_VK_STYPE_MEM_BARRIER;
+  mb.pNext = NULL;
+  mb.srcAccessMask = NLA_VK_ACC_SHADER_W;
+  mb.dstAccessMask = NLA_VK_ACC_XFER_W;
+  ctx->fn.cmdBarrier(cb, NLA_VK_PS_COMPUTE, NLA_VK_PS_TRANSFER, 0U,
+                     1U, &mb, 0U, NULL, 0U, NULL);
+}
+
+static int nla_vk_cmd_flat_u16(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
+                               nla_vk_handle_t dpool,
+                               nla_vk_handle_t off_buf, nla_vk_handle_t idx_buf,
+                               nla_vk_handle_t trows_buf, nla_vk_handle_t x_buf,
+                               nla_vk_handle_t y_buf, uint32_t nnz) {
+  nla_vk_handle_t b[5], ds;
+  nla_v_flat_p_t fp;
+  uint32_t wi = (uint32_t)NLA_VK_WARP_ITEMS;
+  uint32_t nwarps;
+  if (nnz == 0U)
+    return 1;
+  nwarps = ((nnz - 1U) / wi) + 1U;
+  b[0] = off_buf;
+  b[1] = idx_buf;
+  b[2] = trows_buf;
+  b[3] = x_buf;
+  b[4] = y_buf;
+  ds = nla_vk_make_ds(ctx, dpool, b, 5U);
+  if (!ds)
+    return 0;
+  fp.total_nnz = nnz;
+  fp.num_warps = nwarps;
+  fp.warp_items = wi;
+  fp.pad = 0U;
+  ctx->fn.cmdBindPipe(cb, NLA_VK_BIND_COMPUTE, ctx->p_ss_u16);
+  ctx->fn.cmdBindDS(cb, NLA_VK_BIND_COMPUTE, ctx->pl, 0U, 1U, &ds, 0U, NULL);
+  ctx->fn.cmdPushConst(cb, ctx->pl, NLA_VK_STAGE_COMPUTE, 0U, sizeof(fp), &fp);
+  nla_vk_dispatch_1d(ctx, cb, ((nwarps - 1U) / 8U) + 1U);
+  return 1;
+}
+
+static int nla_vk_cmd_flat_packed(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
+                                  nla_vk_handle_t dpool,
+                                  nla_vk_handle_t off_buf, nla_vk_handle_t rids_buf,
+                                  nla_vk_handle_t idx_buf, nla_vk_handle_t trows_buf,
+                                  nla_vk_handle_t x_buf, nla_vk_handle_t y_buf,
+                                  uint32_t nnz, uint32_t bits, uint32_t x_base) {
+  nla_vk_handle_t b[6], ds;
+  nla_v_flat_p_t fp;
+  uint32_t wi = (uint32_t)NLA_VK_WARP_ITEMS;
+  uint32_t nwarps;
+  if (nnz == 0U)
+    return 1;
+  nwarps = ((nnz - 1U) / wi) + 1U;
+  b[0] = off_buf;
+  b[1] = rids_buf;
+  b[2] = idx_buf;
+  b[3] = trows_buf;
+  b[4] = x_buf;
+  b[5] = y_buf;
+  ds = nla_vk_make_ds(ctx, dpool, b, 6U);
+  if (!ds)
+    return 0;
+  fp.total_nnz = nnz;
+  fp.num_warps = nwarps;
+  fp.warp_items = (bits << 24) | (wi & 0x00ffffffU);
+  fp.pad = x_base;
+  ctx->fn.cmdBindPipe(cb, NLA_VK_BIND_COMPUTE, ctx->p_ss_packed);
+  ctx->fn.cmdBindDS(cb, NLA_VK_BIND_COMPUTE, ctx->pl, 0U, 1U, &ds, 0U, NULL);
+  ctx->fn.cmdPushConst(cb, ctx->pl, NLA_VK_STAGE_COMPUTE, 0U, sizeof(fp), &fp);
+  nla_vk_dispatch_1d(ctx, cb, ((nwarps - 1U) / 8U) + 1U);
+  return 1;
+}
+
 static int nla_vk_rec_mul_sym(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
                               nla_vk_handle_t dpool, nla_vk_handle_t buf_in,
                               nla_vk_handle_t buf_out) {
@@ -1667,6 +1989,72 @@ static int nla_vk_rec_mul_sym(const nla_vk_ctx_t *ctx, nla_vk_cb_t cb,
     ctx->fn.cmdBindDS(cb, NLA_VK_BIND_COMPUTE, ctx->pl, 0U, 1U, &ds, 0U, NULL);
     ctx->fn.cmdPushConst(cb, ctx->pl, NLA_VK_STAGE_COMPUTE, 0U, sizeof(dp), &dp);
     ctx->fn.cmdDispatch(cb, ctx->dense_slabs, 1U, 1U);
+  }
+
+  if (ctx->use_flat_packed) {
+    ctx->fn.cmdFillBuf(cb, ctx->buf_w.buf, 0,
+                       (uint64_t)ctx->sparse_rows * 16U, 0U);
+    nla_vk_cmd_fill_barrier(ctx, cb);
+    for (s = 0; s < ctx->csr_nstripes; s++) {
+      if (!nla_vk_cmd_flat_packed(ctx, cb, dpool,
+                                  ctx->buf_csr_off[s].buf,
+                                  ctx->buf_csr_rids[s].buf,
+                                  ctx->buf_csr_cols[s].buf,
+                                  ctx->buf_csr_trows[s].buf,
+                                  buf_in, ctx->buf_w.buf,
+                                  ctx->csr_nnz[s], ctx->csr_bits[s],
+                                  ctx->csr_xbase[s]))
+        return 0;
+      nla_vk_cmd_compute_barrier(ctx, cb);
+    }
+
+    if (ctx->dense_slabs > 0U) {
+      nla_v_csc_p_t cp;
+      cp.ncols = ctx->ncols;
+      cp.dense_slabs = ctx->dense_slabs;
+      /* add_mode=1 in dense_trans_extra overwrites buf_out with slabs 0..N-1. */
+      cp.add_mode = 1U;
+      cp.has_u16 = 0U;
+      b[0] = ctx->buf_dense_bits.buf;
+      b[1] = ctx->buf_dense_tbl.buf;
+      b[2] = buf_out;
+      ds = nla_vk_make_ds(ctx, dpool, b, 3U);
+      if (!ds) return 0;
+      ctx->fn.cmdBindPipe(cb, NLA_VK_BIND_COMPUTE, ctx->p_dense_extra);
+      ctx->fn.cmdBindDS(cb, NLA_VK_BIND_COMPUTE, ctx->pl, 0U, 1U, &ds, 0U, NULL);
+      ctx->fn.cmdPushConst(cb, ctx->pl, NLA_VK_STAGE_COMPUTE, 0U, sizeof(cp), &cp);
+      nla_vk_dispatch_1d(ctx, cb, ((ctx->ncols - 1U) / 1024U) + 1U);
+      nla_vk_cmd_compute_barrier(ctx, cb);
+    } else {
+      nla_vk_cmd_pre_fill_barrier(ctx, cb);
+      ctx->fn.cmdFillBuf(cb, buf_out, 0, (uint64_t)ctx->ncols * 16U, 0U);
+      nla_vk_cmd_fill_barrier(ctx, cb);
+    }
+
+    if (ctx->use_u16_csc && ctx->csc_u16_nnz > 0U) {
+      if (!nla_vk_cmd_flat_u16(ctx, cb, dpool,
+                               ctx->buf_csc_u16_off.buf,
+                               ctx->buf_csc_u16_rows.buf,
+                               ctx->buf_csc_u16_trows.buf,
+                               ctx->buf_w.buf, buf_out, ctx->csc_u16_nnz))
+        return 0;
+      nla_vk_cmd_compute_barrier(ctx, cb);
+    }
+    for (s = 0; s < ctx->csc_nstripes; s++) {
+      if (ctx->csc_u32_nnz[s] == 0U)
+        continue;
+      if (!nla_vk_cmd_flat_packed(ctx, cb, dpool,
+                                  ctx->buf_csc_u32_off[s].buf,
+                                  ctx->buf_csc_u32_rids[s].buf,
+                                  ctx->buf_csc_u32_rows[s].buf,
+                                  ctx->buf_csc_u32_trows[s].buf,
+                                  ctx->buf_w.buf, buf_out,
+                                  ctx->csc_u32_nnz[s], ctx->csc_u32_bits[s],
+                                  ctx->csc_u32_xbase[s]))
+        return 0;
+      nla_vk_cmd_compute_barrier(ctx, cb);
+    }
+    return 1;
   }
 
   {
@@ -1918,7 +2306,7 @@ static uint64_t *nla_vk_lanczos_once(const nla_matrix_t *matrix,
   /* Allocate descriptor pool and pre-record init, 4 cyclic iteration CBs,
    * and 2 single-inner-product CBs for iterations 1 and 2. */
   {
-    uint32_t max_sets = 64U + 8U * (ctx->csr_nstripes + ctx->csc_nstripes);
+    uint32_t max_sets = 80U + 10U * (ctx->csr_nstripes + ctx->csc_nstripes);
     nla_vk_dp_size_t dps;
     nla_vk_dpool_ci_t dpci;
     nla_vk_cb_alloc_t ca;
@@ -1967,7 +2355,7 @@ static uint64_t *nla_vk_lanczos_once(const nla_matrix_t *matrix,
     mb.sType = NLA_VK_STYPE_MEM_BARRIER;
     mb.pNext = NULL;
     mb.srcAccessMask = NLA_VK_ACC_SHADER_W;
-    mb.dstAccessMask = NLA_VK_ACC_XFER_R | NLA_VK_ACC_SHADER_R;
+    mb.dstAccessMask = NLA_VK_ACC_XFER_R | NLA_VK_ACC_XFER_W | NLA_VK_ACC_SHADER_R;
     ctx->fn.cmdBarrier(cb_init, NLA_VK_PS_COMPUTE,
                        NLA_VK_PS_TRANSFER | NLA_VK_PS_COMPUTE,
                        0U, 1U, &mb, 0U, NULL, 0U, NULL);

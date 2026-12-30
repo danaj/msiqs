@@ -18,7 +18,7 @@ else
   exit 1
 fi
 
-SHADERS="dense_fwd_partial dense_fwd_reduce_tbl csr_spmv_tg csr_spmv_simd32 csr_spmv_simd16 csr_spmv_simd8 csc_spmv_simd16 dense_trans_extra inner_both_partial inner_both_reduce inner_single_partial inner_single_reduce vec_update_fused"
+SHADERS="dense_fwd_partial dense_fwd_reduce_tbl csr_spmv_tg csr_spmv_simd32 csr_spmv_simd16 csr_spmv_simd8 csc_spmv_simd16 dense_trans_extra inner_both_partial inner_both_reduce inner_single_partial inner_single_reduce vec_update_fused spmv_segscan_u16 spmv_segscan_packed"
 
 for s in $SHADERS; do
   if [ "$COMPILER" = "glslc" ]; then

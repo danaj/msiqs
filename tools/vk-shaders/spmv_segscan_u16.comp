@@ -1,0 +1,119 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer B_off   { uint off[]; };
+layout(std430, binding = 1) readonly buffer B_idx   { uint idx[]; };
+layout(std430, binding = 2) readonly buffer B_trows { uint tile_rows[]; };
+layout(std430, binding = 3) readonly buffer B_xin   { uvec4 x_in[]; };
+layout(std430, binding = 4) buffer          B_yout  { uint y_out[]; };
+
+layout(push_constant) uniform FlatParams {
+  uint total_nnz;
+  uint num_warps;
+  uint warp_items;
+  uint pad;
+} fp;
+
+void emit_xor(uint row, uvec4 v) {
+  uint base = row << 2u;
+  atomicXor(y_out[base + 0u], v.x);
+  atomicXor(y_out[base + 1u], v.y);
+  atomicXor(y_out[base + 2u], v.z);
+  atomicXor(y_out[base + 3u], v.w);
+}
+
+void scan_emit_step(uint lane, uint p_base, uint seg_end, uint r, uvec4 v,
+                    inout uint carry_row, inout uvec4 carry_v) {
+  uint j = p_base + lane;
+  uint r0 = subgroupShuffle(r, 0u);
+  if (carry_row != 0xffffffffu) {
+    if (carry_row == r0) {
+      if (lane == 0u) v ^= carry_v;
+    } else if (lane == 0u) {
+      emit_xor(carry_row, carry_v);
+    }
+  }
+
+  uint p1 = (lane >= 1u) ? (lane - 1u) : 0u;
+  uint s1 = subgroupShuffle(r, p1);
+  uvec4 v1 = subgroupShuffle(v, p1);
+  if (lane >= 1u && s1 == r) v ^= v1;
+
+  uint p2 = (lane >= 2u) ? (lane - 2u) : 0u;
+  uint s2 = subgroupShuffle(r, p2);
+  uvec4 v2 = subgroupShuffle(v, p2);
+  if (lane >= 2u && s2 == r) v ^= v2;
+
+  uint p4 = (lane >= 4u) ? (lane - 4u) : 0u;
+  uint s4 = subgroupShuffle(r, p4);
+  uvec4 v4 = subgroupShuffle(v, p4);
+  if (lane >= 4u && s4 == r) v ^= v4;
+
+  uint p8 = (lane >= 8u) ? (lane - 8u) : 0u;
+  uint s8 = subgroupShuffle(r, p8);
+  uvec4 v8 = subgroupShuffle(v, p8);
+  if (lane >= 8u && s8 == r) v ^= v8;
+
+  uint p16 = (lane >= 16u) ? (lane - 16u) : 0u;
+  uint s16 = subgroupShuffle(r, p16);
+  uvec4 v16 = subgroupShuffle(v, p16);
+  if (lane >= 16u && s16 == r) v ^= v16;
+
+  uint last = min(31u, seg_end - 1u - p_base);
+  uint rn = subgroupShuffle(r, (lane < 31u) ? (lane + 1u) : 31u);
+  if (j < seg_end && lane < last && rn != r)
+    emit_xor(r, v);
+
+  carry_row = subgroupShuffle(r, last);
+  carry_v   = subgroupShuffle(v, last);
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint warp_global = (wg << 3u) + gl_SubgroupID;
+  if (warp_global >= fp.num_warps) return;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint seg_begin = warp_global * fp.warp_items;
+  uint seg_end = min(seg_begin + fp.warp_items, fp.total_nnz);
+  uint row = tile_rows[warp_global];
+  uint end = off[row + 1u];
+
+  uint carry_row = 0xffffffffu;
+  uvec4 carry_v = uvec4(0u);
+
+  for (uint pass = seg_begin; pass < seg_end; pass += 64u) {
+    uint j0 = pass + lane;
+    uint j1 = j0 + 32u;
+    uint rA = 0xffffffffu, rB = 0xffffffffu;
+    uvec4 vA = uvec4(0u), vB = uvec4(0u);
+
+    if (j0 < seg_end) {
+      while (end <= j0) {
+        row++;
+        end = off[row + 1u];
+      }
+      rA = row;
+      uint c0 = (idx[j0 >> 1u] >> ((j0 & 1u) << 4u)) & 0xffffu;
+      vA = x_in[c0];
+    }
+    if (j1 < seg_end) {
+      while (end <= j1) {
+        row++;
+        end = off[row + 1u];
+      }
+      rB = row;
+      uint c1 = (idx[j1 >> 1u] >> ((j1 & 1u) << 4u)) & 0xffffu;
+      vB = x_in[c1];
+    }
+
+    scan_emit_step(lane, pass, seg_end, rA, vA, carry_row, carry_v);
+    if (pass + 32u < seg_end)
+      scan_emit_step(lane, pass + 32u, seg_end, rB, vB, carry_row, carry_v);
+  }
+
+  if (lane == 0u && carry_row != 0xffffffffu)
+    emit_xor(carry_row, carry_v);
+}
