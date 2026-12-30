@@ -2250,8 +2250,7 @@ static uint64_t *nla_vk_lanczos_once(const nla_matrix_t *matrix,
   unsigned long active_iter_rows = matrix->active_rows - matrix->post_rows;
   unsigned long rank_bound = active_iter_rows < matrix->ncols
                                ? active_iter_rows : matrix->ncols;
-  double started = verbose > 1 ? nla_wall_now() : -1.0;
-  double next_report = started + NLA_PROGRESS_SECONDS;
+  nla_progress_t prog;
   uint32_t rot = 0U;
   int failed = 0;
   nla_vec_t *cpu_table = NULL, *cpu_x = NULL;
@@ -2432,21 +2431,14 @@ static uint64_t *nla_vk_lanczos_once(const nla_matrix_t *matrix,
     }
   }
 
+  nla_progress_init(&prog, " Vulkan", rank_bound, verbose);
   for (;;) {
     const nla_vec_t *inner_res = (const nla_vec_t *)ctx->buf_inner_out.mapped;
     nla_v_update_p_t *up = (nla_v_update_p_t *)ctx->buf_update.mapped;
     nla_vec_t *swap;
     int use_f;
 
-    if (started >= 0.0 && (iteration & 7UL) == 0) {
-      double now = nla_wall_now();
-      if (now >= next_report) {
-        printf("# siqs Lanczos Vulkan %.0f s into attempt, %lu iterations\n",
-               now - started, iteration);
-        fflush(stdout);
-        next_report = now + NLA_PROGRESS_SECONDS;
-      }
-    }
+    nla_progress_report(&prog, iteration, dimensions_solved);
 
     iteration++;
     memcpy(vt_a_v[0], inner_res, NLA_VBITS * sizeof(nla_vec_t));

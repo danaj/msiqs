@@ -51,7 +51,9 @@
 
 #define NLA_EXTRA_COLUMNS 64UL
 #define NLA_MAX_ATTEMPTS 100U
+#ifndef NLA_PROGRESS_SECONDS
 #define NLA_PROGRESS_SECONDS 60.0
+#endif
 
 /* Measured serial defaults: unpacked columns generally win on x86, while
  * packing helps ARM through roughly 18K columns.  Match the sieve-block
@@ -2449,6 +2451,78 @@ static double nla_wall_now(void) {
 #endif
 }
 
+typedef struct {
+  double started;
+  double next_report;
+  double prev_time;
+  double rate;
+  unsigned long prev_dim;
+  unsigned long target;
+  const char *label;
+} nla_progress_t;
+
+static void nla_progress_init(nla_progress_t *p, const char *label,
+                              unsigned long target, int verbose) {
+  double now = verbose > 1 ? nla_wall_now() : -1.0;
+  p->started = now;
+  p->next_report = now >= 0.0 ? now + NLA_PROGRESS_SECONDS : -1.0;
+  p->prev_time = now;
+  p->rate = 0.0;
+  p->prev_dim = 0UL;
+  p->target = target;
+  p->label = label;
+}
+
+static void nla_progress_report(nla_progress_t *p, unsigned long iteration,
+                                unsigned long dim) {
+  double now, elapsed, dt, pct;
+  unsigned long ddim;
+  char eta_buf[48];
+
+  if (p->started < 0.0 || (iteration & 7UL) != 0)
+    return;
+  now = nla_wall_now();
+  if (now < p->next_report)
+    return;
+
+  elapsed = now - p->started;
+  dt = now - p->prev_time;
+  ddim = dim >= p->prev_dim ? dim - p->prev_dim : 0UL;
+  if (dt > 0.0 && ddim > 0UL) {
+    double inst = (double)ddim / dt;
+    /* Half-life EWMA over 60s windows: smooths single-minute jitter while
+     * tracking thermal throttling within ~2-3 intervals. */
+    p->rate = p->rate > 0.0 ? (0.5 * inst + 0.5 * p->rate) : inst;
+  }
+  p->prev_time = now;
+  p->prev_dim = dim;
+  p->next_report = now + NLA_PROGRESS_SECONDS;
+
+  pct = p->target > 0UL ? 100.0 * (double)dim / (double)p->target : 0.0;
+  if (pct > 100.0)
+    pct = 100.0;
+
+  eta_buf[0] = '\0';
+  if (p->rate > 0.0 && p->target > dim) {
+    double rem = (double)(p->target - dim) / p->rate;
+    if (rem > 0.0 && rem < 1e12) {
+      unsigned long eta_s = (unsigned long)(rem + 0.5);
+      if (eta_s >= 3600UL) {
+        unsigned long eta_m = (eta_s + 30UL) / 60UL;
+        sprintf(eta_buf, ", ETA %luh %02lum", eta_m / 60UL, eta_m % 60UL);
+      } else if (eta_s >= 60UL) {
+        sprintf(eta_buf, ", ETA %lum %02lus", eta_s / 60UL, eta_s % 60UL);
+      } else {
+        sprintf(eta_buf, ", ETA %lus", eta_s);
+      }
+    }
+  }
+
+  printf("# siqs Lanczos%s %.0f s: %lu/%lu dims (%.1f%%, %lu iters%s)\n",
+         p->label, elapsed, dim, p->target, pct, iteration, eta_buf);
+  fflush(stdout);
+}
+
 static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
                                         uint64_t *rng_state,
                                         uint64_t *result_mask, int verbose,
@@ -2466,8 +2540,7 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   unsigned long active_iter_rows = matrix->active_rows - matrix->post_rows;
   unsigned long rank_bound = active_iter_rows < matrix->ncols
                                ? active_iter_rows : matrix->ncols;
-  double started = verbose > 1 ? nla_wall_now() : -1.0;
-  double next_report = started + NLA_PROGRESS_SECONDS;
+  nla_progress_t prog;
   int failed = 0;
 
   *result_mask = 0;
@@ -2509,16 +2582,10 @@ static uint64_t *nla_block_lanczos_once(const nla_matrix_t *matrix,
   nla_matrix_mul_symmetric(matrix, x, v[0], row_scratch, table);
   memcpy(initial, v[0], (size_t)matrix->ncols * sizeof(*initial));
 
+  nla_progress_init(&prog, "", rank_bound, verbose);
   for (;;) {
     nla_vec_t *swap;
-    if (started >= 0.0 && (iteration & 7UL) == 0) {
-      double now = nla_wall_now();
-      if (now >= next_report) {
-        printf("# siqs Lanczos %.0f s into attempt, %lu iterations\n", now - started, iteration);
-        fflush(stdout);
-        next_report = now + NLA_PROGRESS_SECONDS;
-      }
-    }
+    nla_progress_report(&prog, iteration, dimensions_solved);
     iteration++;
     nla_matrix_mul_symmetric(matrix, v[0], vnext, row_scratch, table);
     nla_solver_inner_product(matrix, v[0], vnext, vt_a_v[0], table);

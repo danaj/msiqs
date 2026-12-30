@@ -1561,8 +1561,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
   unsigned long active_iter_rows = matrix->active_rows - matrix->post_rows;
   unsigned long rank_bound = active_iter_rows < matrix->ncols
                                ? active_iter_rows : matrix->ncols;
-  double started = verbose > 1 ? nla_wall_now() : -1.0;
-  double next_report = started + NLA_PROGRESS_SECONDS;
+  nla_progress_t prog;
   int failed = 0;
   nla_vec_t *cpu_table = NULL, *cpu_x = NULL;
   uint64_t *result = NULL;
@@ -1641,6 +1640,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
     }
   }
 
+  nla_progress_init(&prog, " Metal", rank_bound, verbose);
   for (;;) {
     const nla_vec_t *inner_res =
         (const nla_vec_t *)nla_m_contents(rt, ctx->buf_inner_out);
@@ -1650,15 +1650,7 @@ static uint64_t *nla_metal_lanczos_once(const nla_matrix_t *matrix,
     nla_objc_id bswap;
     int use_f;
 
-    if (started >= 0.0 && (iteration & 7UL) == 0) {
-      double now = nla_wall_now();
-      if (now >= next_report) {
-        printf("# siqs Lanczos Metal %.0f s into attempt, %lu iterations\n",
-               now - started, iteration);
-        fflush(stdout);
-        next_report = now + NLA_PROGRESS_SECONDS;
-      }
-    }
+    nla_progress_report(&prog, iteration, dimensions_solved);
 
     iteration++;
     memcpy(vt_a_v[0], inner_res, NLA_VBITS * sizeof(nla_vec_t));
